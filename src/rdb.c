@@ -529,7 +529,7 @@ long long rdb_load(Store *s, const char *path) {
                        writer produced. */
                     char idbuf[48];
                     if (store_xadd(s, key, id, pairs, (int)nf, -1,
-                                   idbuf) != 0)
+                                   STREAM_TRIM_KEEPREF, idbuf) != 0)
                         bad = 1;
                 }
                 for (uint32_t j = 0; j < nf; j++) {

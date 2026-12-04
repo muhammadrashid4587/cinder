@@ -1163,6 +1163,52 @@ def main():
         check("XADD MAXLEN 0 deletes", c.cmd("XADD", "xlen0", "MAXLEN", "0", "100-1", "a", "1"), "100-1")
         check("XADD MAXLEN 0 gone", c.cmd("EXISTS", "xlen0"), 0)
         check("XADD MAXLEN 0 re-add", c.cmd("XADD", "xlen0", "100-2", "a", "1"), "100-2")
+        # XADD MAXLEN ref options: KEEPREF (the default) leaves
+        # trimmed entries in the group's pending list, DELREF
+        # drops them, as in XTRIM.
+        check("XADD ref setup 1", c.cmd("XADD", "xaddref", "1000-1", "a", "1"), "1000-1")
+        check("XADD ref setup 2", c.cmd("XADD", "xaddref", "1000-2", "a", "2"), "1000-2")
+        check("XADD ref setup 3", c.cmd("XADD", "xaddref", "1000-3", "a", "3"), "1000-3")
+        check("XADD ref setup 4", c.cmd("XADD", "xaddref", "1000-4", "a", "4"), "1000-4")
+        check("XADD ref group", c.cmd("XGROUP", "CREATE", "xaddref", "g", "0"), "OK")
+        check("XADD ref read",
+              c.cmd("XREADGROUP", "GROUP", "g", "c1", "STREAMS", "xaddref", ">"),
+              [["xaddref", [["1000-1", ["a", "1"]], ["1000-2", ["a", "2"]],
+                             ["1000-3", ["a", "3"]], ["1000-4", ["a", "4"]]]]])
+        check("XADD ref pending before", c.cmd("XPENDING", "xaddref", "g")[0], 4)
+        check("XADD ref keepref",
+              c.cmd("XADD", "xaddref", "MAXLEN", "2", "KEEPREF", "1000-5", "a", "5"), "1000-5")
+        check("XADD ref len after keepref", c.cmd("XLEN", "xaddref"), 2)
+        check("XADD ref pending kept", c.cmd("XPENDING", "xaddref", "g")[0], 4)
+        check("XADD ref delref",
+              c.cmd("XADD", "xaddref", "MAXLEN", "1", "DELREF", "1000-6", "a", "6"), "1000-6")
+        check("XADD ref len after delref", c.cmd("XLEN", "xaddref"), 1)
+        check("XADD ref pending dropped", c.cmd("XPENDING", "xaddref", "g")[0], 3)
+        check("XADD ref conflicting",
+              c.cmd("XADD", "xaddref", "MAXLEN", "1", "KEEPREF", "DELREF", "1000-7", "a", "7"),
+              ("error", "ERR syntax error"))
+        # XADD MAXLEN ACKED: the add's trim takes only entries no
+        # group still holds pending, stopping at the first one.
+        check("XADD acked setup 1", c.cmd("XADD", "xaddack", "1000-1", "a", "1"), "1000-1")
+        check("XADD acked setup 2", c.cmd("XADD", "xaddack", "1000-2", "a", "2"), "1000-2")
+        check("XADD acked setup 3", c.cmd("XADD", "xaddack", "1000-3", "a", "3"), "1000-3")
+        check("XADD acked setup 4", c.cmd("XADD", "xaddack", "1000-4", "a", "4"), "1000-4")
+        check("XADD acked group", c.cmd("XGROUP", "CREATE", "xaddack", "g", "0"), "OK")
+        check("XADD acked read",
+              c.cmd("XREADGROUP", "GROUP", "g", "c1", "STREAMS", "xaddack", ">"),
+              [["xaddack", [["1000-1", ["a", "1"]], ["1000-2", ["a", "2"]],
+                             ["1000-3", ["a", "3"]], ["1000-4", ["a", "4"]]]]])
+        check("XADD acked all pending",
+              c.cmd("XADD", "xaddack", "MAXLEN", "0", "ACKED", "1000-5", "a", "5"), "1000-5")
+        check("XADD acked len kept", c.cmd("XLEN", "xaddack"), 5)
+        check("XADD acked ack one", c.cmd("XACK", "xaddack", "g", "1000-1"), 1)
+        check("XADD acked trims acked prefix",
+              c.cmd("XADD", "xaddack", "MAXLEN", "0", "ACKED", "1000-6", "a", "6"), "1000-6")
+        check("XADD acked len after", c.cmd("XLEN", "xaddack"), 5)
+        check("XADD acked stops at pending",
+              c.cmd("XADD", "xaddack", "MAXLEN", "0", "ACKED", "1000-7", "a", "7"), "1000-7")
+        check("XADD acked len still", c.cmd("XLEN", "xaddack"), 6)
+        check("XADD ref cleanup", c.cmd("DEL", "xaddref", "xaddack"), 2)
         # XADD preserves the key's TTL, as in Redis.
         check("XADD ttl setup", c.cmd("XADD", "xttl", "100-1", "a", "1"), "100-1")
         check("EXPIRE xttl", c.cmd("EXPIRE", "xttl", "100"), 1)
@@ -4248,7 +4294,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.80.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.81.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

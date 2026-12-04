@@ -840,14 +840,16 @@ int store_geosearch(Store *s, const char *key, double clon, double clat,
    preserves the key's TTL, as in Redis. When maxlen >= 0, entries
    are trimmed from the front until at most maxlen remain (the
    MAXLEN option; "~" is accepted by the caller and trims exactly
-   the same way). Returns 0 on success (*id_out holds the new ID as
+   the same way), and ref_mode says how the trim treats entries
+   still pending in a consumer group's PEL (STREAM_TRIM_KEEPREF /
+   DELREF / ACKED, as for XTRIM). Returns 0 on success (*id_out holds the new ID as
    a "ms-seq" string, at least 48 bytes of room), -1 = the key holds
    a non-stream value, -2 = out of memory, -3 = the ID is not a
    valid stream ID, -4 = the ID is equal to or smaller than the top
    ID, -5 = the ID is 0-0. */
 int store_xadd(Store *s, const char *key, const char *id,
                char *const *pairs, int nfields, long long maxlen,
-               char *id_out);
+               int ref_mode, char *id_out);
 /* How an XTRIM treats entries that are still pending in a consumer
    group's PEL: KEEPREF (the default) leaves them pending, DELREF
    drops them from every group's pending list as they are trimmed,

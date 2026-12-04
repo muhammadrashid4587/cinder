@@ -38,6 +38,8 @@ static void entry_touch(Store *s, Entry *e);
 static int entry_purge_expired_fields(Store *s, Entry *e, Entry **pp);
 static void stream_free(Stream *st);
 static long long stream_trim_front(Stream *st, long long maxlen);
+static long long stream_trim_front_mode(Stream *st, long long maxlen,
+                                        int ref_mode);
 
 Store *store_new(void) {
     Store *s = calloc(1, sizeof(Store));
@@ -4254,7 +4256,7 @@ static int stream_resolve_id(const char *id, const Stream *st,
 
 int store_xadd(Store *s, const char *key, const char *id,
                char *const *pairs, int nfields, long long maxlen,
-               char *id_out) {
+               int ref_mode, char *id_out) {
     Entry *e = store_find(s, key, NULL);
     if (e && e->type != ENTRY_STREAM) return -1;
     Stream *st = e ? e->stream : NULL;
@@ -4334,7 +4336,7 @@ int store_xadd(Store *s, const char *key, const char *id,
        trim that empties the stream deletes the key, as in Redis, so
        a snapshot or a full sync never has to carry an empty stream. */
     if (maxlen >= 0) {
-        stream_trim_front(st, maxlen);
+        stream_trim_front_mode(st, maxlen, ref_mode);
         if (st->len == 0) {
             snprintf(id_out, 48, "%llu-%llu",
                      (unsigned long long)ms, (unsigned long long)seq);

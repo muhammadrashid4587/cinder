@@ -40,7 +40,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.80.0"
+#define CINDER_VERSION "0.81.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -2390,11 +2390,13 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         return 0;
     }
     if (strcasecmp(cmd, "XADD") == 0) {
-        /* XADD key [MAXLEN [~] threshold] id field value [field value ...] */
+        /* XADD key [MAXLEN [~] threshold [KEEPREF | DELREF |
+           ACKED]] id field value [field value ...] */
         if (argc < 5)
             return dbuf_error(reply, "wrong number of arguments for 'xadd' command"), 0;
         int i = 2;
         long long maxlen = -1;
+        int ref_mode = STREAM_TRIM_KEEPREF;
         if (strcasecmp(argv[i], "MAXLEN") == 0) {
             if (argc < 6)
                 return dbuf_error(reply, "wrong number of arguments for 'xadd' command"), 0;
@@ -2407,12 +2409,30 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             if (!parse_ll(argv[i], &maxlen) || maxlen < 0)
                 return dbuf_error(reply, "invalid MAXLEN"), 0;
             i++;
+            /* An optional ref option after the threshold, as in
+               XTRIM: KEEPREF (the default) leaves trimmed entries
+               in the groups' pending lists, DELREF drops them as
+               they go, ACKED trims only entries no group still
+               holds pending. A second one conflicts, as in XTRIM. */
+            if (i < argc && (strcasecmp(argv[i], "KEEPREF") == 0 ||
+                             strcasecmp(argv[i], "DELREF") == 0 ||
+                             strcasecmp(argv[i], "ACKED") == 0)) {
+                if (strcasecmp(argv[i], "DELREF") == 0)
+                    ref_mode = STREAM_TRIM_DELREF;
+                else if (strcasecmp(argv[i], "ACKED") == 0)
+                    ref_mode = STREAM_TRIM_ACKED;
+                i++;
+                if (i < argc && (strcasecmp(argv[i], "KEEPREF") == 0 ||
+                                 strcasecmp(argv[i], "DELREF") == 0 ||
+                                 strcasecmp(argv[i], "ACKED") == 0))
+                    return dbuf_error(reply, "syntax error"), 0;
+            }
         }
         if (argc - i < 3 || ((argc - i) % 2) != 1)
             return dbuf_error(reply, "wrong number of arguments for 'xadd' command"), 0;
         char idbuf[48];
         int rc = store_xadd(g_store, argv[1], argv[i], argv + i + 1,
-                            (argc - i - 1) / 2, maxlen, idbuf);
+                            (argc - i - 1) / 2, maxlen, ref_mode, idbuf);
         if (rc == -1)
             return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
         if (rc == -2)
