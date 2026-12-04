@@ -3554,6 +3554,115 @@ def main():
         check("GEOSEARCHSTORE prefilter high-lat circle",
               c.cmd("GEOSEARCHSTORE", "geoworld_dest", "geoworld", "FROMLONLAT", "0", "80", "BYRADIUS", "1000", "km"), 1)
         check("GEOSEARCHSTORE prefilter stored", c.cmd("ZRANGE", "geoworld_dest", "0", "-1"), ["poleward"])
+        # Geohash-cell pruning (0.93.0): the search scans only the
+        # score ranges of the cells covering the shape, instead of
+        # decoding every member. A seeded random worldwide set,
+        # with expected membership computed from the members'
+        # decoded positions (GEOPOS), so a cell centre sitting
+        # near a shape boundary cannot flip a result — the
+        # reference uses the same positions the server tests.
+        rnd = random.Random(20261204)
+        geo_rand = []
+        for i in range(2000):
+            geo_rand.append((f"r{i}", rnd.uniform(-180, 180),
+                             rnd.uniform(-85, 85)))
+        rand_args = []
+        for name, lon, lat in geo_rand:
+            rand_args += [f"{lon:.6f}", f"{lat:.6f}", name]
+        # In batches of 500: one 2000-member GEOADD is ~80 KiB, past
+        # the server's 64 KiB per-client input buffer, so the
+        # connection would be dropped.
+        rand_added = 0
+        for i in range(0, len(rand_args), 1500):
+            rand_added += c.cmd("GEOADD", "georand", *rand_args[i:i + 1500])
+        check("GEOADD georand", rand_added, len(geo_rand))
+        rand_pos = {}
+        pos = c.cmd("GEOPOS", "georand", *[n for n, _, _ in geo_rand])
+        for (name, _, _), p in zip(geo_rand, pos):
+            rand_pos[name] = (float(p[0]), float(p[1]))
+        def geo_rand_circle(clon, clat, radius_m, desc=False):
+            hits = [(n, geo_dist(clon, clat, lo, la))
+                    for n, (lo, la) in rand_pos.items()]
+            hits = [h for h in hits if h[1] <= radius_m]
+            hits.sort(key=lambda h: (-h[1], h[0]) if desc else (h[1], h[0]))
+            return [h[0] for h in hits]
+        def geo_rand_box(clon, clat, width_m, height_m):
+            m_per_deg = math.pi * earth_r / 180.0
+            lat_half = (height_m / 2.0) / m_per_deg
+            lon_half = (width_m / 2.0) / (m_per_deg * math.cos(math.radians(clat)))
+            hits = []
+            for n, (lo, la) in rand_pos.items():
+                dlon = abs(lo - clon)
+                if dlon > 180.0:
+                    dlon = 360.0 - dlon
+                if abs(la - clat) <= lat_half and dlon <= lon_half:
+                    hits.append((n, geo_dist(clon, clat, lo, la)))
+            hits.sort(key=lambda h: (h[1], h[0]))
+            return [h[0] for h in hits]
+        check("GEOSEARCH pruning tiny circle",
+              sorted(c.cmd("GEOSEARCH", "georand", "FROMLONLAT", "0", "0", "BYRADIUS", "100", "km", "ASC")),
+              sorted(geo_rand_circle(0.0, 0.0, 100000.0)))
+        check("GEOSEARCH pruning wide circle",
+              sorted(c.cmd("GEOSEARCH", "georand", "FROMLONLAT", "0", "0", "BYRADIUS", "5000", "km", "ASC")),
+              sorted(geo_rand_circle(0.0, 0.0, 5000000.0)))
+        check("GEOSEARCH pruning wide circle DESC",
+              sorted(c.cmd("GEOSEARCH", "georand", "FROMLONLAT", "0", "0", "BYRADIUS", "5000", "km", "DESC")),
+              sorted(geo_rand_circle(0.0, 0.0, 5000000.0, desc=True)))
+        check("GEOSEARCH pruning high-lat circle",
+              sorted(c.cmd("GEOSEARCH", "georand", "FROMLONLAT", "170", "60", "BYRADIUS", "1000", "km", "ASC")),
+              sorted(geo_rand_circle(170.0, 60.0, 1000000.0)))
+        check("GEOSEARCH pruning antimeridian circle",
+              sorted(c.cmd("GEOSEARCH", "georand", "FROMLONLAT", "-179.5", "0", "BYRADIUS", "200", "km", "ASC")),
+              sorted(geo_rand_circle(-179.5, 0.0, 200000.0)))
+        check("GEOSEARCH pruning antimeridian box",
+              sorted(c.cmd("GEOSEARCH", "georand", "FROMLONLAT", "179.9", "0", "BYBOX", "300", "300", "km", "ASC")),
+              sorted(geo_rand_box(179.9, 0.0, 300000.0, 300000.0)))
+        check("GEOSEARCH pruning box",
+              sorted(c.cmd("GEOSEARCH", "georand", "FROMLONLAT", "-73.9", "40.7", "BYBOX", "400", "400", "km", "ASC")),
+              sorted(geo_rand_box(-73.9, 40.7, 400000.0, 400000.0)))
+        check("GEOSEARCH pruning COUNT ANY",
+              c.cmd("GEOSEARCH", "georand", "FROMLONLAT", "0", "0", "BYRADIUS", "1000", "km", "COUNT", "3", "ANY"),
+              [n for n in c.cmd("ZRANGE", "georand", "0", "-1")
+               if n in set(geo_rand_circle(0.0, 0.0, 1000000.0))][:3])
+        check("GEORADIUS pruning wide circle",
+              sorted(c.cmd("GEORADIUS", "georand", "0", "0", "5000", "km", "ASC")),
+              sorted(geo_rand_circle(0.0, 0.0, 5000000.0)))
+        check("GEOSEARCHSTORE pruning",
+              c.cmd("GEOSEARCHSTORE", "georand_dest", "georand", "FROMLONLAT", "170", "60", "BYRADIUS", "1000", "km"),
+              len(geo_rand_circle(170.0, 60.0, 1000000.0)))
+        check("GEOSEARCHSTORE pruning stored",
+              sorted(c.cmd("ZRANGE", "georand_dest", "0", "-1")),
+              sorted(geo_rand_circle(170.0, 60.0, 1000000.0)))
+        # Members on the encoding edges: longitude exactly 180 and
+        # latitude exactly 85.05112878 encode to scores at or above
+        # 2^52, outside every geohash cell range, so the search
+        # must scan the overflow scores when the shape reaches the
+        # top latitude or the antimeridian — or it would lose them.
+        check("GEOADD geoedge", c.cmd("GEOADD", "geoedge", "180", "0", "east_edge",
+                                      "0", "85.05112878", "north_edge",
+                                      "-180", "0", "west_edge",
+                                      "0", "-85.05112878", "south_edge"), 4)
+        check("GEOSEARCH edge antimeridian",
+              sorted(c.cmd("GEOSEARCH", "geoedge", "FROMLONLAT", "179.9", "0", "BYRADIUS", "100", "km")),
+              ["east_edge", "west_edge"])
+        check("GEOSEARCH edge north",
+              c.cmd("GEOSEARCH", "geoedge", "FROMLONLAT", "0", "85", "BYRADIUS", "100", "km"),
+              ["north_edge"])
+        check("GEOSEARCH edge south",
+              c.cmd("GEOSEARCH", "geoedge", "FROMLONLAT", "0", "-85", "BYRADIUS", "100", "km"),
+              ["south_edge"])
+        # A plain sorted-set member with a score of 1 decodes to a
+        # position near (-180, -85.05); a search there must find it
+        # through the cell ranges, while scores that do not decode
+        # (0, -5) are still skipped.
+        check("GEOSEARCH edge plain zset setup",
+              c.cmd("ZADD", "geoplain", "1", "one", "0", "zero", "-5", "neg",
+                    "3479099956230698", "Palermo"), 4)
+        check("GEOSEARCH edge plain zset",
+              c.cmd("GEOSEARCH", "geoplain", "FROMLONLAT", "-179.9", "-85", "BYRADIUS", "100", "km"),
+              ["one"])
+        check("GEOSEARCH pruning cleanup",
+              c.cmd("DEL", "georand", "georand_dest", "geoedge", "geoplain"), 4)
         check("GEOSEARCH prefilter cleanup", c.cmd("DEL", "geoworld", "geoworld_dest"), 2)
         check("GEOSEARCH cleanup", c.cmd("DEL", "geos", "geodest", "geodist", "gsdest", "gsdist", "gsself"), 6)
         check("GEO cleanup", c.cmd("DEL", "geo", "geo2", "wtestkey4"), 2)
@@ -4714,7 +4823,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.92.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.93.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

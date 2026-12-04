@@ -847,9 +847,11 @@ typedef struct {
    limits the hits returned (-1 for no limit). Returns 0 on
    success (*hits_out is a malloc'd array of *n_out hits, 0 for a
    missing key; the caller frees each member and the array),
-   -1 = wrong type, -2 = out of memory. The search is a full scan
-   of the set — Redis prunes by geohash cell, cinder does not —
-   so it costs O(N) in the size of the set. */
+   -1 = wrong type, -2 = out of memory. The search prunes by
+   geohash cell, as in Redis — only the score ranges of the cells
+   covering the shape are scanned — so it costs O(log N + hits)
+   in the size of the set for a small shape; a shape too large
+   for any cell cover falls back to a full scan. */
 int store_geosearch(Store *s, const char *key, double clon, double clat,
                     int is_box, double radius_m, double width_m,
                     double height_m, int sort_desc, long long count,
