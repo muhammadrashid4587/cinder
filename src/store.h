@@ -848,19 +848,31 @@ int store_geosearch(Store *s, const char *key, double clon, double clat,
 int store_xadd(Store *s, const char *key, const char *id,
                char *const *pairs, int nfields, long long maxlen,
                char *id_out);
-/* XTRIM: trim a stream from the front until at most maxlen entries
-   remain (the MAXLEN strategy; "~" is accepted by the caller and
-   trims exactly the same way, as in XADD). *trimmed_out holds how
-   many entries were removed. A trim that empties the stream deletes
-   the key, as in Redis, so a snapshot or a full sync never has to
-   carry an empty stream; the key's TTL is preserved when it
-   survives, and a trim that removes anything bumps the version (a
-   WATCH on the key is invalidated). Trimmed entries stay in the
-   consumer groups' pending lists (Redis's KEEPREF behaviour, the
-   default there): a pending read already skips entries that are no
-   longer in the stream. Returns 0 on success (a missing key trims
-   nothing), -1 = the key holds a non-stream value. */
-int store_xtrim(Store *s, const char *key, long long maxlen,
+/* How an XTRIM treats entries that are still pending in a consumer
+   group's PEL: KEEPREF (the default) leaves them pending, DELREF
+   drops them from every group's pending list as they are trimmed,
+   ACKED trims only entries no group still holds pending, stopping
+   at the first pending entry. */
+#define STREAM_TRIM_KEEPREF 0
+#define STREAM_TRIM_DELREF 1
+#define STREAM_TRIM_ACKED 2
+/* XTRIM: trim a stream from the front, either until at most maxlen
+   entries remain (by_minid == 0, the MAXLEN strategy) or until
+   every remaining entry has an ID at or above (min_ms, min_seq)
+   (by_minid != 0, the MINID strategy). "~" and "=" are accepted by
+   the caller and trim exactly the same way, as in XADD's MAXLEN.
+   *trimmed_out holds how many entries were removed. A trim that
+   empties the stream deletes the key, as in Redis, so a snapshot or
+   a full sync never has to carry an empty stream; the key's TTL is
+   preserved when it survives, and a trim that removes anything
+   bumps the version (a WATCH on the key is invalidated). Under
+   KEEPREF trimmed entries stay in the consumer groups' pending
+   lists (Redis's default): a pending read already skips entries
+   that are no longer in the stream. Returns 0 on success (a
+   missing key trims nothing), -1 = the key holds a non-stream
+   value. */
+int store_xtrim(Store *s, const char *key, int by_minid, long long maxlen,
+                uint64_t min_ms, uint64_t min_seq, int ref_mode,
                 long long *trimmed_out);
 /* XLEN: the number of entries in a stream (0 when the key is
    missing), -1 = the key holds a non-stream value. A read, so it

@@ -40,7 +40,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.79.0"
+#define CINDER_VERSION "0.80.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -2446,26 +2446,58 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         return 1;
     }
     if (strcasecmp(cmd, "XTRIM") == 0) {
-        /* XTRIM key MAXLEN [~] threshold: trim the oldest entries
-           until at most threshold remain, and answer how many were
-           removed. Only the MAXLEN strategy is implemented so far;
-           MINID, and the KEEPREF / DELREF / ACKED options, are a
-           later slice. */
-        if (argc < 4 || argc > 5)
+        /* XTRIM key MAXLEN [~ | =] threshold [KEEPREF | DELREF |
+           ACKED] or XTRIM key MINID [~ | =] threshold [KEEPREF |
+           DELREF | ACKED]: trim the oldest entries until at most
+           threshold remain, or until every remaining entry has an
+           ID at or above threshold, and answer how many were
+           removed. KEEPREF (the default) leaves trimmed entries in
+           the groups' pending lists, DELREF drops them from every
+           pending list as they go, and ACKED trims only entries no
+           group still holds pending, stopping at the first pending
+           one. */
+        if (argc < 4 || argc > 7)
             return dbuf_error(reply, "wrong number of arguments for 'xtrim' command"), 0;
-        if (strcasecmp(argv[2], "MAXLEN") != 0)
+        int by_minid;
+        if (strcasecmp(argv[2], "MAXLEN") == 0)
+            by_minid = 0;
+        else if (strcasecmp(argv[2], "MINID") == 0)
+            by_minid = 1;
+        else
             return dbuf_error(reply, "syntax error"), 0;
         int i = 3;
-        if (argc == 5) {
-            if (strcmp(argv[3], "~") != 0)
-                return dbuf_error(reply, "syntax error"), 0;
+        if (strcmp(argv[3], "~") == 0 || strcmp(argv[3], "=") == 0) {
+            if (argc < 5)
+                return dbuf_error(reply, "wrong number of arguments for 'xtrim' command"), 0;
             i = 4;
         }
-        long long maxlen;
-        if (!parse_ll(argv[i], &maxlen) || maxlen < 0)
-            return dbuf_error(reply, "invalid MAXLEN"), 0;
+        long long maxlen = -1;
+        uint64_t min_ms = 0, min_seq = 0;
+        if (by_minid) {
+            if (stream_parse_bound(argv[i], 0, &min_ms, &min_seq) != 0)
+                return dbuf_error(reply, "Invalid stream ID specified as stream command argument"), 0;
+        } else {
+            if (!parse_ll(argv[i], &maxlen) || maxlen < 0)
+                return dbuf_error(reply, "invalid MAXLEN"), 0;
+        }
+        i++;
+        int ref_mode = STREAM_TRIM_KEEPREF;
+        if (i < argc) {
+            if (strcasecmp(argv[i], "KEEPREF") == 0)
+                ref_mode = STREAM_TRIM_KEEPREF;
+            else if (strcasecmp(argv[i], "DELREF") == 0)
+                ref_mode = STREAM_TRIM_DELREF;
+            else if (strcasecmp(argv[i], "ACKED") == 0)
+                ref_mode = STREAM_TRIM_ACKED;
+            else
+                return dbuf_error(reply, "syntax error"), 0;
+            i++;
+        }
+        if (i != argc)
+            return dbuf_error(reply, "syntax error"), 0;
         long long trimmed = 0;
-        int rc = store_xtrim(g_store, argv[1], maxlen, &trimmed);
+        int rc = store_xtrim(g_store, argv[1], by_minid, maxlen,
+                             min_ms, min_seq, ref_mode, &trimmed);
         if (rc == -1)
             return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
         dbuf_int(reply, trimmed);

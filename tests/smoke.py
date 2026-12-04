@@ -1209,8 +1209,74 @@ def main():
               ("error", "ERR invalid MAXLEN"))
         check("XTRIM negative maxlen", c.cmd("XTRIM", "xtrimstream", "MAXLEN", "-1"),
               ("error", "ERR invalid MAXLEN"))
-        check("XTRIM minid not yet", c.cmd("XTRIM", "xtrimstream", "MINID", "1000-1"),
+        check("XTRIM minid bad id", c.cmd("XTRIM", "xtrimstream", "MINID", "abc"),
+              ("error", "ERR Invalid stream ID specified as stream command argument"))
+        check("XTRIM minid bad strategy", c.cmd("XTRIM", "xtrimstream", "MINLEN", "5"),
               ("error", "ERR syntax error"))
+        check("XTRIM bad ref option", c.cmd("XTRIM", "xtrimstream", "MAXLEN", "5", "BOGUS"),
+              ("error", "ERR syntax error"))
+        check("XTRIM conflicting refs", c.cmd("XTRIM", "xtrimstream", "MAXLEN", "5", "KEEPREF", "DELREF"),
+              ("error", "ERR syntax error"))
+        # XTRIM MINID: trim entries below an ID; a bare ms trims
+        # below ms-0, and "~" and "=" are accepted like MAXLEN's.
+        check("XTRIM MINID setup 1", c.cmd("XADD", "xminid", "1000-1", "a", "1"), "1000-1")
+        check("XTRIM MINID setup 2", c.cmd("XADD", "xminid", "1000-2", "a", "2"), "1000-2")
+        check("XTRIM MINID setup 3", c.cmd("XADD", "xminid", "2000-0", "a", "3"), "2000-0")
+        check("XTRIM MINID setup 4", c.cmd("XADD", "xminid", "3000-0", "a", "4"), "3000-0")
+        check("XTRIM MINID to 2000-0", c.cmd("XTRIM", "xminid", "MINID", "2000-0"), 2)
+        check("XTRIM MINID len after", c.cmd("XLEN", "xminid"), 2)
+        check("XTRIM MINID oldest gone",
+              c.cmd("XRANGE", "xminid", "-", "+"),
+              [["2000-0", ["a", "3"]], ["3000-0", ["a", "4"]]])
+        check("XTRIM MINID max-deleted",
+              c.cmd("XINFO", "STREAM", "xminid")[5], "1000-2")
+        check("XTRIM MINID no-op", c.cmd("XTRIM", "xminid", "MINID", "2000-0"), 0)
+        check("XTRIM MINID bare ms", c.cmd("XTRIM", "xminid", "MINID", "3000"), 1)
+        check("XTRIM MINID exact =", c.cmd("XTRIM", "xminid", "MINID", "=", "3000-0"), 0)
+        check("XTRIM MINID approx ~", c.cmd("XTRIM", "xminid", "MINID", "~", "9999"), 1)
+        check("XTRIM MINID all gone", c.cmd("EXISTS", "xminid"), 0)
+        check("XTRIM MINID missing key", c.cmd("XTRIM", "nope", "MINID", "1000-1"), 0)
+        # XTRIM ref options: KEEPREF (the default) leaves trimmed
+        # entries in the group's pending list; DELREF drops them.
+        check("XTRIM ref setup 1", c.cmd("XADD", "xref", "1000-1", "a", "1"), "1000-1")
+        check("XTRIM ref setup 2", c.cmd("XADD", "xref", "1000-2", "a", "2"), "1000-2")
+        check("XTRIM ref setup 3", c.cmd("XADD", "xref", "1000-3", "a", "3"), "1000-3")
+        check("XTRIM ref setup 4", c.cmd("XADD", "xref", "1000-4", "a", "4"), "1000-4")
+        check("XTRIM ref group", c.cmd("XGROUP", "CREATE", "xref", "g", "0"), "OK")
+        check("XTRIM ref read",
+              c.cmd("XREADGROUP", "GROUP", "g", "c1", "STREAMS", "xref", ">"),
+              [["xref", [["1000-1", ["a", "1"]], ["1000-2", ["a", "2"]],
+                         ["1000-3", ["a", "3"]], ["1000-4", ["a", "4"]]]]])
+        check("XTRIM ref pending before", c.cmd("XPENDING", "xref", "g")[0], 4)
+        check("XTRIM ref keepref", c.cmd("XTRIM", "xref", "MAXLEN", "2", "KEEPREF"), 2)
+        check("XTRIM ref pending kept", c.cmd("XPENDING", "xref", "g")[0], 4)
+        check("XTRIM ref delref", c.cmd("XTRIM", "xref", "MAXLEN", "1", "DELREF"), 1)
+        check("XTRIM ref pending dropped", c.cmd("XPENDING", "xref", "g")[0], 3)
+        check("XTRIM ref delref rest", c.cmd("XTRIM", "xref", "MAXLEN", "0", "DELREF"), 1)
+        check("XTRIM ref gone", c.cmd("EXISTS", "xref"), 0)
+        # XTRIM ACKED: only entries no group still holds pending are
+        # trimmed, and the trim stops at the first pending entry.
+        check("XTRIM acked setup 1", c.cmd("XADD", "xack", "1000-1", "a", "1"), "1000-1")
+        check("XTRIM acked setup 2", c.cmd("XADD", "xack", "1000-2", "a", "2"), "1000-2")
+        check("XTRIM acked setup 3", c.cmd("XADD", "xack", "1000-3", "a", "3"), "1000-3")
+        check("XTRIM acked setup 4", c.cmd("XADD", "xack", "1000-4", "a", "4"), "1000-4")
+        check("XTRIM acked group", c.cmd("XGROUP", "CREATE", "xack", "g", "0"), "OK")
+        check("XTRIM acked read",
+              c.cmd("XREADGROUP", "GROUP", "g", "c1", "STREAMS", "xack", ">"),
+              [["xack", [["1000-1", ["a", "1"]], ["1000-2", ["a", "2"]],
+                         ["1000-3", ["a", "3"]], ["1000-4", ["a", "4"]]]]])
+        check("XTRIM acked all pending", c.cmd("XTRIM", "xack", "MAXLEN", "0", "ACKED"), 0)
+        check("XTRIM acked len kept", c.cmd("XLEN", "xack"), 4)
+        check("XTRIM acked ack one", c.cmd("XACK", "xack", "g", "1000-1"), 1)
+        check("XTRIM acked trims acked prefix", c.cmd("XTRIM", "xack", "MAXLEN", "0", "ACKED"), 1)
+        check("XTRIM acked len after", c.cmd("XLEN", "xack"), 3)
+        check("XTRIM acked stops at pending", c.cmd("XTRIM", "xack", "MAXLEN", "0", "ACKED"), 0)
+        check("XTRIM acked minid blocked", c.cmd("XTRIM", "xack", "MINID", "1000-3", "ACKED"), 0)
+        check("XTRIM acked ack next", c.cmd("XACK", "xack", "g", "1000-2"), 1)
+        check("XTRIM acked minid trims", c.cmd("XTRIM", "xack", "MINID", "1000-3", "ACKED"), 1)
+        check("XTRIM acked ack rest", c.cmd("XACK", "xack", "g", "1000-3", "1000-4"), 2)
+        check("XTRIM acked drains", c.cmd("XTRIM", "xack", "MAXLEN", "0", "ACKED"), 2)
+        check("XTRIM acked gone", c.cmd("EXISTS", "xack"), 0)
         check("XTRIM no args", c.cmd("XTRIM", "xtrimstream"),
               ("error", "ERR wrong number of arguments for 'xtrim' command"))
         # A real XTRIM invalidates a WATCH on the key; a no-op
@@ -4182,7 +4248,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.79.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.80.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

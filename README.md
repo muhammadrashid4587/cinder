@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.79.0.
+Version 0.80.0.
 
 ## Why
 
@@ -124,7 +124,7 @@ OK
 | `HTTL key FIELDS numfields field [field ...]`, `HPTTL key FIELDS numfields field [field ...]` | Remaining TTL of one or more hash fields, in seconds / milliseconds; one integer reply per field: `-1` the field has no expiry, `-2` the key or the field does not exist |
 | `HPERSIST key FIELDS numfields field [field ...]` | Remove the expiry from one or more hash fields; one integer reply per field: `1` an expiry was removed, `-1` the field had none, `-2` the key or the field does not exist |
 | `XADD key [MAXLEN [~] threshold] id field value [field value ...]` | Append one entry to a stream, creating it when missing; the ID is `*` (auto: the current ms, sequence 0, or one past the top ID when the ms is not ahead of it), `ms-seq` (explicit), or `ms-*` / `ms-` (partial: the ms given, the sequence auto-filled); answers the new ID as a bulk string. An ID equal to or smaller than the top ID is an error, as is `0-0` and a malformed ID; `MAXLEN` trims the oldest entries until at most `threshold` remain (`~` trims exactly the same way), and trimming the last entry deletes the key. Preserves the TTL, invalidates a `WATCH`, and is AOF-logged with the resolved ID (so a replay reproduces the exact entries) and replicated; a replica re-resolves `*` itself, so the entry order and contents match there but the ms part of an auto ID can differ. The entries are read back with `XRANGE` / `XREVRANGE` / `XLEN` / `XREAD` below |
-| `XTRIM key MAXLEN [~] threshold` | Trim the oldest entries of a stream until at most `threshold` remain, and answer how many entries were removed. The highest ID trimmed away becomes the stream's `max-deleted-entry-id` (visible through `XINFO STREAM`); trimming to `0` deletes the key, as `MAXLEN 0` on `XADD` does; the key's TTL is preserved when it survives, and a trim that removes nothing changes nothing, so it is not logged and does not invalidate a `WATCH`. Trimmed entries stay in the consumer groups' pending lists (Redis's `KEEPREF` behaviour, the default there) — a pending read already skips entries that are no longer in the stream. Only the `MAXLEN` strategy is implemented so far; `MINID` and the `KEEPREF` / `DELREF` / `ACKED` options are a later slice. A real trim is AOF-logged and replicated, invalidates a `WATCH`, and survives a restart through the AOF and RDB snapshots (the snapshot carries the entries that remain) |
+| `XTRIM key MAXLEN [~ \| =] threshold [KEEPREF \| DELREF \| ACKED]` | Trim the oldest entries of a stream until at most `threshold` remain, and answer how many entries were removed. The highest ID trimmed away becomes the stream's `max-deleted-entry-id` (visible through `XINFO STREAM`); trimming to `0` deletes the key, as `MAXLEN 0` on `XADD` does; the key's TTL is preserved when it survives, and a trim that removes nothing changes nothing, so it is not logged and does not invalidate a `WATCH`. Trimmed entries stay in the consumer groups' pending lists by default (`KEEPREF`); `DELREF` drops them from every pending list as they are trimmed, and `ACKED` trims only entries no group still holds pending, stopping at the first pending entry. `MINID threshold` trims the same way but by ID instead of length: every entry with an ID below `threshold` goes (a bare ms means `ms-0`, so `MINID 3000` trims everything below `3000-0`), with the same `~` / `=` prefix and the same three ref options. A real trim is AOF-logged and replicated, invalidates a `WATCH`, and survives a restart through the AOF and RDB snapshots (the snapshot carries the entries that remain) |
 | `XRANGE key start end [COUNT count]` | The entries whose IDs fall in `[start, end]` inclusive, in ID order, each as `[id, [field, value, ...]]`; bounds are `-` (the minimum ID), `+` (the maximum ID), `ms` (the whole millisecond: `ms-0` as a start bound, `ms-MAX` as an end bound) or `ms-seq`; `COUNT` limits the entries returned (`0` returns none, a negative count is an error). An empty array when the key is missing or the range is empty, including a start above the end. Read-only, so no AOF, RDB, or replication change was needed, and it is safe to run on a replica |
 | `XREVRANGE key end start [COUNT count]` | The entries whose IDs fall in `[start, end]` inclusive, in reverse ID order (highest first), each as `[id, [field, value, ...]]`; the bounds are given end-first, as in Redis, and parsed the same way as `XRANGE`'s (`-` / `+` / `ms` / `ms-seq`, a bare ms covering the whole millisecond); `COUNT` takes the highest IDs first (`0` returns none, a negative count is an error). An empty array when the key is missing or the range is empty, including a start above the end. Read-only, so no AOF, RDB, or replication change was needed, and it is safe to run on a replica |
 | `XLEN key` | Number of entries in a stream (`0` when missing); read-only |
@@ -703,10 +703,22 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
             # highest trimmed ID becoming the max-deleted-entry-id,
             # a no-op trim changing nothing, trimming to `0`
             # deleting the key, the TTL surviving a trim, a missing
-            # key trimming nothing, wrong-type, bad-`MAXLEN` and
-            # `MINID`-not-yet errors, a real trim invalidating a
+            # key trimming nothing, wrong-type and bad-`MAXLEN`
+            # errors, a real trim invalidating a
             # `WATCH` while a no-op trim does not, and `COMMAND`
-            # listing it), and `XRANGE` /
+            # listing it), and `XTRIM` `MINID` / ref-option checks
+            # (trimming below an ID, a bare-ms threshold meaning
+            # `ms-0`, the `~` and `=` prefixes, a no-op trim,
+            # trimming everything deleting the key, a missing key
+            # trimming nothing, a bad `MINID` ID, a bad strategy
+            # and a bad or conflicting ref option; `KEEPREF`
+            # leaving trimmed entries in the pending list while
+            # `DELREF` drops them; `ACKED` trimming nothing while
+            # every entry is pending, trimming only the acked
+            # prefix after one entry is acked, stopping at the
+            # next pending entry, and the same stop under `MINID`,
+            # until every entry is acked and the stream drains),
+            # and `XRANGE` /
             # `XLEN` checks (the full range, a sub-range, bare-ms
             # start and end bounds, an empty and a reversed range,
             # `COUNT` and `COUNT 0`, a missing key reading as empty,
@@ -1806,4 +1818,22 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       survives a restart through the AOF and through RDB snapshots
       (the snapshot carries the entries that remain). Only the
       `MAXLEN` strategy is implemented so far; `MINID` and the
-      `KEEPREF` / `DELREF` / `ACKED` options are a later slice.
+      `KEEPREF` / `DELREF` / `ACKED` options arrived in 0.80.0.
+
+- [x] `XTRIM` `MINID` and the `KEEPREF` / `DELREF` / `ACKED` options
+      (0.80.0): `XTRIM key MINID [~ | =] threshold [KEEPREF | DELREF |
+      ACKED]` trims every entry with an ID below `threshold` (a bare
+      ms means `ms-0`), and both strategies now take one ref option:
+      `KEEPREF` (the default) leaves trimmed entries in the groups'
+      pending lists, `DELREF` drops each trimmed entry from every
+      pending list as it goes, and `ACKED` trims only entries no
+      group still holds pending, stopping at the first pending entry
+      since entries leave in ID order. The trim loop is now one
+      shared helper per strategy (`stream_trim_front_mode` /
+      `stream_trim_minid`, dropping through `stream_drop_front`),
+      so `XADD`'s `MAXLEN` keeps its `KEEPREF` behaviour unchanged.
+      A real trim is AOF-logged and replicated and invalidates a
+      `WATCH`, and survives a restart through the AOF and through
+      RDB snapshots, as `MAXLEN` already did. Limitation: `XADD`'s
+      `MAXLEN` still always keeps refs — the options are only on
+      `XTRIM` so far.

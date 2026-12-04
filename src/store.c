@@ -4349,26 +4349,100 @@ int store_xadd(Store *s, const char *key, const char *id,
     return 0;
 }
 
+/* Drop one entry ID from every consumer group's pending list: the
+   DELREF half of a trim. A PEL holds each entry ID at most once per
+   group, so one removal per group is enough. */
+static void stream_pel_remove_id(Stream *st, uint64_t ms, uint64_t seq) {
+    for (size_t gi = 0; gi < st->ngroups; gi++) {
+        StreamGroup *g = &st->groups[gi];
+        for (size_t i = 0; i < g->npel; i++) {
+            if (g->pel[i].ms == ms && g->pel[i].seq == seq) {
+                free(g->pel[i].consumer);
+                memmove(&g->pel[i], &g->pel[i + 1],
+                        (g->npel - i - 1) * sizeof(*g->pel));
+                g->npel--;
+                break;
+            }
+        }
+    }
+}
+
+/* Is this entry ID still pending in any consumer group's PEL? An
+   entry no group holds pending is acknowledged by every group, so
+   it is the only kind an ACKED trim may take. */
+static int stream_entry_is_pending(Stream *st, uint64_t ms, uint64_t seq) {
+    for (size_t gi = 0; gi < st->ngroups; gi++) {
+        StreamGroup *g = &st->groups[gi];
+        for (size_t i = 0; i < g->npel; i++) {
+            if (g->pel[i].ms == ms && g->pel[i].seq == seq) return 1;
+        }
+    }
+    return 0;
+}
+
+/* Drop the oldest entry of a stream, updating the max-deleted-entry
+   ID, and, under DELREF, dropping it from every group's pending
+   list as well. */
+static void stream_drop_front(Stream *st, int ref_mode) {
+    uint64_t ms = st->entries[0].ms, seq = st->entries[0].seq;
+    st->max_del_ms = ms;
+    st->max_del_seq = seq;
+    stream_entry_free(&st->entries[0]);
+    memmove(&st->entries[0], &st->entries[1],
+            (st->len - 1) * sizeof(*st->entries));
+    st->len--;
+    if (ref_mode == STREAM_TRIM_DELREF)
+        stream_pel_remove_id(st, ms, seq);
+}
+
 /* Trim a stream from the front (the oldest entries go first) until
    at most maxlen remain; returns how many entries were removed.
-   The entries leave in ID order, so the last one trimmed is the
-   highest ID trimmed away — that is what XINFO STREAM reports as
-   max-deleted-entry-id. Shared by XADD's MAXLEN and by XTRIM. */
-static long long stream_trim_front(Stream *st, long long maxlen) {
+   Under ACKED only entries no group still holds pending are taken,
+   and the trim stops at the first pending entry, since entries
+   leave in ID order. Shared by XADD's MAXLEN and by XTRIM. */
+static long long stream_trim_front_mode(Stream *st, long long maxlen,
+                                        int ref_mode) {
     long long trimmed = 0;
     while ((long long)st->len > maxlen) {
-        st->max_del_ms = st->entries[0].ms;
-        st->max_del_seq = st->entries[0].seq;
-        stream_entry_free(&st->entries[0]);
-        memmove(&st->entries[0], &st->entries[1],
-                (st->len - 1) * sizeof(*st->entries));
-        st->len--;
+        if (ref_mode == STREAM_TRIM_ACKED &&
+            stream_entry_is_pending(st, st->entries[0].ms,
+                                    st->entries[0].seq))
+            break;
+        stream_drop_front(st, ref_mode);
         trimmed++;
     }
     return trimmed;
 }
 
-int store_xtrim(Store *s, const char *key, long long maxlen,
+static long long stream_trim_front(Stream *st, long long maxlen) {
+    return stream_trim_front_mode(st, maxlen, STREAM_TRIM_KEEPREF);
+}
+
+/* Trim a stream from the front (the oldest entries go first) until
+   every remaining entry has an ID at or above (ms, seq); returns
+   how many entries were removed. The entries leave in ID order, so
+   the last one trimmed is the highest ID trimmed away — that is
+   what XINFO STREAM reports as max-deleted-entry-id. Under ACKED
+   the trim stops at the first entry still pending in some group.
+   The MINID strategy of XTRIM. */
+static long long stream_trim_minid(Stream *st, uint64_t ms, uint64_t seq,
+                                  int ref_mode) {
+    long long trimmed = 0;
+    while (st->len > 0 &&
+           (st->entries[0].ms < ms ||
+            (st->entries[0].ms == ms && st->entries[0].seq < seq))) {
+        if (ref_mode == STREAM_TRIM_ACKED &&
+            stream_entry_is_pending(st, st->entries[0].ms,
+                                    st->entries[0].seq))
+            break;
+        stream_drop_front(st, ref_mode);
+        trimmed++;
+    }
+    return trimmed;
+}
+
+int store_xtrim(Store *s, const char *key, int by_minid, long long maxlen,
+                uint64_t min_ms, uint64_t min_seq, int ref_mode,
                 long long *trimmed_out) {
     Entry *e = store_find(s, key, NULL);
     if (!e) {
@@ -4377,7 +4451,9 @@ int store_xtrim(Store *s, const char *key, long long maxlen,
     }
     if (e->type != ENTRY_STREAM) return -1;
     Stream *st = e->stream;
-    long long trimmed = stream_trim_front(st, maxlen);
+    long long trimmed = by_minid
+        ? stream_trim_minid(st, min_ms, min_seq, ref_mode)
+        : stream_trim_front_mode(st, maxlen, ref_mode);
     *trimmed_out = trimmed;
     if (trimmed == 0) return 0;
     if (st->len == 0) {
