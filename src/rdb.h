@@ -7,7 +7,7 @@
  * written alongside the AOF.
  *
  * Format (all integers little-endian):
- *   "CINDER" magic (6 bytes), uint32 version (= 6), then one record
+ *   "CINDER" magic (6 bytes), uint32 version (= 7), then one record
  *   per non-expired key:
  *     uint8  type      (0 = string, 1 = list, 2 = set, 3 = hash,
  *                        4 = sorted set, 5 = stream)
@@ -29,7 +29,12 @@
  *       uint32 pending count then one pending entry each (ID
  *       string, consumer string, int64 delivery time, int64
  *       delivery count), for streams
- *   and a final uint8 0xFF end marker.
+ *   and a final uint8 0xFF end marker, then — version 7 and
+ *   later — the CRC64 checksum (Jones polynomial, as in real
+ *   Redis's RDB files) of every byte before it, as 8
+ *   little-endian bytes. Version 1, 2, 3, 4, 5, and 6 snapshots
+ *   still load; they carry no checksum, so they are checked only
+ *   by parsing, as before.
  *
  * Values are C strings, like everywhere else in cinder: embedded NUL
  * bytes are not supported (the RESP layer and the AOF treat values
@@ -61,7 +66,9 @@ int rdb_write_snapshot(const char *path, const char *tmp_suffix,
    startup. Returns the number of keys loaded, or -1 when the file is
    missing (errno ENOENT) or malformed (errno EINVAL). Keys parsed
    before a malformed record stay loaded; the AOF replay that follows
-   corrects any gap. */
+   corrects any gap. A version 7 snapshot whose checksum does not
+   match is rejected before any record is parsed, so it loads
+   nothing at all. */
 long long rdb_load(Store *s, const char *path);
 
 #endif

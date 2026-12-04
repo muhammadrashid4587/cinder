@@ -7,6 +7,7 @@ import os
 import random
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -3883,6 +3884,15 @@ def main():
                 break
             time.sleep(0.1)
         check("everysec background flush ran", flushes(c.cmd("INFO")) >= 1, True)
+        # A flush can complete while the SET's bytes are still staged
+        # in memory (the sync then covers nothing new and leaves
+        # dirty set, correctly), so a completed flush does not by
+        # itself mean clean — poll until the flag clears instead.
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if "aof_dirty:0" in c.cmd("INFO"):
+                break
+            time.sleep(0.1)
         check("everysec not dirty after flush", "aof_dirty:0" in c.cmd("INFO"), True)
         # SAVE still forces a sync: a key written right before SAVE,
         # with no time for the background flush, must survive SIGKILL.
@@ -4043,10 +4053,24 @@ def main():
         with open(os.path.join(rdb_dir, "dump.rdb"), "rb") as f:
             snap = f.read()
         check("rdb file magic", snap[:6], b"CINDER")
-        check("rdb file version", int.from_bytes(snap[6:10], "little"), 6)
+        check("rdb file version", int.from_bytes(snap[6:10], "little"), 7)
         check("rdb file has keys", b"snapstr" in snap and b"snaphash" in snap and b"snapzset" in snap and b"snapstream" in snap, True)
         check("rdb file has groups", b"\x02\x00\x00\x00g1" in snap and b"\x02\x00\x00\x00g2" in snap, True)
         check("rdb file skips expired key", b"snapgone" not in snap, True)
+        # Format version 7 appends a CRC64 checksum (Jones
+        # polynomial, as in real Redis) of every byte before it as
+        # the last 8 little-endian bytes; recompute it here and
+        # compare with the trailer.
+        _crc64_table = []
+        for _i in range(256):
+            _crc = _i
+            for _ in range(8):
+                _crc = (_crc >> 1) ^ 0xad93d23594c935a9 if _crc & 1 else _crc >> 1
+            _crc64_table.append(_crc)
+        _sum = 0
+        for _b in snap[:-8]:
+            _sum = _crc64_table[(_sum ^ _b) & 0xff] ^ (_sum >> 8)
+        check("rdb file checksum", int.from_bytes(snap[-8:], "little"), _sum)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -4176,6 +4200,75 @@ def main():
         check("rdb reload DBSIZE", c.cmd("DBSIZE"), 11)
         check("rdb reload SET still works", c.cmd("SET", "afterload", "1"), "OK")
         check("rdb SAVE again", c.cmd("SAVE"), "OK")
+        c.cmd("SHUTDOWN")
+        c.close()
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+    # RDB checksum: a snapshot whose bytes were tampered with must
+    # be rejected wholesale, not loaded with the corrupted value —
+    # and a version 6 snapshot (no checksum) must still load.
+    crc_dir = "/tmp/cinder-smoke-rdb-crc"
+    proc = start_server(data_dir=crc_dir)
+    try:
+        c = Client(PORT)
+        check("rdb crc SET", c.cmd("SET", "cksum", "hello"), "OK")
+        check("rdb crc SAVE", c.cmd("SAVE"), "OK")
+        c.cmd("SHUTDOWN")
+        c.close()
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+    # Flip one byte inside the stored value: the file still parses
+    # (same length, a legal string), so only the checksum can catch
+    # it. Delete the AOF too, so the snapshot is the only source.
+    snap_path = os.path.join(crc_dir, "dump.rdb")
+    with open(snap_path, "rb") as f:
+        tampered = bytearray(f.read())
+    at = tampered.find(b"hello")
+    assert at != -1
+    tampered[at] = ord("j")  # "hello" -> "jello", same length
+    with open(snap_path, "wb") as f:
+        f.write(tampered)
+    os.remove(os.path.join(crc_dir, "appendonly.aof"))
+    proc = start_server(data_dir=crc_dir, fresh=False)
+    try:
+        c = Client(PORT)
+        check("rdb corrupt checksum rejected", c.cmd("GET", "cksum"), None)
+        check("rdb corrupt checksum DBSIZE", c.cmd("DBSIZE"), 0)
+        check("rdb corrupt checksum still serves", c.cmd("SET", "afterbad", "1"), "OK")
+        c.cmd("SHUTDOWN")
+        c.close()
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+    # A hand-built version 6 snapshot (magic, version 6, one string
+    # record, end marker, no checksum) still loads.
+    v6_dir = "/tmp/cinder-smoke-rdb-v6"
+    shutil.rmtree(v6_dir, ignore_errors=True)
+    os.makedirs(v6_dir)
+    def rdb_str(b):
+        return struct.pack("<I", len(b)) + b
+    snap6 = b"CINDER" + struct.pack("<I", 6)
+    snap6 += bytes([0]) + struct.pack("<q", -1) + rdb_str(b"oldkey") + rdb_str(b"oldval")
+    snap6 += b"\xff"
+    with open(os.path.join(v6_dir, "dump.rdb"), "wb") as f:
+        f.write(snap6)
+    proc = start_server(data_dir=v6_dir, fresh=False)
+    try:
+        c = Client(PORT)
+        check("rdb v6 snapshot loads", c.cmd("GET", "oldkey"), "oldval")
+        check("rdb v6 snapshot SAVE upgrades", c.cmd("SAVE"), "OK")
+        with open(os.path.join(v6_dir, "dump.rdb"), "rb") as f:
+            upgraded = f.read()
+        check("rdb v6 snapshot SAVE version", int.from_bytes(upgraded[6:10], "little"), 7)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -4322,7 +4415,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.84.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.85.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

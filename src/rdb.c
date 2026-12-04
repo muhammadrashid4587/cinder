@@ -9,10 +9,40 @@
 #include <string.h>
 #include <unistd.h>
 
-#define RDB_VERSION 6
+#define RDB_VERSION 7
 #define RDB_MAGIC "CINDER"
 #define RDB_MAGIC_LEN 6
 #define RDB_END 0xFF
+
+/* CRC64 checksum, Jones polynomial (0xad93d23594c935a9), as in real
+   Redis's RDB files: reflected, starting from 0, no final xor. A
+   format version 7 snapshot carries the checksum of every byte
+   before it as 8 little-endian bytes after the end marker, so a
+   torn or bit-rotted snapshot is rejected wholesale instead of
+   loading silently wrong. The table is built lazily on first use;
+   every caller runs on the event-loop thread (SAVE, BGSAVE's
+   serialize step, and the startup load), so no locking is needed. */
+static uint64_t crc64_table[256];
+static int crc64_table_ready;
+
+static void crc64_build_table(void) {
+    if (crc64_table_ready) return;
+    const uint64_t poly = 0xad93d23594c935a9ULL;
+    for (int i = 0; i < 256; i++) {
+        uint64_t crc = (uint64_t)i;
+        for (int j = 0; j < 8; j++)
+            crc = (crc & 1) ? (crc >> 1) ^ poly : crc >> 1;
+        crc64_table[i] = crc;
+    }
+    crc64_table_ready = 1;
+}
+
+static uint64_t crc64(uint64_t crc, const unsigned char *buf, size_t len) {
+    crc64_build_table();
+    for (size_t i = 0; i < len; i++)
+        crc = crc64_table[(crc ^ buf[i]) & 0xff] ^ (crc >> 8);
+    return crc;
+}
 
 /* ---------- writers ---------- */
 
@@ -253,6 +283,35 @@ static int rdb_write_stream(FILE *f, Store *s) {
     return 0;
 }
 
+/* Compute the CRC64 of the snapshot bytes already in tmp and
+   append it as 8 little-endian bytes, so the file carries the
+   format version 7 checksum. The read-back costs one sequential
+   pass over the file; it keeps SAVE streaming straight to disk
+   instead of buffering the whole snapshot in memory. Returns 0 on
+   success, -1 on any I/O error. */
+static int append_crc64(const char *tmp) {
+    FILE *f = fopen(tmp, "rb");
+    if (!f) return -1;
+    uint64_t crc = 0;
+    unsigned char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0)
+        crc = crc64(crc, buf, n);
+    int bad = ferror(f) != 0;
+    if (fclose(f) != 0) bad = 1;
+    if (bad) return -1;
+    f = fopen(tmp, "ab");
+    if (!f) return -1;
+    unsigned char out[8];
+    for (int i = 0; i < 8; i++) out[i] = (unsigned char)((crc >> (8 * i)) & 0xff);
+    int rc = 0;
+    if (fwrite(out, 1, 8, f) != 8) rc = -1;
+    if (fflush(f) != 0) rc = -1;
+    if (fsync(fileno(f)) != 0) rc = -1;
+    if (fclose(f) != 0) rc = -1;
+    return rc;
+}
+
 int rdb_save(Store *s, const char *path) {
     char *tmp = malloc(strlen(path) + 5);
     if (!tmp) return -1;
@@ -273,6 +332,7 @@ int rdb_save(Store *s, const char *path) {
         goto done;
     }
     f = NULL;
+    if (append_crc64(tmp) != 0) goto done;
     if (rename(tmp, path) != 0) goto done;
     fsync_dir_of(path);
     rc = 0;
@@ -299,8 +359,19 @@ int rdb_serialize(Store *s, char **out, size_t *outlen) {
        nothing is freed here on either error path; on success buf/len
        are the serialized snapshot. */
     if (wrc < 0 || crc != 0) return -1;
-    *out = buf;
-    *outlen = len;
+    /* Format version 7 appends the CRC64 of the bytes above as 8
+       little-endian bytes after the end marker, so the worker
+       thread's file carries the same checksum a SAVE writes. */
+    uint64_t sum = crc64(0, (unsigned char *)buf, len);
+    char *grown = realloc(buf, len + 8);
+    if (!grown) {
+        free(buf);
+        return -1;
+    }
+    for (int i = 0; i < 8; i++)
+        grown[len + i] = (char)((sum >> (8 * i)) & 0xff);
+    *out = grown;
+    *outlen = len + 8;
     return 0;
 }
 
@@ -460,17 +531,41 @@ long long rdb_load(Store *s, const char *path) {
        stream consumer groups; version 5 adds the stream's
        entries-added and max-deleted-entry-id counters and each
        group's entries-read count; version 6 adds each consumer's
-       last-interaction and last-successful-read times. A version 4
+       last-interaction and last-successful-read times; version 7
+       appends a CRC64 checksum of every byte before it, as 8
+       little-endian bytes after the end marker. A version 4
        snapshot's streams come back with entries-added equal to
        the entries the snapshot carries and their groups never
        having read; a version 5 snapshot's consumers come back as
        just seen, at load time. */
     if (r_u32(&r, &version) < 0 ||
         (version != 1 && version != 2 && version != 3 && version != 4 &&
-         version != 5 && version != 6)) {
+         version != 5 && version != 6 && version != 7)) {
         free(data);
         errno = EINVAL;
         return -1;
+    }
+    if (version == 7) {
+        /* Verify the checksum before any record is parsed, so a
+           corrupt snapshot loads nothing at all instead of a
+           half-parsed dataset the AOF replay would then have to
+           correct key by key. The effective length drops the 8
+           checksum bytes, so the trailing-length check at the end
+           still applies to the records themselves. */
+        if (r.len < RDB_MAGIC_LEN + 4 + 1 + 8) {
+            free(data);
+            errno = EINVAL;
+            return -1;
+        }
+        uint64_t stored = 0;
+        for (int i = 0; i < 8; i++)
+            stored |= (uint64_t)r.data[r.len - 8 + i] << (8 * i);
+        if (crc64(0, r.data, r.len - 8) != stored) {
+            free(data);
+            errno = EINVAL;
+            return -1;
+        }
+        r.len -= 8;
     }
     for (;;) {
         unsigned char type;

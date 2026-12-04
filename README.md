@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.84.0.
+Version 0.85.0.
 
 ## Why
 
@@ -237,7 +237,7 @@ src/
              when saved) to `dump.rdb` in a compact
              binary format, atomically via `dump.rdb.tmp` + rename; the
              snapshot is loaded on startup before the AOF is replayed;
-             format version 6, which version 1, 2, 3, 4, and 5 snapshots
+             format version 7, which version 1, 2, 3, 4, 5, and 6 snapshots
              still load from (a version 1 snapshot's hash fields just
              come back without a TTL, a version 3 snapshot's
              streams just come back without their groups, a
@@ -245,7 +245,14 @@ src/
              entries-added equal to the entries the snapshot carries
              and their groups never having read, and a version 5
              snapshot's consumers come back as just seen, at load
-             time);
+             time). Version 7 appends a CRC64 checksum (Jones
+             polynomial, as in real Redis) of every byte before it
+             after the end marker, verified before any record is
+             parsed, so a torn or bit-rotted snapshot is rejected
+             wholesale and loads nothing instead of a half-parsed
+             dataset — a corrupt snapshot is still only a warning
+             at startup, and the AOF replay that follows fills the
+             gap;
              `rdb_serialize` renders the same bytes to memory so a
              worker thread can write them for `BGSAVE`
   threadpool.c FIFO job queue with N worker threads (`--threads`); jobs
@@ -580,7 +587,15 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
             # dump.rdb with all six types and a HyperLogLog, a key whose TTL passed
             # before the save is left out, and a restart with the AOF
             # deleted restores every key from the snapshot alone, with
-            # a surviving TTL preserved), and replication checks
+            # a surviving TTL preserved), and RDB checksum checks
+            # (the snapshot is format version 7 and its trailing 8
+            # bytes are the CRC64 of every byte before them,
+            # recomputed independently in the test; flipping one
+            # byte inside a stored value makes the restart reject
+            # the whole snapshot and load nothing, not the
+            # corrupted value; and a hand-built version 6 snapshot
+            # with no checksum still loads, then re-saves as
+            # version 7), and replication checks
             # (REPLICAOF streams a full sync of all six types and a
             # HyperLogLog with a surviving TTL, skips a key whose TTL passed first, then
             # streams live SET/INCR/DEL/LPUSH/PFADD writes; REPLICAOF NO ONE
@@ -1928,3 +1943,20 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       when it lands bytes no sync covers yet. Under `everysec` the
       one-second cadence still rules, so nothing about that policy's
       sync timing changed.
+- [x] RDB snapshot checksum (0.85.0): format version 7 appends a
+      CRC64 checksum (Jones polynomial, as in real Redis) of every
+      byte before it as 8 little-endian bytes after the end marker,
+      so a torn or bit-rotted snapshot is detected instead of
+      loading silently wrong — a single flipped byte inside a value
+      still parses, so only the checksum catches it. The loader
+      verifies the checksum before any record is parsed, so a
+      corrupt version 7 snapshot loads nothing at all instead of a
+      half-parsed dataset; a corrupt snapshot is still only a
+      warning at startup and the AOF replay that follows fills the
+      gap. `SAVE` appends the checksum after a read-back pass over
+      the temp file, so it keeps streaming straight to disk, and
+      `BGSAVE`'s serialize step appends it to the in-memory bytes,
+      so both paths write identical files. Version 1–6 snapshots
+      still load, checked by parsing only, as before. Limitation:
+      a version 6 or older snapshot has no checksum, so corruption
+      in one is caught only when it breaks parsing.
