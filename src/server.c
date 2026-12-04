@@ -40,7 +40,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.89.0"
+#define CINDER_VERSION "0.90.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;

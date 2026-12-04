@@ -3,6 +3,7 @@
 Starts the server on a scratch port with a scratch data dir, runs through
 the core commands, checks AOF durability across a restart, and shuts it down.
 """
+import math
 import os
 import random
 import shutil
@@ -3388,6 +3389,87 @@ def main():
         check("GEORADIUSBYMEMBER_RO STORE wrote nothing", c.cmd("EXISTS", "rodest"), 0)
         check("COMMAND lists GEORADIUS_RO", "GEORADIUS_RO" in c.cmd("COMMAND"), True)
         check("COMMAND lists GEORADIUSBYMEMBER_RO", "GEORADIUSBYMEMBER_RO" in c.cmd("COMMAND"), True)
+        # GEOSEARCH bounding-box pre-filter: the scan skips the
+        # haversine for members outside the shape's lat/lon box, so
+        # a worldwide set with a small search must answer exactly
+        # what the unfiltered scan would. Expected sets are computed
+        # here with the same haversine and degree-box rules, over
+        # the coordinates as added (a geohash cell centre is under
+        # a metre from the added coordinate, and every member sits
+        # at least 5 km from a shape boundary, so the shift cannot
+        # flip membership). The high-latitude circle is the sharp
+        # case: (55, 85) is 914 km from (0, 80) but 55 degrees of
+        # longitude away, past the bound a naive cos(centre-lat)
+        # longitude half-extent would give (about 52 degrees) —
+        # the filter must bound by the latitude nearest the pole
+        # the circle reaches instead, or it would lose the member.
+        geo_world = [("origin", 0.0, 0.0), ("near_east", 0.5, 0.0),
+                     ("near_north", 0.0, 0.5), ("mid", 1.5, 1.0),
+                     ("far", 10.0, 10.0), ("antipode", -170.0, -60.0),
+                     ("poleward", 55.0, 85.0), ("poleward_out", 70.0, 85.0),
+                     ("anti_west", -179.9, 0.0), ("anti_east", 179.9, 0.0),
+                     ("anti_out", 179.0, 0.0)]
+        for glon in range(-180, 181, 30):
+            for glat in range(-60, 61, 30):
+                geo_world.append((f"g{glon}_{glat}", float(glon), float(glat)))
+        geo_args = []
+        for name, lon, lat in geo_world:
+            geo_args += [str(lon), str(lat), name]
+        check("GEOADD geoworld", c.cmd("GEOADD", "geoworld", *geo_args), len(geo_world))
+        earth_r = 6372797.560856
+        def geo_dist(lon1, lat1, lon2, lat2):
+            p1, p2 = math.radians(lat1), math.radians(lat2)
+            a = (math.sin(math.radians(lat2 - lat1) / 2) ** 2 +
+                 math.cos(p1) * math.cos(p2) *
+                 math.sin(math.radians(lon2 - lon1) / 2) ** 2)
+            return 2 * earth_r * math.asin(min(1.0, math.sqrt(a)))
+        def geo_circle(clon, clat, radius_m, desc=False):
+            hits = [(n, geo_dist(clon, clat, lo, la))
+                    for n, lo, la in geo_world]
+            hits = [h for h in hits if h[1] <= radius_m]
+            hits.sort(key=lambda h: (-h[1], h[0]) if desc else (h[1], h[0]))
+            return [h[0] for h in hits]
+        def geo_box(clon, clat, width_m, height_m):
+            m_per_deg = math.pi * earth_r / 180.0
+            lat_half = (height_m / 2.0) / m_per_deg
+            lon_half = (width_m / 2.0) / (m_per_deg * math.cos(math.radians(clat)))
+            hits = []
+            for n, lo, la in geo_world:
+                dlon = abs(lo - clon)
+                if dlon > 180.0:
+                    dlon = 360.0 - dlon
+                if abs(la - clat) <= lat_half and dlon <= lon_half:
+                    hits.append((n, geo_dist(clon, clat, lo, la)))
+            hits.sort(key=lambda h: (h[1], h[0]))
+            return [h[0] for h in hits]
+        # Membership is compared as a set: members at exactly equal
+        # haversine distances (near_east / near_north, the symmetric
+        # grid pairs) tie in Python but their decoded cell centres
+        # differ by under a metre, so cinder's distance order among
+        # them is not the name order — the pre-filter's property is
+        # membership, and ordering is already covered above.
+        check("GEOSEARCH prefilter circle 100km",
+              sorted(c.cmd("GEOSEARCH", "geoworld", "FROMLONLAT", "0", "0", "BYRADIUS", "100", "km", "ASC")),
+              sorted(geo_circle(0.0, 0.0, 100000.0)))
+        check("GEOSEARCH prefilter circle 100km DESC",
+              sorted(c.cmd("GEOSEARCH", "geoworld", "FROMLONLAT", "0", "0", "BYRADIUS", "100", "km", "DESC")),
+              sorted(geo_circle(0.0, 0.0, 100000.0, desc=True)))
+        check("GEOSEARCH prefilter high-lat circle",
+              sorted(c.cmd("GEOSEARCH", "geoworld", "FROMLONLAT", "0", "80", "BYRADIUS", "1000", "km", "ASC")),
+              sorted(geo_circle(0.0, 80.0, 1000000.0)))
+        check("GEOSEARCH prefilter antimeridian box",
+              sorted(c.cmd("GEOSEARCH", "geoworld", "FROMLONLAT", "179.95", "0", "BYBOX", "200", "200", "km", "ASC")),
+              sorted(geo_box(179.95, 0.0, 200000.0, 200000.0)))
+        check("GEOSEARCH prefilter whole earth",
+              sorted(c.cmd("GEOSEARCH", "geoworld", "FROMLONLAT", "0", "0", "BYRADIUS", "20020", "km", "ASC")),
+              sorted(geo_circle(0.0, 0.0, 20020000.0)))
+        check("GEORADIUS prefilter high-lat circle",
+              sorted(c.cmd("GEORADIUS", "geoworld", "0", "80", "1000", "km", "ASC")),
+              sorted(geo_circle(0.0, 80.0, 1000000.0)))
+        check("GEOSEARCHSTORE prefilter high-lat circle",
+              c.cmd("GEOSEARCHSTORE", "geoworld_dest", "geoworld", "FROMLONLAT", "0", "80", "BYRADIUS", "1000", "km"), 1)
+        check("GEOSEARCHSTORE prefilter stored", c.cmd("ZRANGE", "geoworld_dest", "0", "-1"), ["poleward"])
+        check("GEOSEARCH prefilter cleanup", c.cmd("DEL", "geoworld", "geoworld_dest"), 2)
         check("GEOSEARCH cleanup", c.cmd("DEL", "geos", "geodest", "geodist", "gsdest", "gsdist", "gsself"), 6)
         check("GEO cleanup", c.cmd("DEL", "geo", "geo2", "wtestkey4"), 2)
         # phll stays: the AOF restart below proves a HyperLogLog
@@ -4547,7 +4629,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.89.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.90.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

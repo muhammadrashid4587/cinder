@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.89.0.
+Version 0.90.0.
 
 ## Why
 
@@ -100,7 +100,7 @@ OK
 | `GEODIST key member1 member2 [m \| km \| ft \| mi]` | Haversine distance between two members in metres by default (or the named unit), as a bulk string with four decimals (`166274.1516` for Palermo/Catania, as in real Redis); the members' geohash scores are decoded back to the centres of their geohash cells, as in Redis; `nil` when the key or a member is missing; a member of a plain sorted set decodes whatever score it holds, as in Redis |
 | `GEOPOS key member [member ...]` | The position of each member as a `[longitude, latitude]` array, each coordinate a bulk string with `%.17g` precision (the centres of their geohash cells, as in Redis); a missing member — or one whose score does not decode as a geohash (NaN, negative, 2^64 or more, or exactly 0) — answers a null array, and a missing key answers one null array per member; a member of a plain sorted set decodes whatever score it holds, as in Redis |
 | `GEOHASH key member [member ...]` | The 11-character base32 geohash string of each member's position (`sqc8b49rny0` for Palermo, `sqdtr74hyu0` for Catania, as in real Redis); the score is decoded to the centre of its geohash cell and re-encoded over the standard ranges (longitude [-180, 180], latitude [-90, 90]), because the stored hash uses latitude [-85.05112878, 85.05112878] instead, and the last character is always `0` (52 bits cannot fill the 55 an 11-character string holds); `nil` for a missing member or one whose score does not decode, and a missing key answers one `nil` per member |
-| `GEOSEARCH key <FROMMEMBER member \| FROMLONLAT longitude latitude> <BYRADIUS radius <m \| km \| ft \| mi> \| BYBOX width height <m \| km \| ft \| mi>> [ASC \| DESC] [COUNT count [ANY]] [WITHCOORD] [WITHDIST] [WITHHASH]` | The members inside the circle or the box around the centre (the box is `width` east-west by `height` north-south, each converted to degrees at the centre's latitude); distances are haversine over the decoded cell centres, as in Redis, and the search is a full scan of the set — Redis prunes by geohash cell, cinder does not, so it costs O(N) in the size of the set. `ASC` / `DESC` sort by distance (nearest-first is also the default when neither is given; Redis leaves the order unspecified without them), `COUNT` limits the hits (without `ANY` it sorts first, with `ANY` it takes the first N in (score, member) order), `WITHDIST` adds the distance in the shape's unit as a `%.4f` bulk string, `WITHHASH` adds the 52-bit geohash score as an integer, `WITHCOORD` adds the `[longitude, latitude]` cell centre, in that order after the member; a missing key answers an empty array, a missing `FROMMEMBER` member is an error (`could not decode requested zset member`), and members whose scores do not decode as geohashes are skipped |
+| `GEOSEARCH key <FROMMEMBER member \| FROMLONLAT longitude latitude> <BYRADIUS radius <m \| km \| ft \| mi> \| BYBOX width height <m \| km \| ft \| mi>> [ASC \| DESC] [COUNT count [ANY]] [WITHCOORD] [WITHDIST] [WITHHASH]` | The members inside the circle or the box around the centre (the box is `width` east-west by `height` north-south, each converted to degrees at the centre's latitude); distances are haversine over the decoded cell centres, as in Redis, and the search is a full scan of the set — Redis prunes by geohash cell, cinder does not, so it costs O(N) in the size of the set, but since 0.90.0 the scan pre-filters on the shape's latitude/longitude bounding box (computed once per search), so a member outside the box skips the haversine; a circle's box is a superset of the circle, bounded in longitude at the latitude nearest the pole the circle reaches, and a box search's box is the test itself, so the results are unchanged. `ASC` / `DESC` sort by distance (nearest-first is also the default when neither is given; Redis leaves the order unspecified without them), `COUNT` limits the hits (without `ANY` it sorts first, with `ANY` it takes the first N in (score, member) order), `WITHDIST` adds the distance in the shape's unit as a `%.4f` bulk string, `WITHHASH` adds the 52-bit geohash score as an integer, `WITHCOORD` adds the `[longitude, latitude]` cell centre, in that order after the member; a missing key answers an empty array, a missing `FROMMEMBER` member is an error (`could not decode requested zset member`), and members whose scores do not decode as geohashes are skipped |
 | `GEOSEARCHSTORE destination source <FROMMEMBER member \| FROMLONLAT longitude latitude> <BYRADIUS radius <m \| km \| ft \| mi> \| BYBOX width height <m \| km \| ft \| mi>> [ASC \| DESC] [COUNT count [ANY]] [STOREDIST]` | The same search as `GEOSEARCH`, stored at the destination as a sorted set instead of returned: the hits keep their 52-bit geohash scores, or with `STOREDIST` their distances in the shape's unit, and the command answers the number of members stored. The destination is overwritten whatever it held and its TTL is cleared, an empty result deletes it, and the destination may be the source key itself; the `WITH*` options are not accepted here, as in Redis |
 | `GEORADIUS key longitude latitude radius <m \| km \| ft \| mi> [WITHCOORD] [WITHDIST] [WITHHASH] [COUNT count [ANY]] [ASC \| DESC] [STORE key \| STOREDIST key]`, `GEORADIUSBYMEMBER key member radius <m \| km \| ft \| mi> [same options]` | The legacy radius search, as in Redis: the same search as `GEOSEARCH` with a positional centre (`GEORADIUSBYMEMBER` takes the centre from a member), plus `STORE` (stores the hits at the destination with their geohash scores) and `STOREDIST` (stores them with their distances in the radius unit as scores) — either overwrites the destination whatever it held and clears its TTL, an empty result deletes it, and the destination may be the source key itself; `STORE` / `STOREDIST` answer the number of members stored and cannot be combined with the `WITH*` options |
 | `GEORADIUS_RO key longitude latitude radius <m \| km \| ft \| mi> [WITHCOORD] [WITHDIST] [WITHHASH] [COUNT count [ANY]] [ASC \| DESC]`, `GEORADIUSBYMEMBER_RO key member radius <m \| km \| ft \| mi> [same options]` | The read-only variants of the legacy radius search, as in Redis: exactly the same search as `GEORADIUS` / `GEORADIUSBYMEMBER` — same positional centre, same `WITH*` options, `COUNT [ANY]`, and `ASC` / `DESC` — but `STORE` and `STOREDIST` are refused with an error, so the commands never write, never log to the AOF, and never replicate, and are safe to run on a replica |
@@ -412,6 +412,13 @@ noise on a shared VM, not a code change. Reproduce with:
 python3 tools/bench.py --port 7777 --compare-port 7780 --label redis
 ```
 
+`GEOSEARCH` is not in that table: on a 20,000-member worldwide
+set under `everysec`, a 100 km radius search costs ~1.0 ms since
+0.90.0 (the bounding-box pre-filter; ~3 ms before it), a 1000 km
+radius search ~1.5 ms, and a 200x200 km box ~1.0 ms — medians of
+200 pipelined searches each, same host, so the per-search cost is
+dominated by the O(N) scan itself, not the haversine.
+
 ## Tests
 
 ```sh
@@ -577,7 +584,15 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
             # with the `WITH*` options, `COUNT` / `COUNT ... ANY`,
             # and `ASC` / `DESC`, while `STORE` and `STOREDIST`
             # are refused and write nothing; `COMMAND` listing
-            # all six), and
+            # all six), and bounding-box pre-filter checks (a
+            # worldwide grid plus edge members, with the expected
+            # sets computed in the test by haversine: a 100 km
+            # circle and its `DESC` form, a 1000 km circle around
+            # (0, 80) that must still find the member at (55, 85),
+            # a 200x200 km box straddling the antimeridian, a
+            # 20020 km circle covering the whole earth, the same
+            # high-latitude circle through `GEORADIUS` and through
+            # `GEOSEARCHSTORE`), and
             # an AOF
             # restart test (data, a list, a set, a hash, a sorted set,
             # a HyperLogLog and a geo set survive a SHUTDOWN and reload),
@@ -2004,3 +2019,27 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       tombstones, so under very heavy delete churn a round trip
       older than the table can still slip past a watch. Next: RDB
       snapshots.
+- [x] `GEOSEARCH` / `GEORADIUS` bounding-box pre-filter (0.90.0):
+      the scan is still O(N) in the size of the set — Redis prunes
+      by geohash cell, cinder does not — but the shape's
+      latitude/longitude bounding box is computed once per search
+      and a member outside it skips the haversine, so a small
+      search over a large worldwide set costs ~1 ms instead of
+      ~3 ms (20k members, median of repeated runs on the same
+      host: a 100 km radius search 1.0 ms, a 1000 km radius search
+      1.5 ms, a 200x200 km box 1.0 ms). A circle's box is a
+      superset of the circle — the longitude half-extent is
+      bounded at the latitude nearest the pole the circle
+      reaches, where a degree of longitude is shortest, and is
+      clamped to 180 when the circle reaches a pole — and a box
+      search's box is the inside test itself, so the results are
+      unchanged; the sharp case is a member at (55, 85) inside a
+      1000 km circle around (0, 80), 55 degrees of longitude
+      away, past the bound a naive cos(centre-latitude) extent
+      would give. All six search commands share the one scan, so
+      `GEOSEARCH` / `GEOSEARCHSTORE` / `GEORADIUS` /
+      `GEORADIUSBYMEMBER` and the `_RO` variants all benefit.
+      Limitation: the scan still decodes every member's geohash
+      score, so a search over a huge set still costs O(N) decode
+      work; true geohash-cell pruning would need the skip list
+      ordered by score to serve range scans.
