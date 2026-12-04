@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.94.0.
+Version 0.95.0.
 
 ## Why
 
@@ -402,6 +402,33 @@ so pipelined SET under `always` costs one ~25 ms sync per 50
 commands on this disk (~2.4k ops/sec here, ~131k when the disk was
 fast). The 0.16.0 table, kept below, was measured when the disk was
 fast.
+
+Re-measured for 0.95.0 with the same tool (`tools/bench.py`, 5,000 requests per
+operation, pipeline depth 50, mean of 3 runs each), cinder 0.95.0 under
+`everysec` against real Redis 7.0.15 — the version `apt` ships on this VM,
+installed for this run; the 8.12.0 column in the table below is from the
+0.13.0/0.16.0 sessions and was not re-measured — back-to-back on the same
+host, Redis with persistence off (`--save '' --appendonly no`), cinder with
+its AOF on:
+
+| Operation | cinder `everysec` | Redis 7.0.15 |
+| --- | ---: | ---: |
+| `SET` | ~31,000 | ~31,000 |
+| `GET` | ~38,000 | ~34,000 |
+| `INCR` | ~30,000 | ~35,000 |
+| `LPUSH` | ~27,000 | ~39,000 |
+| `HSET` | ~24,000 | ~36,000 |
+| `SET` pipelined | ~206,000 | ~271,000 |
+| `GET` pipelined | ~221,000 | ~206,000 |
+
+Sequential `SET` and `GET` are at parity; `INCR` is ~15% behind, `LPUSH`
+~31% and `HSET` ~33% behind; pipelined `SET` is ~24% behind and pipelined
+`GET` is at parity. The run-to-run spread was wide (Redis pipelined `GET`
+fell to ~103k in one run and ~257k in the other two), so treat these as
+same-ballpark numbers on a shared host, not lab precision. The `always`
+column was not re-measured for 0.95.0: a sequential write under `always`
+still waits on one `fdatasync` per write (~25 ms on this disk, as measured
+for 0.84.0), so the numbers would measure the disk, not the code.
 `SET` still pays one `fdatasync` per write under the `always` policy
 — verified with `strace`, 20 sequential SETs cost 21 `fdatasync`s
 (the extra one on shutdown), all of them on the flush thread, never
@@ -2120,3 +2147,17 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       Limitation: a sweep continued from its cursor does not
       revisit entries it skipped as not idle yet, as in Redis —
       run the scan again from `0-0` to pick those up.
+- [x] Re-benchmark against real Redis (0.95.0): the 0.16.0 table
+      was five releases stale, so the comparison was re-run with
+      the same tool (`tools/bench.py`, 5,000 requests per
+      operation, pipeline depth 50, mean of 3 runs each) against
+      real Redis 7.0.15, installed from `apt` for this run — the
+      8.12.0 in the old table was not re-measured. Sequential
+      `SET` and `GET` are at parity; `INCR` is ~15% behind,
+      `LPUSH` ~31% and `HSET` ~33% behind; pipelined `SET` is
+      ~24% behind and pipelined `GET` is at parity. The new
+      numbers are recorded in the Benchmarks section, with the
+      old table kept below them. The `always` column was not
+      re-measured: a sequential write still waits on one
+      `fdatasync` per write on this disk, so it would measure
+      the disk, not the code.
