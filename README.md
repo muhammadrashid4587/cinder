@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.88.0.
+Version 0.89.0.
 
 ## Why
 
@@ -171,6 +171,7 @@ OK
 | `FLUSHALL`, `DBSIZE`, `INFO` | Admin / introspection |
 | `COMMAND`, `SAVE` | `COMMAND` lists supported commands; `SAVE` writes a snapshot of the dataset to `dump.rdb` and forces the AOF to disk |
 | `BGSAVE` | Snapshot the dataset to `dump.rdb` in the background: the event loop serializes the store to memory and a worker thread writes the file, so the server keeps answering commands while it saves; answers `Background saving started`, a second `BGSAVE` while one is in progress is an error, and `INFO` reports `bgsave_in_progress`, `last_bgsave_status`, and `rdb_last_save_time` (epoch seconds of the last successful `SAVE` or `BGSAVE`, `0` until one lands) |
+| `LASTSAVE` | Epoch seconds of the last successful `SAVE` or `BGSAVE` (`0` when no save has landed yet in this process) — the same value `INFO` reports as `rdb_last_save_time`; read-only, so it is safe to run on a replica |
 | `SYNC` | Ask this server for a full sync: it marks the connection a replica, streams a rebuild of the whole dataset (one command per key, with TTLs), then streams every later write live |
 | `PSYNC replid offset` | Ask to resume replication from a stream offset; when the replid matches this server's run id and the offset is still in the replication backlog (the last 1 MB of the write stream by default, `--repl-backlog-size`), the primary answers `+CONTINUE <replid> <offset>` and streams only the missed bytes, otherwise `+FULLRESYNC <replid> <offset>` and a full sync. The run id and backlog survive a clean restart of the primary (written to `repl-backlog` in the data dir on shutdown, reloaded on startup), so a replica reconnecting after one still partial-resyncs; an unclean stop takes a fresh run id and forces a full sync |
 | `REPLICAOF host port`, `REPLICAOF NO ONE` | Make this server a replica of `host:port` (PSYNC, then streamed writes, applied and AOF-logged locally); `NO ONE` promotes it to primary: the link drops, the replica state (primary run id and stream offset) is forgotten, the replicated data stays, and the node accepts writes as a primary. Reattaching to the old primary afterwards full-syncs |

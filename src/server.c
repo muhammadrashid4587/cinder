@@ -40,7 +40,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.88.0"
+#define CINDER_VERSION "0.89.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -5263,6 +5263,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "ZREMRANGEBYSCORE", "ZREMRANGEBYRANK", "ZREMRANGEBYLEX",
             "ZRANK", "ZREVRANK", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZRANDMEMBER", "ZSCAN",
             "KEYS", "SCAN", "FLUSHALL", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
+            "LASTSAVE",
             "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH",
             "SYNC", "PSYNC", "REPLICAOF"};
         dbuf_array_header(reply, (long long)(sizeof(names) / sizeof(names[0])));
@@ -5322,6 +5323,19 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             return dbuf_error(reply, "background save could not start"), 0;
         }
         dbuf_simple(reply, "Background saving started");
+        return 0;
+    }
+    if (strcasecmp(cmd, "LASTSAVE") == 0) {
+        if (argc != 1)
+            return dbuf_error(reply, "wrong number of arguments for 'lastsave' command"), 0;
+        /* The epoch seconds of the last successful SAVE/BGSAVE, 0
+           when no save has landed yet in this process — the same
+           value INFO reports as rdb_last_save_time, as in real
+           Redis. Read-only: nothing is logged or replicated. */
+        int in_progress = 0, last_status = 0;
+        long long last_ms = 0, last_save_sec = 0;
+        bgsave_info(&in_progress, &last_status, &last_ms, &last_save_sec);
+        dbuf_int(reply, last_save_sec);
         return 0;
     }
     dbuf_error(reply, "unknown command");

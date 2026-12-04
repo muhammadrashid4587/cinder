@@ -4433,6 +4433,11 @@ def main():
         check("bgsave INFO no save yet", "last_bgsave_status:none" in info, True)
         check("bgsave INFO rdb_last_save_time 0 before any save",
               rdb_last_save_time(info), 0)
+        check("bgsave LASTSAVE 0 before any save", c.cmd("LASTSAVE"), 0)
+        check("bgsave LASTSAVE arity",
+              c.cmd("LASTSAVE", "x"),
+              ("error", "ERR wrong number of arguments for 'lastsave' command"))
+        check("COMMAND lists LASTSAVE", "LASTSAVE" in c.cmd("COMMAND"), True)
         check("bgsave SET", c.cmd("SET", "bgstr", "hello"), "OK")
         check("bgsave RPUSH", c.cmd("RPUSH", "bglist", "x", "y"), 2)
         check("bgsave SADD", c.cmd("SADD", "bgset", "a", "b"), 2)
@@ -4460,6 +4465,11 @@ def main():
               abs(t_save - int(time.time())) <= 5, True)
         check("bgsave INFO rdb_last_save_time matches bgsave ms",
               abs(t_save * 1000 - bgsave_ms(c.cmd("INFO"))) < 5000, True)
+        # LASTSAVE reports the same epoch second as INFO, and is
+        # within a few seconds of now once a save has landed.
+        check("bgsave LASTSAVE matches INFO", c.cmd("LASTSAVE"), t_save)
+        check("bgsave LASTSAVE near now",
+              abs(c.cmd("LASTSAVE") - int(time.time())) <= 5, True)
         # A synchronous SAVE advances it too: two saves a second apart
         # must report a later epoch second.
         check("bgsave SAVE", c.cmd("SAVE"), "OK")
@@ -4468,6 +4478,7 @@ def main():
         check("bgsave SAVE again", c.cmd("SAVE"), "OK")
         t2 = rdb_last_save_time(c.cmd("INFO"))
         check("bgsave INFO rdb_last_save_time advances on SAVE", t2 > t1, True)
+        check("bgsave LASTSAVE advances on SAVE", c.cmd("LASTSAVE"), t2)
         check("bgsave INFO jobs completed",
               "threadpool_jobs_completed:1" in c.cmd("INFO"), True)
         with open(os.path.join(bg_dir, "dump.rdb"), "rb") as f:
@@ -4536,7 +4547,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.88.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.89.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
