@@ -4995,6 +4995,8 @@ int store_xgroup_restore(Store *s, const char *key, const char *group,
                          uint64_t last_ms, uint64_t last_seq,
                          long long entries_read,
                          char *const *consumers, size_t nconsumers,
+                         const long long *seen_times,
+                         const long long *active_times,
                          const StreamPending *pel, size_t npel) {
     /* Create the group with its recorded cursor first; the checks
        (wrong type, group exists, stream missing) are the same as
@@ -5011,8 +5013,20 @@ int store_xgroup_restore(Store *s, const char *key, const char *group,
        (a snapshot older than the counter keeps nil, as in Redis
        for a group created before 7.0). */
     g->entries_read = entries_read;
-    for (size_t i = 0; i < nconsumers; i++)
+    for (size_t i = 0; i < nconsumers; i++) {
         if (stream_group_add_consumer(g, consumers[i]) != 0) return -2;
+        /* A snapshot that recorded the consumer's times (format
+           version 6) restores them, so XINFO CONSUMERS reports
+           the idle/inactive times the consumer had when saved;
+           an older snapshot stamps both with now, as before. */
+        if (seen_times && active_times) {
+            StreamConsumer *c = stream_group_find_consumer(g, consumers[i]);
+            if (c) {
+                c->seen_time = seen_times[i];
+                c->active_time = active_times[i];
+            }
+        }
+    }
     for (size_t i = 0; i < npel; i++) {
         rc = stream_pel_restore(g, pel[i].ms, pel[i].seq, pel[i].consumer,
                                 pel[i].delivery_time,

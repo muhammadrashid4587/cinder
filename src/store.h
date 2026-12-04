@@ -95,9 +95,10 @@ typedef struct StreamPending {
    the time since each of those as `idle` and `inactive`. A
    consumer created by XGROUP CREATECONSUMER starts with both at
    its creation time; one created by a first read starts with both
-   at that read. The times are not carried in RDB snapshots — a
-   restored consumer reads as just seen, at load time — because
-   they are observations of a live client, not stream state. */
+   at that read. Since RDB format version 6 the times are carried
+   in snapshots too, so a restored consumer keeps the idle and
+   inactive times it had when saved instead of reading as just
+   seen; older snapshots still restore consumers as just seen. */
 typedef struct StreamConsumer {
     char *name; /* owned */
     long long seen_time; /* ms since epoch */
@@ -1158,17 +1159,23 @@ int stream_group_foreach(const Stream *st, stream_group_foreach_fn fn,
    never read: nil in XINFO GROUPS), consumer names, and pending
    entries with their recorded delivery times and counts (not
    "now", so a reloaded group reports the same idle times and
-   delivery counts it had when saved). Used by the RDB loader; the
-   stream must already exist and the group must not. Returns 0 on
-   success, -1 = the key holds a non-stream value, -2 = out of
-   memory, -3 = the group already exists, -4 = the stream does
-   not exist. A duplicate pending ID in the snapshot is treated
-   as out of memory (-2): it cannot occur in a file the writer
-   produced. */
+   delivery counts it had when saved). `seen_times` /
+   `active_times`, when non-NULL, give each consumer's recorded
+   last-interaction / last-successful-read times in the same order
+   as `consumers` (RDB format version 6); NULL keeps the old
+   behaviour of stamping both with now (pre-v6 snapshots). Used
+   by the RDB loader; the stream must already exist and the group
+   must not. Returns 0 on success, -1 = the key holds a
+   non-stream value, -2 = out of memory, -3 = the group already
+   exists, -4 = the stream does not exist. A duplicate pending ID
+   in the snapshot is treated as out of memory (-2): it cannot
+   occur in a file the writer produced. */
 int store_xgroup_restore(Store *s, const char *key, const char *group,
                          uint64_t last_ms, uint64_t last_seq,
                          long long entries_read,
                          char *const *consumers, size_t nconsumers,
+                         const long long *seen_times,
+                         const long long *active_times,
                          const StreamPending *pel, size_t npel);
 
 #endif

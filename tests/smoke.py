@@ -4028,11 +4028,22 @@ def main():
         # entries for it, so the loader must still bring the
         # stream and its group back.
         check("rdb XGROUP empty stream", c.cmd("XGROUP", "CREATE", "snapempty", "ge", "0", "MKSTREAM"), "OK")
-        time.sleep(0.1)
+        # Format version 6 carries each consumer's last-interaction
+        # and last-successful-read times: note alice's and bob's
+        # idle/inactive now, let half a second pass so the times
+        # are unmistakably non-zero, then save — after the reload
+        # they must come back at least as large, not reset to ~0.
+        pre_info = c.cmd("XINFO", "CONSUMERS", "snapstream", "g1")
+        pre_times = {}
+        for row in pre_info:
+            d = dict(zip(row[::2], row[1::2]))
+            pre_times[d["name"]] = (d["idle"], d["inactive"])
+        time.sleep(0.5)
         check("rdb SAVE", c.cmd("SAVE"), "OK")
         with open(os.path.join(rdb_dir, "dump.rdb"), "rb") as f:
             snap = f.read()
         check("rdb file magic", snap[:6], b"CINDER")
+        check("rdb file version", int.from_bytes(snap[6:10], "little"), 6)
         check("rdb file has keys", b"snapstr" in snap and b"snaphash" in snap and b"snapzset" in snap and b"snapstream" in snap, True)
         check("rdb file has groups", b"\x02\x00\x00\x00g1" in snap and b"\x02\x00\x00\x00g2" in snap, True)
         check("rdb file skips expired key", b"snapgone" not in snap, True)
@@ -4073,12 +4084,29 @@ def main():
               [0, None, None, []])
         # The consumers came back too: alice holds nothing pending
         # (her one entry was acked, the other claimed away) and
-        # bob holds the one pending entry; their idle/inactive
-        # times restarted at the load, so only the shape is pinned.
+        # bob holds the one pending entry. Since format version 6
+        # the snapshot carries their last-interaction and
+        # last-successful-read times, so their idle/inactive times
+        # kept growing across the restart instead of resetting to
+        # ~0: each is at least what it was before the save (half a
+        # second of idle plus the restart), allowing 50 ms of
+        # clock slack the other way.
         check("rdb reload XINFO CONSUMERS",
               xinfo_norm(c.cmd("XINFO", "CONSUMERS", "snapstream", "g1")),
               [["name", "alice", "pending", 0, "idle", 0, "inactive", 0],
                ["name", "bob", "pending", 1, "idle", 0, "inactive", 0]])
+        post_info = c.cmd("XINFO", "CONSUMERS", "snapstream", "g1")
+        post_times = {}
+        for row in post_info:
+            d = dict(zip(row[::2], row[1::2]))
+            post_times[d["name"]] = (d["idle"], d["inactive"])
+        check("rdb reload consumer times preserved",
+              all(name in post_times and
+                  post_times[name][0] >= pre_times[name][0] - 50 and
+                  post_times[name][0] >= 400 and
+                  post_times[name][1] >= pre_times[name][1] - 50 and
+                  post_times[name][1] >= 400
+                  for name in ("alice", "bob")), True)
         # The snapshot carried the stream's counters and the
         # groups' read counts: two entries were ever added, and
         # the SETID-set counts (9 for g1, 4 for g2) came back,
@@ -4294,7 +4322,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.81.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.82.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

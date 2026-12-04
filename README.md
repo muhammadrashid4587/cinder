@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.81.0.
+Version 0.82.0.
 
 ## Why
 
@@ -138,7 +138,7 @@ OK
 | `XCLAIM key group consumer min-idle-time id [id ...] [IDLE ms] [TIME ms-unix-time] [RETRYCOUNT count] [FORCE] [JUSTID]` | Take over pending entries of a group for another consumer, usually because the consumer that held them died: an entry is claimed when it has been idle at least `min-idle-time` since its last delivery, or when `FORCE` is given (which also claims entries that are in the stream but not pending at all, creating a PEL entry for them). A claimed entry is moved to this consumer, its delivery time is set to now (or to `IDLE` ms ago, or to the absolute `TIME` given — `IDLE` and `TIME` cannot be combined) and its delivery count is bumped (or set by `RETRYCOUNT`); `JUSTID` answers only the IDs. A repeated ID in one call is claimed once. A real claim is AOF-logged and replicated like a write (an AOF replay re-claims, so delivery counts go up by one per replay). IDs that are not in the stream (trimmed, or never added), are not idle enough, or are not pending (without `FORCE`) are left out of the reply, where Redis answers nil for them. A missing key or group is a `NOGROUP` error |
 | `XACK key group id [id ...]` | Drop entries from a group's pending list, answering how many were dropped (`0` for an ID that was not pending). A missing key or group is a `NOGROUP` error. A real change, so it is AOF-logged and replicated when it drops anything |
 | `XPENDING key group [start end count [consumer]]` | Inspect a group's pending list: with no range, the summary — how many entries are pending, the lowest and highest pending IDs (`nil` when the list is empty), and a per-consumer count of pending entries; with `start end count` (and optionally one `consumer`), the pending entries in that ID range, each as `[id, consumer, idle-ms, deliveries]`, where `idle-ms` is the milliseconds since the entry was last delivered and `deliveries` is how many times it has been delivered. Bounds are `-` / `+` / `ms` / `ms-seq`, as in `XRANGE`, and `count` must be a positive integer. A missing key or group is a `NOGROUP` error. Read-only, so no AOF, RDB, or replication change was needed, and it is safe to run on a replica |
-| `XINFO CONSUMERS key group` | Inspect a group's consumers, one entry per consumer in the order the consumers first read (or were created), each as a flat `[name, pending, idle, inactive]` array — RESP2 has no map type, so maps come back as flat key/value arrays, as in real Redis. `pending` is how many of the group's pending entries the consumer holds, `idle` is the milliseconds since the consumer last attempted to interact (an `XREADGROUP` or `XCLAIM`, whether or not it got anything back), and `inactive` is the milliseconds since it last successfully read (an `XREADGROUP` that delivered entries); a consumer created by `XGROUP CREATECONSUMER` starts with both at its creation time. A missing key or group is a `NOGROUP` error. Read-only, so no AOF, RDB, or replication change was needed, and it is safe to run on a replica. Limitation: a consumer's idle/inactive times are not carried in RDB snapshots — a restored consumer reads as just seen, at load time |
+| `XINFO CONSUMERS key group` | Inspect a group's consumers, one entry per consumer in the order the consumers first read (or were created), each as a flat `[name, pending, idle, inactive]` array — RESP2 has no map type, so maps come back as flat key/value arrays, as in real Redis. `pending` is how many of the group's pending entries the consumer holds, `idle` is the milliseconds since the consumer last attempted to interact (an `XREADGROUP` or `XCLAIM`, whether or not it got anything back), and `inactive` is the milliseconds since it last successfully read (an `XREADGROUP` that delivered entries); a consumer created by `XGROUP CREATECONSUMER` starts with both at its creation time. A missing key or group is a `NOGROUP` error. Read-only, so no AOF, RDB, or replication change was needed, and it is safe to run on a replica. Since RDB format version 6 (0.82.0) the times are carried in snapshots too, so a restored consumer keeps the idle/inactive times it had when saved |
 | `XINFO STREAM key` | Inspect a stream: its `length`, `last-generated-id`, `max-deleted-entry-id` (the highest ID a `MAXLEN` trim took away, `0-0` when nothing was trimmed), `entries-added` (every entry ever added, including trimmed ones), `groups` (how many consumer groups it has), and its `first-entry` and `last-entry` (nil when it is empty), each as `[id, [field, value, ...]]`. A missing key is an error (`ERR no such key`), as in real Redis. A stream here is a flat array, not a radix tree, so there are no `radix-tree-keys`/`radix-tree-nodes` fields to report. Read-only, so no AOF, RDB, or replication change was needed, and it is safe to run on a replica |
 | `XINFO GROUPS key` | Inspect a stream's consumer groups, one entry per group in creation order, each as a flat `[name, consumers, pending, last-delivered-id, entries-read]` array. `entries-read` is how many new entries the group has read (a pending re-read does not count) and is nil for a group that has never read, as in Redis 7.0. A missing key answers an empty array, as in real Redis. Read-only, so no AOF, RDB, or replication change was needed, and it is safe to run on a replica |
 | `ZADD key [NX \| XX] [GT \| LT] [CH] [INCR] score member [score member ...]` | Add members with scores; returns number of newly added members (updating a member's score returns `0` for that member; re-adding a member with its current score changes nothing). `NX` only adds new members, `XX` only updates existing ones, `GT`/`LT` only update when the new score is greater/smaller than the current one (new members are still added), `CH` counts changed members instead of only new ones, `INCR` acts like `ZINCRBY` for a single member and returns the new score (nil when a condition blocks the update). `NX` conflicts with `XX`, `GT` and `LT`; `GT` conflicts with `LT`; `INCR` takes exactly one pair; an increment that yields NaN is an error |
@@ -222,16 +222,21 @@ src/
              absolute expiry per field, streams as one record per
              entry with its explicit ID, plus each stream's consumer
              groups with their cursor, consumers, and pending
-             entries) to `dump.rdb` in a compact
+             entries — and, since format version 6, each consumer's
+             last-interaction and last-successful-read times, so a
+             restored consumer keeps the idle/inactive times it had
+             when saved) to `dump.rdb` in a compact
              binary format, atomically via `dump.rdb.tmp` + rename; the
              snapshot is loaded on startup before the AOF is replayed;
-             format version 5, which version 1, 2, 3, and 4 snapshots
+             format version 6, which version 1, 2, 3, 4, and 5 snapshots
              still load from (a version 1 snapshot's hash fields just
              come back without a TTL, a version 3 snapshot's
-             streams just come back without their groups, and a
+             streams just come back without their groups, a
              version 4 snapshot's streams come back with
              entries-added equal to the entries the snapshot carries
-             and their groups never having read);
+             and their groups never having read, and a version 5
+             snapshot's consumers come back as just seen, at load
+             time);
              `rdb_serialize` renders the same bytes to memory so a
              worker thread can write them for `BGSAVE`
   threadpool.c FIFO job queue with N worker threads (`--threads`); jobs
@@ -1853,3 +1858,20 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       `KEEPREF` default path is byte-identical to before;
       the RDB loader passes `KEEPREF` (it never trims).
       A second ref option is a syntax error, as in `XTRIM`.
+
+- [x] RDB consumer times (0.82.0): format version 6 carries each
+      stream consumer's last-interaction (`seen_time`) and
+      last-successful-read (`active_time`) times — two absolute
+      ms-since-epoch int64s after the consumer's name in the
+      snapshot — so `XINFO CONSUMERS` reports the idle/inactive
+      times a consumer had when saved instead of reading as just
+      seen after a restart, retiring that command's recorded
+      limitation. `store_xgroup_restore` takes the recorded times
+      (NULL for pre-v6 snapshots, which still restore consumers
+      as just seen, as before); a negative time is corrupt and
+      rejects the snapshot. The same bytes flow through `BGSAVE`
+      and a replication full sync, which both serialize through
+      `rdb_serialize`. Limitation: the times are absolute
+      wall-clock ms, so a snapshot restored on a machine whose
+      clock is skewed reads skewed idle/inactive times until the
+      consumers next interact.

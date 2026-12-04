@@ -9,7 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define RDB_VERSION 5
+#define RDB_VERSION 6
 #define RDB_MAGIC "CINDER"
 #define RDB_MAGIC_LEN 6
 #define RDB_END 0xFF
@@ -112,9 +112,12 @@ static int save_stream_entry(uint64_t ms, uint64_t seq, char *const *fields,
 
 /* One consumer group being written to the snapshot: its name, its
    last-delivered ID as a "ms-seq" string, how many new entries it
-   has read (-1 = never read), its consumer names, then its pending
-   entries, each as an ID string, a consumer name, and the recorded
-   delivery time and count. */
+   has read (-1 = never read), its consumer names — each followed,
+   since format version 6, by its last-interaction and
+   last-successful-read times as absolute ms since epoch, so a
+   restored consumer keeps the idle/inactive times it had when
+   saved — then its pending entries, each as an ID string, a
+   consumer name, and the recorded delivery time and count. */
 static int save_stream_group(const StreamGroup *g, void *arg) {
     SaveCtx *ctx = arg;
     char idbuf[48];
@@ -127,7 +130,9 @@ static int save_stream_group(const StreamGroup *g, void *arg) {
         return 1;
     }
     for (size_t i = 0; i < g->nconsumers; i++) {
-        if (w_str(ctx->f, g->consumers[i].name) < 0) {
+        if (w_str(ctx->f, g->consumers[i].name) < 0 ||
+            w_i64(ctx->f, g->consumers[i].seen_time) < 0 ||
+            w_i64(ctx->f, g->consumers[i].active_time) < 0) {
             ctx->err = 1;
             return 1;
         }
@@ -454,12 +459,15 @@ long long rdb_load(Store *s, const char *path) {
        per-field expiries; version 3 adds streams; version 4 adds
        stream consumer groups; version 5 adds the stream's
        entries-added and max-deleted-entry-id counters and each
-       group's entries-read count. A version 4 snapshot's streams
-       come back with entries-added equal to the entries the
-       snapshot carries and their groups never having read. */
+       group's entries-read count; version 6 adds each consumer's
+       last-interaction and last-successful-read times. A version 4
+       snapshot's streams come back with entries-added equal to
+       the entries the snapshot carries and their groups never
+       having read; a version 5 snapshot's consumers come back as
+       just seen, at load time. */
     if (r_u32(&r, &version) < 0 ||
         (version != 1 && version != 2 && version != 3 && version != 4 &&
-         version != 5)) {
+         version != 5 && version != 6)) {
         free(data);
         errno = EINVAL;
         return -1;
@@ -570,7 +578,9 @@ long long rdb_load(Store *s, const char *path) {
             }
             /* Version 4 carries the stream's consumer groups after
                its entries: name, last-delivered ID, entries-read
-               (version 5), consumer names, then pending entries
+               (version 5), consumer names — each followed, since
+               version 6, by its last-interaction and
+               last-successful-read times — then pending entries
                with their recorded delivery times and counts. Older
                snapshots have no groups; theirs come back from the
                AOF replay that follows, as before. An expired
@@ -640,9 +650,34 @@ long long rdb_load(Store *s, const char *path) {
                         free(key);
                         goto malformed;
                     }
+                    /* Version 6 carries each consumer's
+                       last-interaction and last-successful-read
+                       times after its name; older snapshots have
+                       none, so their consumers restore as just
+                       seen, at load time. A negative time is
+                       corrupt: times are absolute ms since epoch. */
                     int bad = 0;
-                    for (uint32_t ci = 0; ci < nc; ci++)
+                    long long *seen = NULL, *active = NULL;
+                    if (version >= 6) {
+                        seen = calloc(nc ? nc : 1, sizeof(*seen));
+                        active = calloc(nc ? nc : 1, sizeof(*active));
+                        if (!seen || !active) bad = 1;
+                    }
+                    for (uint32_t ci = 0; !bad && ci < nc; ci++) {
                         if (r_str(&r, &cons[ci]) < 0) { bad = 1; break; }
+                        if (version >= 6) {
+                            /* r_i64 takes int64_t, the store keeps
+                               long long: read through temporaries. */
+                            int64_t st, at;
+                            if (r_i64(&r, &st) < 0 || st < 0 ||
+                                r_i64(&r, &at) < 0 || at < 0) {
+                                bad = 1;
+                                break;
+                            }
+                            seen[ci] = st;
+                            active[ci] = at;
+                        }
+                    }
                     uint32_t np = 0;
                     StreamPending *pel = NULL;
                     if (!bad && r_u32(&r, &np) < 0) bad = 1;
@@ -677,10 +712,13 @@ long long rdb_load(Store *s, const char *path) {
                     if (!bad && !expired &&
                         store_xgroup_restore(s, key, gname, lms, lseq,
                                              eread,
-                                             cons, nc, pel, np) != 0)
+                                             cons, nc, seen, active,
+                                             pel, np) != 0)
                         bad = 1;
                     for (uint32_t ci = 0; ci < nc; ci++) free(cons[ci]);
                     free(cons);
+                    free(seen);
+                    free(active);
                     if (pel) {
                         for (uint32_t pi = 0; pi < np; pi++)
                             free(pel[pi].consumer);
