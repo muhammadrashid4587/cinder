@@ -40,7 +40,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.91.0"
+#define CINDER_VERSION "0.92.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -1292,17 +1292,33 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         dbuf_int(reply, n);
         return 0;
     }
-    if (strcasecmp(cmd, "EXPIRE") == 0 || strcasecmp(cmd, "PEXPIRE") == 0) {
+    if (strcasecmp(cmd, "EXPIRE") == 0 || strcasecmp(cmd, "PEXPIRE") == 0 ||
+        strcasecmp(cmd, "EXPIREAT") == 0 || strcasecmp(cmd, "PEXPIREAT") == 0) {
         /* EXPIRE key seconds [NX|XX|GT|LT], PEXPIRE the same in
            milliseconds (Redis 7): NX sets the expiry only when the
            key has none, XX only when it has one, GT only when the
            new expiry is later than the current one, LT only when it
            is earlier — a key with no expiry counts as infinite, so
-           GT never accepts it and LT always does. A condition not
-           met answers 0 and changes nothing, so it is not logged
-           and does not invalidate a WATCH. */
-        if (argc != 3 && argc != 4)
-            return dbuf_error(reply, "wrong number of arguments for 'expire' command"), 0;
+           GT never accepts it and LT always does. EXPIREAT /
+           PEXPIREAT take an absolute Unix time instead of a
+           relative one, with the same conditions; an absolute time
+           already past deletes the key at once, as in Redis (the
+           lazy expiry in store_find drops it on the next access).
+           A condition not met answers 0 and changes nothing, so it
+           is not logged and does not invalidate a WATCH. */
+        int is_ms = strcasecmp(cmd, "PEXPIRE") == 0 ||
+                    strcasecmp(cmd, "PEXPIREAT") == 0;
+        int is_abs = strcasecmp(cmd, "EXPIREAT") == 0 ||
+                     strcasecmp(cmd, "PEXPIREAT") == 0;
+        const char *lname = is_abs
+            ? (is_ms ? "pexpireat" : "expireat")
+            : (is_ms ? "pexpire" : "expire");
+        if (argc != 3 && argc != 4) {
+            char msg[64];
+            snprintf(msg, sizeof(msg),
+                     "wrong number of arguments for '%s' command", lname);
+            return dbuf_error(reply, msg), 0;
+        }
         int cond = HFIELD_EXPIRE_NONE;
         if (argc == 4) {
             if (strcasecmp(argv[3], "NX") == 0) cond = HFIELD_EXPIRE_NX;
@@ -1312,9 +1328,57 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             else return dbuf_error(reply, "syntax error"), 0;
         }
         long long t;
-        if (!parse_ll(argv[2], &t) || t < 0)
-            return dbuf_error(reply, "invalid expire time in 'expire' command"), 0;
-        long long at = strcasecmp(cmd, "EXPIRE") == 0 ? now_ms() + t * 1000 : now_ms() + t;
+        if (!parse_ll(argv[2], &t)) {
+            char msg[64];
+            snprintf(msg, sizeof(msg),
+                     "invalid expire time in '%s' command", lname);
+            return dbuf_error(reply, msg), 0;
+        }
+        long long at;
+        if (is_abs) {
+            /* Absolute Unix time: seconds need the ms conversion,
+               which must not overflow. A past time is allowed — it
+               deletes the key, as in Redis. */
+            if (!is_ms) {
+                if (t > LLONG_MAX / 1000) {
+                    char msg[64];
+                    snprintf(msg, sizeof(msg),
+                             "invalid expire time in '%s' command", lname);
+                    return dbuf_error(reply, msg), 0;
+                }
+                at = t * 1000;
+            } else {
+                at = t;
+            }
+        } else {
+            /* Relative: a negative TTL is an error. The addition
+               must not overflow. */
+            if (t < 0) {
+                char msg[64];
+                snprintf(msg, sizeof(msg),
+                         "invalid expire time in '%s' command", lname);
+                return dbuf_error(reply, msg), 0;
+            }
+            long long delta;
+            if (!is_ms) {
+                if (t > LLONG_MAX / 1000) {
+                    char msg[64];
+                    snprintf(msg, sizeof(msg),
+                             "invalid expire time in '%s' command", lname);
+                    return dbuf_error(reply, msg), 0;
+                }
+                delta = t * 1000;
+            } else {
+                delta = t;
+            }
+            if (delta > LLONG_MAX - now_ms()) {
+                char msg[64];
+                snprintf(msg, sizeof(msg),
+                         "invalid expire time in '%s' command", lname);
+                return dbuf_error(reply, msg), 0;
+            }
+            at = now_ms() + delta;
+        }
         int ok = store_expire_cond(g_store, argv[1], at, cond);
         dbuf_int(reply, ok);
         return ok ? 1 : 0;
@@ -5259,7 +5323,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "MSET", "MGET", "GETDEL", "GETEX",
             "SETNX", "SETEX", "GETSET", "APPEND", "STRLEN",
             "GETRANGE", "SETRANGE", "SETBIT", "GETBIT", "BITCOUNT", "BITOP", "BITFIELD",
-            "DEL", "EXISTS", "EXPIRE", "PEXPIRE", "TTL", "PTTL", "INCR", "DECR",
+            "DEL", "EXISTS", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "INCR", "DECR",
             "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
             "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM",
             "LMOVE",

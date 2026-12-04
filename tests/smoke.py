@@ -182,6 +182,44 @@ def main():
               ("error", "ERR syntax error"))
         check("EXPIRE too many args", c.cmd("EXPIRE", "expcond", "100", "NX", "XX"),
               ("error", "ERR wrong number of arguments for 'expire' command"))
+        # EXPIREAT / PEXPIREAT: absolute Unix times, same conditions;
+        # a time already past deletes the key at once, as in Redis.
+        now_s = int(time.time())
+        now_ms = int(time.time() * 1000)
+        check("SET expat", c.cmd("SET", "expat", "v"), "OK")
+        check("EXPIREAT", c.cmd("EXPIREAT", "expat", str(now_s + 100)), 1)
+        check("TTL expat ~", 99 <= c.cmd("TTL", "expat") <= 100, True)
+        check("EXPIREAT NX has expiry", c.cmd("EXPIREAT", "expat", str(now_s + 200), "NX"), 0)
+        check("EXPIREAT XX has expiry", c.cmd("EXPIREAT", "expat", str(now_s + 500), "XX"), 1)
+        check("TTL expat 500 ~", 499 <= c.cmd("TTL", "expat") <= 500, True)
+        check("EXPIREAT GT shorter", c.cmd("EXPIREAT", "expat", str(now_s + 10), "GT"), 0)
+        check("EXPIREAT GT longer", c.cmd("EXPIREAT", "expat", str(now_s + 900), "GT"), 1)
+        check("EXPIREAT LT longer", c.cmd("EXPIREAT", "expat", str(now_s + 1000), "LT"), 0)
+        check("EXPIREAT LT shorter", c.cmd("EXPIREAT", "expat", str(now_s + 10), "LT"), 1)
+        check("TTL expat 10 ~", 9 <= c.cmd("TTL", "expat") <= 10, True)
+        check("PEXPIREAT", c.cmd("PEXPIREAT", "expat", str(now_ms + 5000)), 1)
+        check("PTTL expat ~", 4900 <= c.cmd("PTTL", "expat") <= 5000, True)
+        check("EXPIREAT missing", c.cmd("EXPIREAT", "ghost", str(now_s + 100)), 0)
+        check("EXPIREAT past deletes", c.cmd("EXPIREAT", "expat", str(now_s - 100)), 1)
+        check("GET expat gone", c.cmd("GET", "expat"), None)
+        check("TTL expat gone", c.cmd("TTL", "expat"), -2)
+        # A past time whose condition is not met deletes nothing:
+        # GT never accepts a key with no expiry (it counts as infinite).
+        check("SET expat2", c.cmd("SET", "expat2", "v"), "OK")
+        check("EXPIREAT past GT no expiry", c.cmd("EXPIREAT", "expat2", str(now_s - 100), "GT"), 0)
+        check("GET expat2 kept", c.cmd("GET", "expat2"), "v")
+        check("PEXPIREAT past deletes", c.cmd("PEXPIREAT", "expat2", str(now_ms - 1000)), 1)
+        check("GET expat2 gone", c.cmd("GET", "expat2"), None)
+        check("EXPIREAT bad time", c.cmd("EXPIREAT", "name", "abc"),
+              ("error", "ERR invalid expire time in 'expireat' command"))
+        check("PEXPIREAT bad option", c.cmd("PEXPIREAT", "name", str(now_ms + 1000), "NOPE"),
+              ("error", "ERR syntax error"))
+        check("EXPIREAT too many args", c.cmd("EXPIREAT", "name", str(now_s + 100), "NX", "XX"),
+              ("error", "ERR wrong number of arguments for 'expireat' command"))
+        check("EXPIREAT overflow", c.cmd("EXPIREAT", "name", "9223372036854775807"),
+              ("error", "ERR invalid expire time in 'expireat' command"))
+        check("COMMAND lists EXPIREAT", "EXPIREAT" in c.cmd("COMMAND"), True)
+        check("COMMAND lists PEXPIREAT", "PEXPIREAT" in c.cmd("COMMAND"), True)
         # A real conditional EXPIRE invalidates a WATCH; a condition
         # not met does not.
         ce = Client(PORT)
@@ -4676,7 +4714,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.91.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.92.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
