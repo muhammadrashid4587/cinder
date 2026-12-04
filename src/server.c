@@ -40,7 +40,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.78.0"
+#define CINDER_VERSION "0.79.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -2442,6 +2442,35 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         if (g_max_entries) store_evict_lru(g_store, g_max_entries);
         dbuf_bulk(reply, idbuf, strlen(idbuf));
         /* A real write, so it is logged to the AOF, replicated,
+           and invalidates a WATCH on the key. */
+        return 1;
+    }
+    if (strcasecmp(cmd, "XTRIM") == 0) {
+        /* XTRIM key MAXLEN [~] threshold: trim the oldest entries
+           until at most threshold remain, and answer how many were
+           removed. Only the MAXLEN strategy is implemented so far;
+           MINID, and the KEEPREF / DELREF / ACKED options, are a
+           later slice. */
+        if (argc < 4 || argc > 5)
+            return dbuf_error(reply, "wrong number of arguments for 'xtrim' command"), 0;
+        if (strcasecmp(argv[2], "MAXLEN") != 0)
+            return dbuf_error(reply, "syntax error"), 0;
+        int i = 3;
+        if (argc == 5) {
+            if (strcmp(argv[3], "~") != 0)
+                return dbuf_error(reply, "syntax error"), 0;
+            i = 4;
+        }
+        long long maxlen;
+        if (!parse_ll(argv[i], &maxlen) || maxlen < 0)
+            return dbuf_error(reply, "invalid MAXLEN"), 0;
+        long long trimmed = 0;
+        int rc = store_xtrim(g_store, argv[1], maxlen, &trimmed);
+        if (rc == -1)
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        dbuf_int(reply, trimmed);
+        if (trimmed == 0) return 0;
+        /* A real trim, so it is logged to the AOF, replicated,
            and invalidates a WATCH on the key. */
         return 1;
     }
@@ -5161,7 +5190,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "HINCRBYFLOAT", "HSCAN",
             "HEXPIRE", "HPEXPIRE", "HEXPIREAT", "HPEXPIREAT",
             "HTTL", "HPTTL", "HPERSIST",
-            "XADD", "XRANGE", "XREVRANGE", "XLEN", "XREAD",
+            "XADD", "XTRIM", "XRANGE", "XREVRANGE", "XLEN", "XREAD",
             "XGROUP", "XREADGROUP", "XACK", "XPENDING", "XCLAIM", "XINFO",
             "ZADD", "ZSCORE", "ZMSCORE", "ZDIFF", "ZUNION", "ZINTER", "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE", "ZCARD", "ZRANGE", "ZREVRANGE", "ZRANGEBYSCORE",
             "ZREVRANGEBYSCORE", "ZRANGEBYLEX", "ZLEXCOUNT", "ZREM",

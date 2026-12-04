@@ -1180,6 +1180,58 @@ def main():
         cx.close()
         check("COMMAND lists XADD", "XADD" in c.cmd("COMMAND"), True)
         check("XADD cleanup", c.cmd("DEL", "xstream", "xstream2", "xlen", "xlen0", "xttl", "xwatchkey"), 4)
+        # XTRIM: trim a stream to a MAXLEN, answering how many
+        # entries were removed; the oldest go first, the TTL
+        # survives, and trimming to 0 deletes the key. A no-op
+        # trim changes nothing.
+        check("XTRIM setup 1", c.cmd("XADD", "xtrimstream", "1000-1", "a", "1"), "1000-1")
+        check("XTRIM setup 2", c.cmd("XADD", "xtrimstream", "1000-2", "a", "2"), "1000-2")
+        check("XTRIM setup 3", c.cmd("XADD", "xtrimstream", "2000-0", "a", "3"), "2000-0")
+        check("XTRIM setup 4", c.cmd("XADD", "xtrimstream", "3000-0", "a", "4"), "3000-0")
+        check("XTRIM to 2", c.cmd("XTRIM", "xtrimstream", "MAXLEN", "2"), 2)
+        check("XTRIM len after", c.cmd("XLEN", "xtrimstream"), 2)
+        check("XTRIM oldest gone",
+              c.cmd("XRANGE", "xtrimstream", "-", "+"),
+              [["2000-0", ["a", "3"]], ["3000-0", ["a", "4"]]])
+        check("XTRIM max-deleted",
+              c.cmd("XINFO", "STREAM", "xtrimstream")[5], "1000-2")
+        check("XTRIM no-op", c.cmd("XTRIM", "xtrimstream", "MAXLEN", "2"), 0)
+        check("XTRIM approx", c.cmd("XTRIM", "xtrimstream", "MAXLEN", "~", "1"), 1)
+        check("XTRIM len after approx", c.cmd("XLEN", "xtrimstream"), 1)
+        check("XTRIM ttl setup", c.cmd("EXPIRE", "xtrimstream", "100"), 1)
+        check("XTRIM ttl keeps", c.cmd("XTRIM", "xtrimstream", "MAXLEN", "1"), 0)
+        check("TTL after XTRIM ~", 99 <= c.cmd("TTL", "xtrimstream") <= 100, True)
+        check("XTRIM to 0 deletes", c.cmd("XTRIM", "xtrimstream", "MAXLEN", "0"), 1)
+        check("XTRIM deleted gone", c.cmd("EXISTS", "xtrimstream"), 0)
+        check("XTRIM missing key", c.cmd("XTRIM", "nope", "MAXLEN", "5"), 0)
+        check("XTRIM wrongtype", c.cmd("XTRIM", "after", "MAXLEN", "5"), wrongtype)
+        check("XTRIM bad maxlen", c.cmd("XTRIM", "xtrimstream", "MAXLEN", "x"),
+              ("error", "ERR invalid MAXLEN"))
+        check("XTRIM negative maxlen", c.cmd("XTRIM", "xtrimstream", "MAXLEN", "-1"),
+              ("error", "ERR invalid MAXLEN"))
+        check("XTRIM minid not yet", c.cmd("XTRIM", "xtrimstream", "MINID", "1000-1"),
+              ("error", "ERR syntax error"))
+        check("XTRIM no args", c.cmd("XTRIM", "xtrimstream"),
+              ("error", "ERR wrong number of arguments for 'xtrim' command"))
+        # A real XTRIM invalidates a WATCH on the key; a no-op
+        # trim does not.
+        check("XTRIM watch setup", c.cmd("XADD", "xwatchtrim", "1000-1", "a", "1"), "1000-1")
+        check("XTRIM watch setup 2", c.cmd("XADD", "xwatchtrim", "1000-2", "a", "2"), "1000-2")
+        cx = Client(PORT)
+        check("WATCH xtrim", c.cmd("WATCH", "xwatchtrim"), "OK")
+        check("other client XTRIM", cx.cmd("XTRIM", "xwatchtrim", "MAXLEN", "1"), 1)
+        check("MULTI xtrim watch", c.cmd("MULTI"), "OK")
+        check("MULTI xtrim SET queued", c.cmd("SET", "xwatchtrimkey", "v1"), "QUEUED")
+        check("EXEC xtrim watch aborts", c.cmd("EXEC"), None)
+        check("xwatchtrimkey unchanged after abort", c.cmd("GET", "xwatchtrimkey"), None)
+        check("WATCH xtrim again", c.cmd("WATCH", "xwatchtrim"), "OK")
+        check("other client XTRIM no-op", cx.cmd("XTRIM", "xwatchtrim", "MAXLEN", "1"), 0)
+        check("MULTI xtrim watch 2", c.cmd("MULTI"), "OK")
+        check("MULTI xtrim SET queued 2", c.cmd("SET", "xwatchtrimkey", "v1"), "QUEUED")
+        check("EXEC xtrim watch runs", c.cmd("EXEC"), ["OK"])
+        cx.close()
+        check("COMMAND lists XTRIM", "XTRIM" in c.cmd("COMMAND"), True)
+        check("XTRIM cleanup", c.cmd("DEL", "xtrimstream", "xwatchtrim", "xwatchtrimkey"), 2)
         # XRANGE / XLEN: read a stream back, by ID range, by bare-ms
         # bound, and with COUNT; wrong-type, bad-bound and bad-option
         # errors. A missing key reads as empty.
@@ -4130,7 +4182,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.78.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.79.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

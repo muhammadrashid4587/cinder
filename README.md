@@ -5,7 +5,7 @@ Single-threaded, `epoll`-based event loop for commands, RESP protocol, strings, 
 sets, hashes, sorted sets, HyperLogLog (`PFADD`/`PFCOUNT`/`PFMERGE`), geo
 (`GEOADD`/`GEODIST`/`GEOPOS`/`GEOHASH`/`GEOSEARCH`/`GEOSEARCHSTORE`/`GEORADIUS`/
 `GEORADIUSBYMEMBER`/`GEORADIUS_RO`/`GEORADIUSBYMEMBER_RO`) and streams
-(`XADD` / `XRANGE` / `XREVRANGE` / `XLEN` / `XREAD` / `XGROUP` /
+(`XADD` / `XTRIM` / `XRANGE` / `XREVRANGE` / `XLEN` / `XREAD` / `XGROUP` /
 `XREADGROUP` / `XACK` / `XPENDING` / `XCLAIM` / `XINFO`) with TTLs, approximate LRU eviction, and an append-only file for
 durability, plus a small worker thread pool (`--threads`, default 1)
 that runs background saves (`BGSAVE`) off the event loop, and a dedicated
@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.78.0.
+Version 0.79.0.
 
 ## Why
 
@@ -124,6 +124,7 @@ OK
 | `HTTL key FIELDS numfields field [field ...]`, `HPTTL key FIELDS numfields field [field ...]` | Remaining TTL of one or more hash fields, in seconds / milliseconds; one integer reply per field: `-1` the field has no expiry, `-2` the key or the field does not exist |
 | `HPERSIST key FIELDS numfields field [field ...]` | Remove the expiry from one or more hash fields; one integer reply per field: `1` an expiry was removed, `-1` the field had none, `-2` the key or the field does not exist |
 | `XADD key [MAXLEN [~] threshold] id field value [field value ...]` | Append one entry to a stream, creating it when missing; the ID is `*` (auto: the current ms, sequence 0, or one past the top ID when the ms is not ahead of it), `ms-seq` (explicit), or `ms-*` / `ms-` (partial: the ms given, the sequence auto-filled); answers the new ID as a bulk string. An ID equal to or smaller than the top ID is an error, as is `0-0` and a malformed ID; `MAXLEN` trims the oldest entries until at most `threshold` remain (`~` trims exactly the same way), and trimming the last entry deletes the key. Preserves the TTL, invalidates a `WATCH`, and is AOF-logged with the resolved ID (so a replay reproduces the exact entries) and replicated; a replica re-resolves `*` itself, so the entry order and contents match there but the ms part of an auto ID can differ. The entries are read back with `XRANGE` / `XREVRANGE` / `XLEN` / `XREAD` below |
+| `XTRIM key MAXLEN [~] threshold` | Trim the oldest entries of a stream until at most `threshold` remain, and answer how many entries were removed. The highest ID trimmed away becomes the stream's `max-deleted-entry-id` (visible through `XINFO STREAM`); trimming to `0` deletes the key, as `MAXLEN 0` on `XADD` does; the key's TTL is preserved when it survives, and a trim that removes nothing changes nothing, so it is not logged and does not invalidate a `WATCH`. Trimmed entries stay in the consumer groups' pending lists (Redis's `KEEPREF` behaviour, the default there) — a pending read already skips entries that are no longer in the stream. Only the `MAXLEN` strategy is implemented so far; `MINID` and the `KEEPREF` / `DELREF` / `ACKED` options are a later slice. A real trim is AOF-logged and replicated, invalidates a `WATCH`, and survives a restart through the AOF and RDB snapshots (the snapshot carries the entries that remain) |
 | `XRANGE key start end [COUNT count]` | The entries whose IDs fall in `[start, end]` inclusive, in ID order, each as `[id, [field, value, ...]]`; bounds are `-` (the minimum ID), `+` (the maximum ID), `ms` (the whole millisecond: `ms-0` as a start bound, `ms-MAX` as an end bound) or `ms-seq`; `COUNT` limits the entries returned (`0` returns none, a negative count is an error). An empty array when the key is missing or the range is empty, including a start above the end. Read-only, so no AOF, RDB, or replication change was needed, and it is safe to run on a replica |
 | `XREVRANGE key end start [COUNT count]` | The entries whose IDs fall in `[start, end]` inclusive, in reverse ID order (highest first), each as `[id, [field, value, ...]]`; the bounds are given end-first, as in Redis, and parsed the same way as `XRANGE`'s (`-` / `+` / `ms` / `ms-seq`, a bare ms covering the whole millisecond); `COUNT` takes the highest IDs first (`0` returns none, a negative count is an error). An empty array when the key is missing or the range is empty, including a start above the end. Read-only, so no AOF, RDB, or replication change was needed, and it is safe to run on a replica |
 | `XLEN key` | Number of entries in a stream (`0` when missing); read-only |
@@ -696,7 +697,16 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
             # a `WATCH`, `COMMAND` listing it, and an AOF restart,
             # an RDB snapshot and a replication full sync each
             # carrying a stream's entries and top ID, plus a live
-            # streamed `XADD` landing on the replica), and `XRANGE` /
+            # streamed `XADD` landing on the replica), and `XTRIM`
+            # checks (trimming to a `MAXLEN` and answering the count,
+            # the `~` form, the oldest entries going first and the
+            # highest trimmed ID becoming the max-deleted-entry-id,
+            # a no-op trim changing nothing, trimming to `0`
+            # deleting the key, the TTL surviving a trim, a missing
+            # key trimming nothing, wrong-type, bad-`MAXLEN` and
+            # `MINID`-not-yet errors, a real trim invalidating a
+            # `WATCH` while a no-op trim does not, and `COMMAND`
+            # listing it), and `XRANGE` /
             # `XLEN` checks (the full range, a sub-range, bare-ms
             # start and end bounds, an empty and a reversed range,
             # `COUNT` and `COUNT 0`, a missing key reading as empty,
@@ -1778,3 +1788,22 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       set that changes neither the ID nor the counter changes
       nothing, so it is not logged and does not invalidate a
       `WATCH`. No snapshot format change was needed.
+
+- [x] `XTRIM` for streams (0.79.0): `XTRIM key MAXLEN [~]
+      threshold` trims the oldest entries of a stream until at most
+      `threshold` remain and answers how many were removed — the
+      standalone form of the `MAXLEN` trim `XADD` already had, so
+      the trim loop is now a shared helper (`stream_trim_front`)
+      used by both. The highest ID trimmed away becomes the
+      stream's `max-deleted-entry-id`, trimming to `0` deletes the
+      key, the key's TTL is preserved when it survives, and a trim
+      that removes nothing changes nothing, so it is not logged
+      and does not invalidate a `WATCH`. Trimmed entries stay in
+      the consumer groups' pending lists (Redis's `KEEPREF`
+      behaviour, the default there); a pending read already skips
+      entries that are no longer in the stream. A real trim is
+      AOF-logged and replicated and invalidates a `WATCH`, and
+      survives a restart through the AOF and through RDB snapshots
+      (the snapshot carries the entries that remain). Only the
+      `MAXLEN` strategy is implemented so far; `MINID` and the
+      `KEEPREF` / `DELREF` / `ACKED` options are a later slice.

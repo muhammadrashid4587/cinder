@@ -848,6 +848,20 @@ int store_geosearch(Store *s, const char *key, double clon, double clat,
 int store_xadd(Store *s, const char *key, const char *id,
                char *const *pairs, int nfields, long long maxlen,
                char *id_out);
+/* XTRIM: trim a stream from the front until at most maxlen entries
+   remain (the MAXLEN strategy; "~" is accepted by the caller and
+   trims exactly the same way, as in XADD). *trimmed_out holds how
+   many entries were removed. A trim that empties the stream deletes
+   the key, as in Redis, so a snapshot or a full sync never has to
+   carry an empty stream; the key's TTL is preserved when it
+   survives, and a trim that removes anything bumps the version (a
+   WATCH on the key is invalidated). Trimmed entries stay in the
+   consumer groups' pending lists (Redis's KEEPREF behaviour, the
+   default there): a pending read already skips entries that are no
+   longer in the stream. Returns 0 on success (a missing key trims
+   nothing), -1 = the key holds a non-stream value. */
+int store_xtrim(Store *s, const char *key, long long maxlen,
+                long long *trimmed_out);
 /* XLEN: the number of entries in a stream (0 when the key is
    missing), -1 = the key holds a non-stream value. A read, so it
    changes nothing and bumps only the key's last-access clock. */

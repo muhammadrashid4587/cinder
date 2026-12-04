@@ -37,6 +37,7 @@ static int entry_expired(const Entry *e) {
 static void entry_touch(Store *s, Entry *e);
 static int entry_purge_expired_fields(Store *s, Entry *e, Entry **pp);
 static void stream_free(Stream *st);
+static long long stream_trim_front(Stream *st, long long maxlen);
 
 Store *store_new(void) {
     Store *s = calloc(1, sizeof(Store));
@@ -4333,17 +4334,7 @@ int store_xadd(Store *s, const char *key, const char *id,
        trim that empties the stream deletes the key, as in Redis, so
        a snapshot or a full sync never has to carry an empty stream. */
     if (maxlen >= 0) {
-        while ((long long)st->len > maxlen) {
-            /* The entries leave in ID order, so the last one
-               trimmed is the highest ID trimmed away — that is
-               what XINFO STREAM reports as max-deleted-entry-id. */
-            st->max_del_ms = st->entries[0].ms;
-            st->max_del_seq = st->entries[0].seq;
-            stream_entry_free(&st->entries[0]);
-            memmove(&st->entries[0], &st->entries[1],
-                    (st->len - 1) * sizeof(*st->entries));
-            st->len--;
-        }
+        stream_trim_front(st, maxlen);
         if (st->len == 0) {
             snprintf(id_out, 48, "%llu-%llu",
                      (unsigned long long)ms, (unsigned long long)seq);
@@ -4355,6 +4346,46 @@ int store_xadd(Store *s, const char *key, const char *id,
     entry_touch(s, e);
     snprintf(id_out, 48, "%llu-%llu",
              (unsigned long long)ms, (unsigned long long)seq);
+    return 0;
+}
+
+/* Trim a stream from the front (the oldest entries go first) until
+   at most maxlen remain; returns how many entries were removed.
+   The entries leave in ID order, so the last one trimmed is the
+   highest ID trimmed away — that is what XINFO STREAM reports as
+   max-deleted-entry-id. Shared by XADD's MAXLEN and by XTRIM. */
+static long long stream_trim_front(Stream *st, long long maxlen) {
+    long long trimmed = 0;
+    while ((long long)st->len > maxlen) {
+        st->max_del_ms = st->entries[0].ms;
+        st->max_del_seq = st->entries[0].seq;
+        stream_entry_free(&st->entries[0]);
+        memmove(&st->entries[0], &st->entries[1],
+                (st->len - 1) * sizeof(*st->entries));
+        st->len--;
+        trimmed++;
+    }
+    return trimmed;
+}
+
+int store_xtrim(Store *s, const char *key, long long maxlen,
+                long long *trimmed_out) {
+    Entry *e = store_find(s, key, NULL);
+    if (!e) {
+        *trimmed_out = 0;
+        return 0;
+    }
+    if (e->type != ENTRY_STREAM) return -1;
+    Stream *st = e->stream;
+    long long trimmed = stream_trim_front(st, maxlen);
+    *trimmed_out = trimmed;
+    if (trimmed == 0) return 0;
+    if (st->len == 0) {
+        store_del(s, key);
+        return 0;
+    }
+    e->last_access = ++s->clock;
+    entry_touch(s, e);
     return 0;
 }
 
