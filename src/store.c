@@ -665,6 +665,78 @@ static void entry_free(Entry *e) {
     free(e);
 }
 
+/* Tombstones: the last 1024 deleted keys keep the version their
+   deletion stamped, so WATCH can tell a key was created and deleted
+   again — without one, a missing key reads version 0 before and
+   after the round trip, and the abort is not detected. The table is
+   bounded: when it is full the oldest tombstone goes, so under very
+   heavy delete churn a round trip older than the table can still
+   slip past a watch. */
+#define TOMBSTONE_CAP 1024
+
+/* Record that key was deleted: stamp it with the next modification
+   sequence number, so any WATCH recorded before the deletion reads
+   a different version afterwards. */
+static void store_tombstone_note(Store *s, const char *key) {
+    unsigned long long ver = ++s->mod_seq;
+    for (size_t i = 0; i < s->tombs_len; i++) {
+        if (s->tombs[i].key && strcmp(s->tombs[i].key, key) == 0) {
+            s->tombs[i].version = ver;
+            s->tombs[i].seq = ++s->tombs_seq;
+            return;
+        }
+    }
+    if (!s->tombs) {
+        s->tombs = calloc(TOMBSTONE_CAP, sizeof(Tombstone));
+        if (!s->tombs) return;
+        s->tombs_cap = TOMBSTONE_CAP;
+    }
+    size_t slot;
+    if (s->tombs_len < s->tombs_cap) {
+        slot = s->tombs_len++;
+    } else {
+        /* Full: evict the oldest tombstone. */
+        slot = 0;
+        for (size_t i = 1; i < s->tombs_len; i++)
+            if (s->tombs[i].seq < s->tombs[slot].seq) slot = i;
+        free(s->tombs[slot].key);
+        s->tombs[slot].key = NULL;
+    }
+    s->tombs[slot].key = strdup(key);
+    if (!s->tombs[slot].key) return;
+    s->tombs[slot].version = ver;
+    s->tombs[slot].seq = ++s->tombs_seq;
+}
+
+/* The version a deleted key's tombstone carries, or 0 when the key
+   was never deleted recently. */
+static unsigned long long store_tombstone_version(Store *s,
+                                                  const char *key) {
+    for (size_t i = 0; i < s->tombs_len; i++)
+        if (s->tombs[i].key && strcmp(s->tombs[i].key, key) == 0)
+            return s->tombs[i].version;
+    return 0;
+}
+
+/* Drop every tombstone: a flush wipes the slate, and the flush
+   sequence already invalidates every watch. */
+static void store_tombstones_clear(Store *s) {
+    for (size_t i = 0; i < s->tombs_len; i++) {
+        free(s->tombs[i].key);
+        s->tombs[i].key = NULL;
+        s->tombs[i].version = 0;
+        s->tombs[i].seq = 0;
+    }
+    s->tombs_len = 0;
+}
+
+/* Drop a key from the store: note the deletion for WATCH, then free
+   the entry. The caller has already unlinked it from its bucket. */
+static void store_drop_entry(Store *s, Entry *e) {
+    store_tombstone_note(s, e->key);
+    entry_free(e);
+}
+
 static ZSet *zset_new(void) {
     ZSet *z = calloc(1, sizeof(ZSet));
     if (!z) return NULL;
@@ -866,7 +938,7 @@ static int entry_purge_expired_fields(Store *s, Entry *e, Entry **pp) {
     if (hash_purge_expired(e->hash, now_ms()) == 0) return 0;
     if (e->hash->len == 0) {
         *pp = e->next;
-        entry_free(e);
+        store_drop_entry(s, e);
         s->count--;
         return 1;
     }
@@ -1013,6 +1085,7 @@ void store_free(Store *s) {
     if (!s) return;
     store_flush(s);
     free(s->buckets);
+    free(s->tombs);
     free(s);
 }
 
@@ -1048,7 +1121,7 @@ static Entry *store_find(Store *s, const char *key, Entry ***prev_out) {
         if (strcmp(e->key, key) == 0) {
             if (entry_expired(e)) {
                 *prev = e->next;
-                entry_free(e);
+                store_drop_entry(s, e);
                 s->count--;
                 return NULL;
             }
@@ -1817,7 +1890,7 @@ int store_del(Store *s, const char *key) {
     Entry *e = store_find(s, key, &pp);
     if (!e) return 0;
     *pp = e->next;
-    entry_free(e);
+    store_drop_entry(s, e);
     s->count--;
     return 1;
 }
@@ -1871,13 +1944,19 @@ void store_flush(Store *s) {
     s->count = 0;
     /* Every key is gone at once, so every watch is dirty — even a
        watch on a key that did not exist, whose version reads 0
-       before and after. */
+       before and after. The tombstones go too: the flush sequence
+       already invalidates every watch. */
+    store_tombstones_clear(s);
     s->flush_seq++;
 }
 
 unsigned long long store_key_version(Store *s, const char *key) {
     Entry *e = store_find(s, key, NULL);
-    return e ? e->version : 0;
+    if (e) return e->version;
+    /* Gone — but a recent deletion still counts as a change, so a
+       create-plus-delete round trip reads as a new version instead
+       of 0 again. */
+    return store_tombstone_version(s, key);
 }
 
 unsigned long long store_flush_seq(Store *s) {
@@ -1895,7 +1974,7 @@ size_t store_expire_scan(Store *s, size_t sample_buckets) {
             Entry *next = e->next;
             if (entry_expired(e)) {
                 *pp = next;
-                entry_free(e);
+                store_drop_entry(s, e);
                 s->count--;
                 removed++;
             } else if (e->type == ENTRY_HASH &&
@@ -1949,7 +2028,7 @@ size_t store_keys_matching(Store *s, const char *pattern, char ***keys_out) {
             Entry *next = e->next;
             if (entry_expired(e)) {
                 *pp = next;
-                entry_free(e);
+                store_drop_entry(s, e);
                 s->count--;
             } else if (e->type == ENTRY_HASH &&
                        entry_purge_expired_fields(s, e, pp)) {
@@ -2051,7 +2130,7 @@ size_t store_evict_lru(Store *s, size_t max_entries) {
         }
         if (!victim) break; /* sampled only empty buckets; table is sparse */
         *victim_pp = victim->next;
-        entry_free(victim);
+        store_drop_entry(s, victim);
         s->count--;
         evicted++;
     }
@@ -2133,7 +2212,7 @@ static char *store_list_pop(Store *s, const char *key, int *wrongtype,
     if (e->list->len == 0) {
         /* A list emptied by popping is gone, as in Redis. */
         *pp = e->next;
-        entry_free(e);
+        store_drop_entry(s, e);
         s->count--;
     } else {
         e->last_access = ++s->clock;
@@ -2314,7 +2393,7 @@ int store_ltrim(Store *s, const char *key, long long start, long long stop) {
     if (start > stop || start >= len) {
         /* Empty range: the key is gone, as in Redis. */
         *pp = e->next;
-        entry_free(e);
+        store_drop_entry(s, e);
         s->count--;
         return 0;
     }
@@ -2429,7 +2508,7 @@ long long store_srem(Store *s, const char *key, const char *member) {
     if (e->set->len == 0) {
         /* A set emptied by removing is gone, as in Redis. */
         *pp = e->next;
-        entry_free(e);
+        store_drop_entry(s, e);
         s->count--;
     } else {
         e->last_access = ++s->clock;
@@ -2592,7 +2671,7 @@ long long store_hdel(Store *s, const char *key, const char *field) {
     if (e->hash->len == 0) {
         /* A hash emptied by removing is gone, as in Redis. */
         *pp = e->next;
-        entry_free(e);
+        store_drop_entry(s, e);
         s->count--;
     } else {
         e->last_access = ++s->clock;
@@ -2814,7 +2893,7 @@ int store_hexpire_field(Store *s, const char *key, const char *field,
         hash_remove(e->hash, field);
         if (e->hash->len == 0) {
             *pp = e->next;
-            entry_free(e);
+            store_drop_entry(s, e);
             s->count--;
         } else {
             e->last_access = ++s->clock;
@@ -2931,7 +3010,7 @@ long long store_zrem(Store *s, const char *key, const char *member) {
     if (e->zset->len == 0) {
         /* A sorted set emptied by removing is gone, as in Redis. */
         *pp = e->next;
-        entry_free(e);
+        store_drop_entry(s, e);
         s->count--;
     } else {
         e->last_access = ++s->clock;
@@ -3333,7 +3412,7 @@ long long store_zremrangebyscore(Store *s, const char *key, double min,
     if (z->len == 0) {
         /* A sorted set emptied by removing is gone, as in Redis. */
         *pp = e->next;
-        entry_free(e);
+        store_drop_entry(s, e);
         s->count--;
     } else {
         e->last_access = ++s->clock;
@@ -3373,7 +3452,7 @@ long long store_zremrangebyrank(Store *s, const char *key, long long start,
     if (z->len == 0) {
         /* A sorted set emptied by removing is gone, as in Redis. */
         *pp = e->next;
-        entry_free(e);
+        store_drop_entry(s, e);
         s->count--;
     } else {
         e->last_access = ++s->clock;
@@ -3423,7 +3502,7 @@ long long store_zremrangebylex(Store *s, const char *key, const char *min,
     if (z->len == 0) {
         /* A sorted set emptied by removing is gone, as in Redis. */
         *pp = e->next;
-        entry_free(e);
+        store_drop_entry(s, e);
         s->count--;
     } else {
         e->last_access = ++s->clock;
@@ -3544,7 +3623,7 @@ int store_zpop(Store *s, const char *key, long long count, int from_max,
     if (z->len == 0) {
         /* A sorted set emptied by popping is gone, as in Redis. */
         *pp = e->next;
-        entry_free(e);
+        store_drop_entry(s, e);
         s->count--;
     } else {
         e->last_access = ++s->clock;

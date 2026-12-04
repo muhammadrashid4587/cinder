@@ -165,6 +165,12 @@ typedef struct Entry {
     struct Entry *next;
 } Entry;
 
+typedef struct Tombstone {
+    char *key; /* key of a deleted entry, so WATCH can still see it */
+    unsigned long long version; /* the sequence the deletion stamped */
+    unsigned long long seq; /* insertion order, for evicting the oldest */
+} Tombstone;
+
 typedef struct Store {
     Entry **buckets;
     size_t cap;
@@ -175,6 +181,13 @@ typedef struct Store {
     unsigned long long flush_seq; /* increments on every FLUSHALL, so
                                      a flush invalidates even a watch
                                      on a key that did not exist */
+    Tombstone *tombs; /* versions of recently deleted keys, so a
+                         create-plus-delete round trip still
+                         invalidates a WATCH (a missing key reads
+                         version 0 again without one) */
+    size_t tombs_cap; /* allocated tombstone slots */
+    size_t tombs_len; /* tombstones in use */
+    unsigned long long tombs_seq; /* insertion counter for tombstones */
 } Store;
 
 long long now_ms(void);
@@ -316,8 +329,11 @@ int store_expire(Store *s, const char *key, long long expire_at);
 long long store_ttl_ms(Store *s, const char *key);
 size_t store_size(Store *s);
 void store_flush(Store *s);
-/* Version of a key as WATCH sees it: the entry's version, or 0 when
-   the key is missing or expired. */
+/* Version of a key as WATCH sees it: the entry's version, or the
+   tombstone version when the key was recently deleted (so a
+   create-plus-delete round trip still reads as a change), or 0
+   when the key is missing or expired and was never deleted
+   recently. */
 unsigned long long store_key_version(Store *s, const char *key);
 /* How many FLUSHALLs have run; WATCH records it alongside the key
    version so a flush of a key that did not exist still invalidates

@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.87.0.
+Version 0.88.0.
 
 ## Why
 
@@ -106,7 +106,7 @@ OK
 | `GEORADIUS_RO key longitude latitude radius <m \| km \| ft \| mi> [WITHCOORD] [WITHDIST] [WITHHASH] [COUNT count [ANY]] [ASC \| DESC]`, `GEORADIUSBYMEMBER_RO key member radius <m \| km \| ft \| mi> [same options]` | The read-only variants of the legacy radius search, as in Redis: exactly the same search as `GEORADIUS` / `GEORADIUSBYMEMBER` — same positional centre, same `WITH*` options, `COUNT [ANY]`, and `ASC` / `DESC` — but `STORE` and `STOREDIST` are refused with an error, so the commands never write, never log to the AOF, and never replicate, and are safe to run on a replica |
 | `HSET key field value [field value ...]` | Set fields; returns number of new fields (updates return `0` for that field) |
 | `MULTI`, `EXEC`, `DISCARD` | Transactions: `MULTI` queues commands (`+QUEUED` per command, nested `MULTI` is an error), `EXEC` runs the queue in order and returns one reply per command (an error inside the transaction takes its place in the array and the rest still run), `DISCARD` drops the queue; `EXEC`/`DISCARD` without `MULTI` are errors. Queued writes are invisible to other clients until `EXEC` runs, and the commands `EXEC` runs are AOF-logged and replicated individually, never `MULTI`/`EXEC` themselves |
-| `WATCH key [key ...]`, `UNWATCH` | Optimistic locking for `MULTI`/`EXEC`: `WATCH` records the version each key has right now (0 when it does not exist); if any watched key is created, modified, deleted, expired, or flushed away before `EXEC`, `EXEC` aborts with a nil array and the queue never runs. `UNWATCH` clears the watch set, as do `EXEC` and `DISCARD`; `WATCH` inside `MULTI` is an error, while `UNWATCH` inside `MULTI` queues and runs at `EXEC`, as in real Redis. A write that changes nothing (SADD of a member already present, HSET of an identical value) does not invalidate a watch. Limitation: a watched key that did not exist, was created and deleted again before `EXEC`, reads as version 0 again, so the abort is not detected — the version scheme cannot see a create-plus-delete round trip |
+| `WATCH key [key ...]`, `UNWATCH` | Optimistic locking for `MULTI`/`EXEC`: `WATCH` records the version each key has right now (0 when it does not exist); if any watched key is created, modified, deleted, expired, or flushed away before `EXEC`, `EXEC` aborts with a nil array and the queue never runs. `UNWATCH` clears the watch set, as do `EXEC` and `DISCARD`; `WATCH` inside `MULTI` is an error, while `UNWATCH` inside `MULTI` queues and runs at `EXEC`, as in real Redis. A write that changes nothing (SADD of a member already present, HSET of an identical value) does not invalidate a watch. A watched key that did not exist, was created and deleted again before `EXEC`, still aborts: the deletion leaves a tombstone version behind (the last 1024 deleted keys are remembered), so the round trip reads as a change |
 | `HGET key field` | Field value (`nil` when missing) |
 | `HDEL key field [field ...]` | Delete fields; returns number removed; emptying the hash deletes the key |
 | `HEXISTS key field` | `1` if the field exists, `0` if not |
@@ -892,9 +892,12 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       existed is invalidated). `UNWATCH`, `EXEC` and `DISCARD` clear
       the watch set; `WATCH` inside `MULTI` is an error, `UNWATCH`
       inside `MULTI` queues and runs at `EXEC`, as in real Redis.
-      Known limitation: a watched key that did not exist, was created
-      and deleted again before `EXEC`, reads as version 0 again, so
-      that round trip is not detected
+      Since 0.88.0 a deletion leaves a tombstone version behind (the
+      last 1024 deleted keys are remembered), so a watched key that
+      did not exist, was created and deleted again before `EXEC`,
+      still aborts the transaction instead of reading as version 0
+      again; a watch taken after the round trip records the
+      tombstone version, so it is not spuriously dirty
 - [x] `GETDEL` / `GETEX` (0.19.0): `GETDEL` returns the value and
       deletes the key, `GETEX` returns the value and sets (`EX`/`PX`),
       refreshes, or removes (`PERSIST`) its TTL; both are
@@ -1984,7 +1987,19 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       written to a closed fd and no stale entry stays in the queue;
       the storm's writes still land, and `INFO` reports
       `aof_deferred_replies:0` and `aof_pending_appends:0` once the
-      sync lands. Next: close the `WATCH` create-plus-delete round
-      trip (a watched key that did not exist, was created and deleted
-      again before `EXEC`, reads as version 0 again, so the abort is
-      not detected — the documented limitation from 0.18.0).
+      sync lands.
+- [x] `WATCH` create-plus-delete round trip (0.88.0): a deletion
+      leaves a tombstone version behind — the store remembers the
+      last 1024 deleted keys with the sequence their deletion
+      stamped, every real key removal notes one (DEL, expiry, LRU
+      eviction, a container emptied to nothing), and `WATCH` reads
+      the tombstone version for a missing key — so a watched key
+      that did not exist, was created and deleted again before
+      `EXEC`, aborts the transaction instead of reading as version
+      0 again, and a delete-plus-recreate aborts too. A watch taken
+      after the round trip records the tombstone version, so it is
+      not spuriously dirty, and a no-op write still does not
+      invalidate a watch. Limitation: the table holds 1024
+      tombstones, so under very heavy delete churn a round trip
+      older than the table can still slip past a watch. Next: RDB
+      snapshots.

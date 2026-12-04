@@ -3653,6 +3653,38 @@ def main():
         check("MULTI deleted SET queued", c.cmd("SET", "wkey", "v6"), "QUEUED")
         check("EXEC watch deleted aborts", c.cmd("EXEC"), None)
         check("wkey still gone after abort", c.cmd("GET", "wkey"), None)
+        # Dirty via a create-plus-delete round trip on a watched key
+        # that did not exist: the key reads as missing before and
+        # after, but the deletion leaves a tombstone version behind,
+        # so EXEC still aborts instead of running the queue.
+        check("WATCH wround", c.cmd("WATCH", "wround"), "OK")
+        check("other client creates wround", c2.cmd("SET", "wround", "x"), "OK")
+        check("other client deletes wround", c2.cmd("DEL", "wround"), 1)
+        check("wround gone after round trip", c.cmd("GET", "wround"), None)
+        check("MULTI watch round trip", c.cmd("MULTI"), "OK")
+        check("MULTI round trip SET queued", c.cmd("SET", "wkey", "vRT"), "QUEUED")
+        check("EXEC watch round trip aborts", c.cmd("EXEC"), None)
+        check("wkey unchanged after round trip abort", c.cmd("GET", "wkey"), None)
+        # Dirty via delete-plus-recreate of a watched key: the key
+        # exists again at EXEC time, but at a newer version.
+        check("SET wround2", c.cmd("SET", "wround2", "v1"), "OK")
+        check("WATCH wround2", c.cmd("WATCH", "wround2"), "OK")
+        check("other client deletes wround2", c2.cmd("DEL", "wround2"), 1)
+        check("other client recreates wround2", c2.cmd("SET", "wround2", "v2"), "OK")
+        check("MULTI watch recreate", c.cmd("MULTI"), "OK")
+        check("MULTI recreate SET queued", c.cmd("SET", "wkey", "vRT2"), "QUEUED")
+        check("EXEC watch recreate aborts", c.cmd("EXEC"), None)
+        check("wround2 recreated value kept", c.cmd("GET", "wround2"), "v2")
+        check("wkey unchanged after recreate abort", c.cmd("GET", "wkey"), None)
+        # A tombstone left by an earlier round trip does not make a
+        # fresh WATCH dirty: watching after the delete records the
+        # tombstone version, and with no further change EXEC runs.
+        check("WATCH wround again", c.cmd("WATCH", "wround"), "OK")
+        check("MULTI watch stale tombstone", c.cmd("MULTI"), "OK")
+        check("MULTI stale tombstone SET queued", c.cmd("SET", "wkey", "vOK"), "QUEUED")
+        check("EXEC stale tombstone runs", c.cmd("EXEC"), ["OK"])
+        check("wkey after stale tombstone EXEC", c.cmd("GET", "wkey"), "vOK")
+        check("round trip cleanup", c.cmd("DEL", "wkey", "wround", "wround2"), 2)
         # Dirty via expiry of a watched key.
         check("SET wexp PX", c.cmd("SET", "wexp", "v", "PX", "100"), "OK")
         check("WATCH wexp", c.cmd("WATCH", "wexp"), "OK")
@@ -4504,7 +4536,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.87.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.88.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
