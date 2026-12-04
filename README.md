@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.82.0.
+Version 0.83.0.
 
 ## Why
 
@@ -172,7 +172,7 @@ OK
 | `COMMAND`, `SAVE` | `COMMAND` lists supported commands; `SAVE` writes a snapshot of the dataset to `dump.rdb` and forces the AOF to disk |
 | `BGSAVE` | Snapshot the dataset to `dump.rdb` in the background: the event loop serializes the store to memory and a worker thread writes the file, so the server keeps answering commands while it saves; answers `Background saving started`, a second `BGSAVE` while one is in progress is an error, and `INFO` reports `bgsave_in_progress` and `last_bgsave_status` |
 | `SYNC` | Ask this server for a full sync: it marks the connection a replica, streams a rebuild of the whole dataset (one command per key, with TTLs), then streams every later write live |
-| `PSYNC replid offset` | Ask to resume replication from a stream offset; when the replid matches this server's run id and the offset is still in the replication backlog (the last 1 MB of the write stream by default, `--repl-backlog-size`), the primary answers `+CONTINUE <replid> <offset>` and streams only the missed bytes, otherwise `+FULLRESYNC <replid> <offset>` and a full sync |
+| `PSYNC replid offset` | Ask to resume replication from a stream offset; when the replid matches this server's run id and the offset is still in the replication backlog (the last 1 MB of the write stream by default, `--repl-backlog-size`), the primary answers `+CONTINUE <replid> <offset>` and streams only the missed bytes, otherwise `+FULLRESYNC <replid> <offset>` and a full sync. The run id and backlog survive a clean restart of the primary (written to `repl-backlog` in the data dir on shutdown, reloaded on startup), so a replica reconnecting after one still partial-resyncs; an unclean stop takes a fresh run id and forces a full sync |
 | `REPLICAOF host port`, `REPLICAOF NO ONE` | Make this server a replica of `host:port` (PSYNC, then streamed writes, applied and AOF-logged locally); `NO ONE` promotes it to primary: the link drops, the replica state (primary run id and stream offset) is forgotten, the replicated data stays, and the node accepts writes as a primary. Reattaching to the old primary afterwards full-syncs |
 | `QUIT`, `SHUTDOWN` | Close connection / stop the server |
 
@@ -321,7 +321,14 @@ src/
   primary's run id with an offset still inside the backlog gets a
   partial resync (`+CONTINUE` plus only the missed bytes) instead of
   a full sync; an unknown run id or an offset that has aged out of the
-  backlog falls back to `+FULLRESYNC` and a full sync. The replica's
+  backlog falls back to `+FULLRESYNC` and a full sync. The run id,
+  master offset and backlog bytes are also written to `repl-backlog`
+  in the data dir on a clean shutdown and reloaded (then consumed) on
+  startup, so a primary restart does not by itself force every
+  replica to full-sync; an unclean stop leaves no file, so the next
+  start takes a fresh run id and replicas full-sync, and restarting
+  with a smaller `--repl-backlog-size` keeps only the newest bytes
+  that fit. The replica's
   slave offset is a stream position: it advances for every byte
   received on the replication link, even a command that turns out to
   be a no-op locally, so a later `PSYNC` never replays a command twice.
@@ -1875,3 +1882,19 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       wall-clock ms, so a snapshot restored on a machine whose
       clock is skewed reads skewed idle/inactive times until the
       consumers next interact.
+- [x] Replication backlog survives a clean primary restart (0.83.0):
+      on a clean shutdown the run id, master offset and backlog bytes
+      are written to `repl-backlog` in the data dir (temp file plus
+      rename, so a crash mid-write never leaves a torn file) and
+      reloaded, then consumed, on startup, so a replica that
+      reconnects after the primary restarts still gets `+CONTINUE`
+      with only the missed bytes instead of a full sync; `INFO`
+      reports `repl_backlog_restored:1` when a boot reloaded one. A
+      corrupt file is ignored and the next start takes a fresh run
+      id; restarting with a smaller `--repl-backlog-size` keeps only
+      the newest bytes that fit, and with the backlog disabled only
+      the run id and offset survive. Limitation: an unclean stop
+      still takes a fresh run id and forces a full sync, and an
+      offset that aged out of the 1 MB window still full-syncs — the
+      persistence extends partial resync across restarts, not past
+      the backlog window.

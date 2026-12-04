@@ -4322,7 +4322,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.82.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.83.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -4738,6 +4738,132 @@ def main():
         if fo_primary is not None and fo_primary.poll() is None:
             fo_primary.terminate()
             fo_primary.wait(timeout=5)
+
+    # The replication backlog survives a clean primary restart: the
+    # primary keeps its run id, offset and backlog, so a replica that
+    # reattaches afterwards partial-resyncs (+CONTINUE) instead of
+    # full-syncing — a key written directly to the replica survives.
+    # A corrupt persisted backlog is ignored: the next start takes a
+    # fresh run id and PSYNC with the old one full-syncs again.
+    persist_primary_dir = os.path.expanduser("~/tmp/cinder-smoke-persist-primary")
+    persist_replica_dir = os.path.expanduser("~/tmp/cinder-smoke-persist-replica")
+    persist_primary = start_server(port=7783, data_dir=persist_primary_dir)
+    persist_replica = None
+    try:
+        pp = Client(7783)
+        check("persist SET base", pp.cmd("SET", "pkey", "pval"), "OK")
+        pinfo = pp.cmd("INFO")
+        replid = info_field(pinfo, "master_replid")
+        persist_replica = start_server(port=7784, data_dir=persist_replica_dir)
+        pr = Client(7784)
+        check("persist REPLICAOF", pr.cmd("REPLICAOF", "127.0.0.1", "7783"), "OK")
+        deadline = time.time() + 5
+        synced = False
+        while time.time() < deadline:
+            try:
+                if pr.cmd("GET", "pkey") == "pval":
+                    synced = True
+                    break
+            except (EOFError, OSError):
+                pass
+            time.sleep(0.1)
+        check("persist full sync arrived", synced, True)
+        check("persist SET after sync", pp.cmd("SET", "pkey2", "v2"), "OK")
+        off1 = int(info_field(pp.cmd("INFO"), "master_repl_offset"))
+        check("persist primary SHUTDOWN", pp.cmd("SHUTDOWN"), "OK")
+        pp.close()
+        persist_primary.wait(timeout=5)
+        persist_primary = None
+        persist_primary = start_server(port=7783, data_dir=persist_primary_dir,
+                                       fresh=False)
+        pp = Client(7783)
+        pinfo = pp.cmd("INFO")
+        check("persist replid survives restart",
+              info_field(pinfo, "master_replid"), replid)
+        check("persist offset survives restart",
+              int(info_field(pinfo, "master_repl_offset")), off1)
+        check("persist backlog restored", "repl_backlog_restored:1" in pinfo, True)
+        check("persist backlog histlen",
+              int(info_field(pinfo, "repl_backlog_histlen")) > 0, True)
+        check("persist data survives restart", pp.cmd("GET", "pkey2"), "v2")
+        # A raw PSYNC naming the old run id and an offset still in the
+        # restored backlog answers +CONTINUE and streams only the
+        # missed bytes.
+        check("persist replica local write",
+              pr.cmd("SET", "localonly", "keepme"), "OK")
+        check("persist missed SET", pp.cmd("SET", "missed", "m"), "OK")
+        ps = Client(7783)
+        ps.s.sendall(f"PSYNC {replid} {off1}\r\n".encode())
+        line = ps._read_line()
+        check("persist psync continue line",
+              line, f"+CONTINUE {replid} {off1}".encode())
+        check("persist psync missed bytes", ps._read_reply(), ["SET", "missed", "m"])
+        ps.close()
+        # The live replica reattaches and partial-resyncs: the missed
+        # write arrives and its local-only key survives (a full sync
+        # would FLUSHALL it away).
+        check("persist replica SHUTDOWN", pr.cmd("SHUTDOWN"), "OK")
+        pr.close()
+        persist_replica.wait(timeout=5)
+        persist_replica = None
+        persist_replica = start_server(port=7784, data_dir=persist_replica_dir,
+                                       fresh=False)
+        pr = Client(7784)
+        check("persist reattach", pr.cmd("REPLICAOF", "127.0.0.1", "7783"), "OK")
+        deadline = time.time() + 5
+        resumed = False
+        while time.time() < deadline:
+            try:
+                if (pr.cmd("GET", "missed") == "m" and
+                        pr.cmd("GET", "localonly") == "keepme"):
+                    resumed = True
+                    break
+            except (EOFError, OSError):
+                pass
+            time.sleep(0.1)
+        check("persist partial resync after restart", resumed, True)
+        check("persist partial keeps local-only key",
+              pr.cmd("GET", "localonly"), "keepme")
+        # Corrupt the persisted backlog: the next restart forgets the
+        # run id and a PSYNC with the old one full-syncs again.
+        pr.cmd("SHUTDOWN")
+        pr.close()
+        persist_replica.wait(timeout=5)
+        persist_replica = None
+        pp.cmd("SHUTDOWN")
+        pp.close()
+        persist_primary.wait(timeout=5)
+        persist_primary = None
+        with open(os.path.join(persist_primary_dir, "repl-backlog"), "w") as f:
+            f.write("garbage, not a backlog\n")
+        persist_primary = start_server(port=7783, data_dir=persist_primary_dir,
+                                       fresh=False)
+        pp = Client(7783)
+        pinfo = pp.cmd("INFO")
+        check("corrupt backlog new replid",
+              info_field(pinfo, "master_replid") != replid, True)
+        check("corrupt backlog not restored",
+              "repl_backlog_restored:0" in pinfo, True)
+        ps = Client(7783)
+        ps.s.sendall(f"PSYNC {replid} {off1}\r\n".encode())
+        line = ps._read_line()
+        check("corrupt backlog psync fullresync",
+              line.startswith(b"+FULLRESYNC "), True)
+        while True:
+            if ps._read_reply() == "FULLSYNC OK":
+                break
+        ps.close()
+        pp.cmd("SHUTDOWN")
+        pp.close()
+        persist_primary.wait(timeout=5)
+        persist_primary = None
+    finally:
+        if persist_replica is not None and persist_replica.poll() is None:
+            persist_replica.terminate()
+            persist_replica.wait(timeout=5)
+        if persist_primary is not None and persist_primary.poll() is None:
+            persist_primary.terminate()
+            persist_primary.wait(timeout=5)
 
     # Unknown policy is a startup error, not a silent default.
     bad = subprocess.run(

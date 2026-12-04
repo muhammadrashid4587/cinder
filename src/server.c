@@ -40,12 +40,13 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.82.0"
+#define CINDER_VERSION "0.83.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
 static char g_rdb_path[1024];
 static char g_repl_state_path[1024]; /* data dir + "/replication.state" */
+static char g_repl_backlog_path[1024]; /* data dir + "/repl-backlog" */
 static long long g_start_ms;
 static long long g_commands_processed;
 static size_t g_max_entries; /* 0 = unlimited */
@@ -59,7 +60,9 @@ static int g_replaying;
    holding the most recent bytes of that stream (default the last
    1 MiB, --repl-backlog-size), so a PSYNC whose offset is still inside
    it gets a partial resync (+CONTINUE plus only the missed bytes)
-   instead of a full sync. */
+   instead of a full sync. The backlog is persisted across a clean
+   restart (see repl_backlog_save), so a primary restart does not by
+   itself force every replica to full-sync. */
 static char g_replid[41];
 static long long g_master_repl_offset;
 static char g_primary_replid[41];
@@ -75,6 +78,7 @@ static size_t g_backlog_cap = 1048576; /* 1 MiB default */
 static size_t g_backlog_len;
 static size_t g_backlog_head;
 static long long g_backlog_start;
+static int g_backlog_restored; /* 1 when this boot reloaded a persisted backlog */
 static char g_master_host[256];
 static long long g_master_port;
 static volatile sig_atomic_t g_running = 1;
@@ -5218,6 +5222,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         dbuf_putf(&info, "repl_backlog_size:%zu\r\n", g_backlog_cap);
         dbuf_putf(&info, "repl_backlog_first_byte_offset:%lld\r\n", g_backlog_start);
         dbuf_putf(&info, "repl_backlog_histlen:%zu\r\n", g_backlog_len);
+        dbuf_putf(&info, "repl_backlog_restored:%d\r\n", g_backlog_restored);
         repl_info_replicas(&info);
         dbuf_bulk(reply, info.data ? info.data : "", info.len);
         free(info.data);
@@ -5727,7 +5732,13 @@ static void deferred_flush_client(Client *c) {
  * replica that restarts cleanly resumes from its offset with a
  * partial resync instead of full-syncing; an unclean stop leaves no
  * state file, so the next REPLICAOF full-syncs rather than risk
- * replaying commands from a stale offset.
+ * replaying commands from a stale offset. The primary side persists
+ * too: on a clean shutdown the run id, master offset and backlog
+ * bytes go to repl-backlog in the data dir and are reloaded (then
+ * consumed) on startup, so a replica that reconnects after the
+ * primary restarts can still partial-resync; an unclean stop leaves
+ * no file, so the next start takes a fresh run id and replicas
+ * full-sync.
  * A replica can itself accept SYNC/PSYNC and forward what it applies,
  * so replicas chain; a command is never sent back down the link it
  * arrived on, so there is no loop. */
@@ -5828,6 +5839,115 @@ static void repl_state_load(void) {
     if (ok)
         printf("cinder: resumed replication state: primary %s:%lld, replid %s, offset %lld\n",
                g_master_host, g_master_port, g_primary_replid, g_slave_repl_offset);
+}
+
+/* Persist this node's replication identity (run id and master
+   offset) and the backlog bytes to the data dir. Only called on a
+   clean shutdown, when the AOF on disk holds exactly the commands
+   the backlog covers, so reloading them resumes the stream
+   precisely where this process left off and a replica that
+   reconnects afterwards can partial-resync instead of full-syncing.
+   Best effort: a failure to write just means the next start takes a
+   fresh run id and the replicas full-sync. Written via a temp file
+   plus rename, so a crash mid-write never leaves a torn file. */
+static void repl_backlog_save(void) {
+    if (!g_repl_backlog_path[0]) return;
+    char tmp[1050];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", g_repl_backlog_path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    /* With an empty backlog the first-byte offset is the master
+       offset, so the header stays self-consistent (len 0 means no
+       bytes follow, whatever the start says). */
+    long long start = g_backlog_len == 0 ? g_master_repl_offset : g_backlog_start;
+    fprintf(f, "cinder-repl-backlog-v1\n%s\n%lld\n%lld\n%zu\n",
+            g_replid, g_master_repl_offset, start, g_backlog_len);
+    if (g_backlog_len > 0) {
+        size_t first = g_backlog_cap - g_backlog_head;
+        if (first > g_backlog_len) first = g_backlog_len;
+        if (fwrite(g_backlog + g_backlog_head, 1, first, f) != first ||
+            fwrite(g_backlog, 1, g_backlog_len - first, f) != g_backlog_len - first) {
+            fclose(f);
+            unlink(tmp);
+            return;
+        }
+    }
+    if (fclose(f) != 0) {
+        unlink(tmp);
+        return;
+    }
+    rename(tmp, g_repl_backlog_path);
+}
+
+/* Reload a persisted replication identity and backlog, written by
+   repl_backlog_save on a clean shutdown. The file is consumed
+   (deleted) as soon as it is read, so a stale identity can never be
+   replayed after an unclean stop: a process that dies without a
+   clean shutdown leaves no file, and the next start takes a fresh
+   run id, so replicas full-sync rather than risk resuming from a
+   stream position the dataset no longer matches. A corrupt file is
+   ignored the same way. When this server restarts with a smaller
+   --repl-backlog-size than the saved backlog, only the newest bytes
+   that fit are kept; with the backlog disabled only the run id and
+   offset survive, so a caught-up replica still gets +CONTINUE with
+   no missed bytes. */
+static void repl_backlog_load(void) {
+    if (!g_repl_backlog_path[0]) return;
+    FILE *f = fopen(g_repl_backlog_path, "r");
+    if (!f) return;
+    char magic[64] = "", rid[64] = "";
+    char offbuf[64] = "", startbuf[64] = "", lenbuf[64] = "";
+    long long off = -1, start = -1, len = -1;
+    int ok = 0;
+    if (fgets(magic, sizeof(magic), f) && fgets(rid, sizeof(rid), f) &&
+        fgets(offbuf, sizeof(offbuf), f) && fgets(startbuf, sizeof(startbuf), f) &&
+        fgets(lenbuf, sizeof(lenbuf), f)) {
+        magic[strcspn(magic, "\r\n")] = '\0';
+        rid[strcspn(rid, "\r\n")] = '\0';
+        offbuf[strcspn(offbuf, "\r\n")] = '\0';
+        startbuf[strcspn(startbuf, "\r\n")] = '\0';
+        lenbuf[strcspn(lenbuf, "\r\n")] = '\0';
+        int hex = strlen(rid) == 40;
+        for (int i = 0; hex && i < 40; i++)
+            if (!isxdigit((unsigned char)rid[i])) hex = 0;
+        if (strcmp(magic, "cinder-repl-backlog-v1") == 0 && hex &&
+            parse_ll(offbuf, &off) && off >= 0 &&
+            parse_ll(startbuf, &start) && start >= 0 && start <= off &&
+            parse_ll(lenbuf, &len) && len >= 0 &&
+            (len == 0 || off - start == len)) {
+            ok = 1;
+        }
+    }
+    if (ok && len > 0 && g_backlog_cap > 0 && g_backlog) {
+        /* Keep only the tail that fits this run's backlog. */
+        long long skip = 0, keep = len;
+        if ((unsigned long long)len > g_backlog_cap) {
+            skip = len - (long long)g_backlog_cap;
+            keep = (long long)g_backlog_cap;
+        }
+        if (fseek(f, skip, SEEK_CUR) != 0) {
+            ok = 0;
+        } else {
+            size_t got = fread(g_backlog, 1, (size_t)keep, f);
+            if (got != (size_t)keep) {
+                ok = 0;
+            } else {
+                g_backlog_head = 0;
+                g_backlog_len = (size_t)keep;
+                g_backlog_start = start + skip;
+            }
+        }
+    }
+    fclose(f);
+    unlink(g_repl_backlog_path);
+    if (ok) {
+        snprintf(g_replid, sizeof(g_replid), "%s", rid);
+        g_master_repl_offset = off;
+        if (g_backlog_len == 0) g_backlog_start = off;
+        g_backlog_restored = 1;
+        printf("cinder: resumed replication backlog: replid %s, offset %lld, %zu bytes\n",
+               g_replid, g_master_repl_offset, g_backlog_len);
+    }
 }
 
 /* Record raw stream bytes in the backlog. The bytes cover offsets
@@ -6718,6 +6838,8 @@ int main(int argc, char **argv) {
     snprintf(g_rdb_path, sizeof(g_rdb_path), "%s/dump.rdb", data_dir);
     snprintf(g_repl_state_path, sizeof(g_repl_state_path),
              "%s/replication.state", data_dir);
+    snprintf(g_repl_backlog_path, sizeof(g_repl_backlog_path),
+             "%s/repl-backlog", data_dir);
     if (aof_open(aof_path) < 0) {
         fprintf(stderr, "cinder: cannot open AOF %s: %s\n", aof_path, strerror(errno));
         return 1;
@@ -6736,8 +6858,10 @@ int main(int argc, char **argv) {
     replay_aof(aof_path);
     /* A clean-shutdown replication state file resumes the stream
        position a replica had when it last stopped; see
-       repl_state_load. */
+       repl_state_load. A persisted backlog likewise resumes this
+       node's run id, offset and backlog; see repl_backlog_load. */
     repl_state_load();
+    repl_backlog_load();
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -7221,8 +7345,11 @@ int main(int argc, char **argv) {
     tp_shutdown(g_pool);
     g_pool = NULL;
     /* Persist the replication stream position, if this node is a
-       replica, so a clean restart can resume from it. */
+       replica, so a clean restart can resume from it, and the
+       replication identity and backlog, so replicas can still
+       partial-resync after this node restarts. */
     repl_state_save();
+    repl_backlog_save();
     /* Deferred `always`-policy replies: wait for the syncs covering
        them and deliver them into the clients' out buffers before
        flushing the sockets below, or a SHUTDOWN +OK parked behind a
