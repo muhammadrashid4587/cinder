@@ -3988,6 +3988,70 @@ def main():
             proc.terminate()
             proc.wait(timeout=5)
 
+    # Disconnect storm under `always`: clients that go away while
+    # their deferred replies are still parked must not leak a reply
+    # onto a later client that reuses their fd, and must not leave
+    # stale entries in the deferred queue — the drain drops a parked
+    # reply whose client is gone, matched by fd and generation.
+    storm_dir = "/tmp/cinder-smoke-storm"
+    proc = start_server(data_dir=storm_dir)
+    try:
+        # 32 clients pipeline five SETs each and close without
+        # reading: every +OK parks behind the flush thread's
+        # fdatasync, and the close lands before the sync does, so
+        # the replies are still parked when the clients go away.
+        nclients = 32
+        for i in range(nclients):
+            s = socket.create_connection(("127.0.0.1", PORT), timeout=5)
+            s.sendall(b"".join(
+                raw_cmd("SET", f"storm{i}-{j}", f"v{j}") for j in range(5)))
+            s.close()
+        # A client that disconnects with a parked reply, then a new
+        # client that reuses its fd: the new client must see only
+        # its own replies, never the dead client's +OK.
+        a = Client(PORT)
+        a_fd = a.s.fileno()
+        a.s.sendall(raw_cmd("SET", "reusekey", "reuseval"))
+        a.close()
+        b = Client(PORT)
+        check("storm fd reused", b.s.fileno(), a_fd)
+        check("storm reuse PING", b.cmd("PING"), "PONG")
+        # Give the flush thread time to land the sync and the drain
+        # time to run: nothing more may arrive on the new client's
+        # socket after its own reply.
+        b.s.settimeout(0.8)
+        try:
+            extra = b.s.recv(4096)
+        except socket.timeout:
+            extra = b""
+        check("storm reuse no stray reply", extra, b"")
+        b.s.settimeout(5)
+        check("storm reuse key landed", b.cmd("GET", "reusekey"), "reuseval")
+        # The storm's writes all landed even though their replies
+        # were dropped, and the deferred queue drained to empty.
+        for i in (0, nclients // 2, nclients - 1):
+            check(f"storm key {i}", b.cmd("GET", f"storm{i}-4"), "v4")
+        deadline = time.time() + 5
+        drained = False
+        while time.time() < deadline:
+            info = b.cmd("INFO")
+            if ("aof_deferred_replies:0" in info and
+                    "aof_pending_appends:0" in info):
+                drained = True
+                break
+            time.sleep(0.1)
+        check("storm queue drained", drained, True)
+        # The server is still alive and answering after the storm.
+        check("storm server alive", b.cmd("SET", "afterstorm", "yes"), "OK")
+        check("storm server alive GET", b.cmd("GET", "afterstorm"), "yes")
+        b.cmd("SHUTDOWN")
+        b.close()
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+
     # RDB snapshots: SAVE writes dump.rdb with every key type, and a
     # restart with the AOF deleted restores from the snapshot alone.
     # A key whose TTL passed before the save is not in the snapshot,
@@ -4440,7 +4504,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.86.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.87.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

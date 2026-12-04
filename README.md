@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.86.0.
+Version 0.87.0.
 
 ## Why
 
@@ -631,14 +631,20 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
             # is a startup error), and a benchmark-tool check
             # (`tools/bench.py` runs against a live server, exits 0, and
             # prints one table row per operation, and `INFO` reports
-            # version 0.72.0), and `always`-policy checks (a pipeline
+            # version 0.87.0), and `always`-policy checks (a pipeline
             # mixing writes and reads returns its replies in command
             # order, two clients writing at once each get their own
             # +OK, a QUIT sent in the same packet as a SET still
             # returns both +OKs, `INFO` reports
             # `aof_deferred_replies` and `aof_pending_appends`, and a
             # write acknowledged before a SIGKILL is on disk after the
-            # restart), and transaction checks (`EXEC`/`DISCARD`
+            # restart), and a disconnect-storm check (32 clients
+            # pipeline five SETs each and close without reading, so
+            # their +OKs are still parked when they go away, and a
+            # fresh client reusing a dead client's fd sees only its
+            # own replies — no parked reply leaks onto it, the
+            # deferred queue drains to empty, and the storm's writes
+            # still land), and transaction checks (`EXEC`/`DISCARD`
             # without `MULTI` are errors, nested `MULTI` is an error,
             # queued writes are invisible to a second client until
             # `EXEC` runs, `EXEC` returns one reply per command with
@@ -1965,8 +1971,20 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       Redis, `0` until the first save lands in this process. It only
       moves on a save that actually landed — a failed `BGSAVE` leaves
       it alone, unlike `last_bgsave_time_ms`, which records when the
-      last background save finished either way. Next: an epoll
-      disconnect-storm test for the deferred `always`-policy replies
-      (the drain path already drops a parked reply whose client is
-      gone, matched by fd and generation — verified by reading the
-      code in 0.86.0, not yet exercised by a test).
+      last background save finished either way. The drain path already
+      drops a parked reply whose client is gone, matched by fd and
+      generation — the disconnect-storm test exercising it is 0.87.0,
+      below.
+- [x] Epoll disconnect-storm test for the deferred `always`-policy
+      replies (0.87.0): 32 clients pipeline five SETs each and close
+      without reading, so their +OKs are still parked when they go
+      away, and a fresh client reusing a dead client's fd sees only
+      its own replies — the drain drops a parked reply whose client
+      is gone, matched by fd and generation, so no reply is ever
+      written to a closed fd and no stale entry stays in the queue;
+      the storm's writes still land, and `INFO` reports
+      `aof_deferred_replies:0` and `aof_pending_appends:0` once the
+      sync lands. Next: close the `WATCH` create-plus-delete round
+      trip (a watched key that did not exist, was created and deleted
+      again before `EXEC`, reads as version 0 again, so the abort is
+      not detected — the documented limitation from 0.18.0).
