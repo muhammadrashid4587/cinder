@@ -23,9 +23,18 @@ int aof_always_policy(void);
 
 /* Open (creating if needed) the AOF file. Returns 0 on success. */
 int aof_open(const char *path);
+/* Write the staged appends to the file in one write() call. Call once
+   per event-loop iteration, after the read batch is processed and
+   before aof_kick(), so the sync the kick triggers covers them; also
+   called from aof_wait_for() and aof_close() so a forced sync or a
+   shutdown never waits on bytes still in memory. Cheap no-op when
+   nothing is staged. Only the event-loop thread calls it. */
+void aof_flush_staged(void);
 /* Append one command, then sync according to the policy. Returns the
    append's sequence number (1-based count of appends so far), or 0
-   when nothing was appended. Under `always` the sync runs on the
+   when nothing was appended. The record is encoded into a staging
+   buffer and written to the file by aof_flush_staged(), once per
+   event-loop iteration; under `always` the sync runs on the
    background flush thread: the caller must not acknowledge the write
    until aof_synced_through() has reached the returned number. Under
    `everysec` the caller need not wait. When the flush thread is not

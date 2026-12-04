@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.83.0.
+Version 0.84.0.
 
 ## Why
 
@@ -198,7 +198,16 @@ src/
              the next auto ID needs no scan)
   resp.c     RESP parser (array + inline commands) and encoders
   aof.c      append-only log: every mutation is a RESP array, replayed on start;
-             fsync policy `always` or `everysec`; under `everysec` a
+             fsync policy `always` or `everysec`; each append is
+             encoded into a staging buffer and the loop writes the
+             whole batch to the file in one `write()` once per
+             iteration, before waking the flush thread, so a pipeline
+             costs one file write instead of one per command; the
+             flush thread only claims a sync covers the appends whose
+             bytes actually reached the file, and under `always` it
+             re-checks for unsynced bytes before sleeping, so a sync
+             request consumed while bytes were still staged cannot
+             strand a deferred reply. Under `everysec` a
              dedicated flush thread does the once-a-second `fdatasync`
              off the event loop, `SAVE` forces a sync through it (it
              waits until a sync covers every append made before the
@@ -366,22 +375,22 @@ columns are the 0.16.0 means, re-measured for this release.
 | `SET` pipelined | ~131,000 | ~127,000 | ~240,000 |
 | `GET` pipelined | ~254,000 | ~231,000 | ~228,000 |
 
-Sequential single-client throughput is latency-bound. The 0.16.0
-`always` column is the cost of the deferred-reply slice, measured
-honestly: a sequential write's reply now waits on a flush-thread
-round trip, and on this dev VM the thread handoff (~50µs) costs more
-than the `fdatasync` it replaces (a few µs), so sequential
-SET/INCR/LPUSH/HSET measure ~12–16k under `always` against ~25–26k
-under `everysec` and ~34k on Redis — down from ~33–36k under the old
-inline sync. Pipelined writes are unaffected in kind: one sync covers
-the whole batch (the loop wakes the flush thread once per iteration,
-after the read batch is processed), so pipelined SET still measures
-~131k. The trade is deliberate: the event loop never blocks on the
-disk, so a slow disk stalls only the writing client's reply instead
-of every client; on this VM the disk is fast, so the handoff dominates
-and `always` looks slower than the old inline sync. On a machine where
-`fdatasync` costs milliseconds, the old design would stall every
-client for milliseconds per write and the deferred one would not.
+Sequential single-client throughput is latency-bound. Re-measured
+for 0.84.0 with the same tool (`tools/bench.py`, 5,000 requests per
+operation, pipeline depth 50, mean of the runs shown): under
+`everysec`, pipelined SET is now ~205k ops/sec (up from ~115k before
+the batched-append change, and ~127k in the 0.16.0 table below),
+pipelined GET ~223k, sequential SET ~30k, GET ~37k, INCR ~28k,
+LPUSH ~31k, HSET ~30k — pipelined SET is now within ~15% of the
+~240k real Redis measured in the 0.13.0 session, instead of ~1.4x
+behind. The `always` column was not re-measured for 0.84.0: this
+VM's `fdatasync` currently costs ~25 ms (measured directly), so
+every `always` write waits on the disk and the numbers would measure
+the disk, not the code — one sync still covers a whole pipeline batch,
+so pipelined SET under `always` costs one ~25 ms sync per 50
+commands on this disk (~2.4k ops/sec here, ~131k when the disk was
+fast). The 0.16.0 table, kept below, was measured when the disk was
+fast.
 `SET` still pays one `fdatasync` per write under the `always` policy
 — verified with `strace`, 20 sequential SETs cost 21 `fdatasync`s
 (the extra one on shutdown), all of them on the flush thread, never
@@ -1898,3 +1907,24 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       offset that aged out of the 1 MB window still full-syncs — the
       persistence extends partial resync across restarts, not past
       the backlog window.
+- [x] Batched AOF appends (0.84.0): `aof_append` encodes each
+      command's RESP record into a staging buffer instead of
+      malloc'ing a buffer and `write()`ing it to the file per command,
+      and the loop writes the whole batch to the file in one `write()`
+      once per iteration, before waking the flush thread — so a
+      50-deep pipeline costs one file write instead of fifty, and
+      pipelined SET under `everysec` measures ~205k ops/sec on the
+      same VM (up from ~115k, against ~240k for real Redis 8.12.0 in
+      the 0.13.0 session), closing the ~1.4x gap the roadmap carried
+      since 0.13.0. The flush thread only ever claims a sync covers
+      the appends whose bytes actually reached the file (a separate
+      written count), so a sync that runs while bytes are still staged
+      cannot mark them durable. The same change fixed a missed-wakeup
+      race it introduced at first: the thread could consume a sync
+      request while the bytes were still staged, and the loop's kick
+      then found no request flagged, so a deferred reply stayed
+      parked forever — the thread now re-checks for unsynced bytes
+      before sleeping under `always`, and the flush re-flags a request
+      when it lands bytes no sync covers yet. Under `everysec` the
+      one-second cadence still rules, so nothing about that policy's
+      sync timing changed.

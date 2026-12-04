@@ -40,7 +40,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.83.0"
+#define CINDER_VERSION "0.84.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -7332,6 +7332,10 @@ int main(int argc, char **argv) {
         }
         /* everysec AOF policy: flush pending writes once a second. */
         aof_tick();
+        /* Appends are staged in memory during the read batch; write
+           them to the file in one syscall now, before waking the
+           flush thread, so the sync the kick triggers covers them. */
+        aof_flush_staged();
         /* `always` AOF policy: wake the flush thread for the appends
            made this iteration, now that the burst is fully appended. */
         aof_kick();

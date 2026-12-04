@@ -37,6 +37,24 @@ static pthread_mutex_t aof_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t aof_cv = PTHREAD_COND_INITIALIZER;
 static unsigned long long aof_append_count;   /* total aof_append calls */
 static unsigned long long aof_synced_count; /* appends covered by the last completed sync */
+/* Appends whose bytes have reached the file (a prefix of the appends,
+   in order). The flush thread may only claim a sync covers appends up
+   to this count: bytes still staged in memory are not on disk yet, so
+   a sync that ran before they were written must not mark them
+   covered, or a reply deferred on one could go out before its write
+   is durable. */
+static unsigned long long aof_written_count;
+/* Staging buffer: aof_append encodes each command's RESP record here
+   instead of malloc'ing a buffer and write()ing it to the file per
+   command. aof_flush_staged() writes the whole batch to the file in
+   one write() call, once per event-loop iteration, so a 50-deep
+   pipeline costs one file write instead of fifty. Only the event-loop
+   thread ever appends or flushes, so no lock guards the buffer
+   itself; aof_written_count is the only shared piece and is updated
+   under aof_mu. */
+static char *aof_stage;
+static size_t aof_stage_len;
+static size_t aof_stage_cap;
 static long long aof_flush_count;             /* syncs completed by the thread */
 static int aof_flush_requested;               /* aof_fsync() wants a sync now */
 static int aof_flush_in_progress;             /* thread is inside fdatasync */
@@ -61,7 +79,21 @@ static void *aof_flush_thread(void *arg) {
             long long now = mono_ms();
             int due = aof_policy == AOF_FSYNC_EVERYSEC && aof_dirty &&
                       now - aof_last_fsync_ms >= 1000;
-            if (aof_flush_requested || due) break;
+            /* Bytes already written to the file but not yet covered by
+               a completed sync are work that must not wait for a
+               signal under `always`: the thread may have consumed an
+               earlier sync request while those bytes were still
+               staged in memory (the sync it ran then could not cover
+               them), and the loop's kick only signals when a request
+               is flagged, so without this check the thread could
+               sleep forever with a deferred reply parked on the
+               uncovered appends. Under `everysec` replies are never
+               deferred, so unsynced bytes wait for the one-second
+               cadence as before. A pass that finds nothing unsynced
+               still sleeps, so this cannot spin. */
+            int pending = aof_policy == AOF_FSYNC_ALWAYS &&
+                          aof_written_count > aof_synced_count;
+            if (aof_flush_requested || due || pending) break;
             if (aof_stop) break; /* stopping with pending data: one final sync */
             /* Wake periodically so a due flush is not missed when
                nothing pokes the thread. */
@@ -78,8 +110,11 @@ static void *aof_flush_thread(void *arg) {
            mid-sync is not mistaken for synced data. A waiter in
            aof_wait_for() watches aof_synced_count against the count at
            its call time; if appends arrived during this sync, the
-           request stays set and the next pass covers them. */
-        unsigned long long covered = aof_append_count;
+           request stays set and the next pass covers them. The
+           snapshot is the written count, not the append count: bytes
+           still staged in memory are not in the file yet, so a sync
+           cannot cover them however the counts line up. */
+        unsigned long long covered = aof_written_count;
         aof_flush_requested = 0;
         aof_flush_in_progress = 1;
         pthread_mutex_unlock(&aof_mu);
@@ -164,29 +199,71 @@ unsigned long long aof_synced_through(void) {
     return n;
 }
 
-unsigned long long aof_append(char **argv, int argc) {
-    if (aof_fd < 0 || argc <= 0) return 0;
-    /* Size the buffer exactly: "*N\r\n" plus, per arg, "$len\r\n" + arg + "\r\n". */
-    size_t total = 32;
-    for (int i = 0; i < argc; i++)
-        total += 32 + strlen(argv[i]) + 2;
-    char *buf = malloc(total);
-    if (!buf) return 0;
-    size_t len = 0;
-    if (resp_put_array_header(buf, total, &len, argc) < 0) { free(buf); return 0; }
-    for (int i = 0; i < argc; i++) {
-        if (resp_put_bulk(buf, total, &len, argv[i], strlen(argv[i])) < 0) {
-            free(buf);
-            return 0;
-        }
-    }
+/* Write every staged byte to the file in one write() call, so a
+   burst of appends costs one syscall instead of one per command.
+   Only the event-loop thread calls this (once per iteration, before
+   aof_kick, and from aof_wait_for/aof_close), so the buffer needs no
+   lock; the written count is updated under aof_mu so the flush
+   thread's coverage snapshot sees it. A short or failed write keeps
+   the unwritten tail staged for the next call instead of dropping
+   it, and the written count does not advance past it. */
+void aof_flush_staged(void) {
+    if (aof_fd < 0 || aof_stage_len == 0) return;
     size_t off = 0;
-    while (off < len) {
-        ssize_t w = write(aof_fd, buf + off, len - off);
+    while (off < aof_stage_len) {
+        ssize_t w = write(aof_fd, aof_stage + off, aof_stage_len - off);
         if (w <= 0) break;
         off += (size_t)w;
     }
-    free(buf);
+    if (off > 0) {
+        if (off < aof_stage_len)
+            memmove(aof_stage, aof_stage + off, aof_stage_len - off);
+        aof_stage_len -= off;
+    }
+    if (aof_stage_len == 0) {
+        pthread_mutex_lock(&aof_mu);
+        aof_written_count = aof_append_count;
+        /* Bytes just landed on disk that no completed sync covers
+           yet: under `always` flag a sync request so the loop's kick
+           wakes the thread for them at once, instead of waiting out
+           its 100 ms timer. (The thread also re-checks for unsynced
+           bytes itself before sleeping, so a request consumed
+           while these bytes were still staged cannot strand them.)
+           Under `everysec` replies are never deferred, so the
+           request stays unflagged and the one-second cadence rules. */
+        if (aof_policy == AOF_FSYNC_ALWAYS &&
+            aof_written_count > aof_synced_count)
+            aof_flush_requested = 1;
+        pthread_mutex_unlock(&aof_mu);
+    }
+}
+
+unsigned long long aof_append(char **argv, int argc) {
+    if (aof_fd < 0 || argc <= 0) return 0;
+    /* Size the record exactly: "*N\r\n" plus, per arg, "$len\r\n" + arg + "\r\n". */
+    size_t total = 32;
+    for (int i = 0; i < argc; i++)
+        total += 32 + strlen(argv[i]) + 2;
+    /* Grow the staging buffer (doubling) and encode the record
+       straight into it: no per-command malloc, and no file write
+       until aof_flush_staged() runs at the end of the iteration. */
+    if (aof_stage_len + total > aof_stage_cap) {
+        size_t want = aof_stage_cap ? aof_stage_cap : 4096;
+        while (want < aof_stage_len + total) want *= 2;
+        char *grown = realloc(aof_stage, want);
+        if (!grown) return 0;
+        aof_stage = grown;
+        aof_stage_cap = want;
+    }
+    size_t len = aof_stage_len;
+    if (resp_put_array_header(aof_stage, aof_stage_cap, &len, argc) < 0)
+        return 0;
+    for (int i = 0; i < argc; i++) {
+        if (resp_put_bulk(aof_stage, aof_stage_cap, &len, argv[i],
+                          strlen(argv[i])) < 0)
+            return 0;
+    }
+    aof_stage_len = len;
 
     pthread_mutex_lock(&aof_mu);
     aof_append_count++;
@@ -197,26 +274,28 @@ unsigned long long aof_append(char **argv, int argc) {
     pthread_mutex_unlock(&aof_mu);
 
     if (aof_policy == AOF_FSYNC_ALWAYS) {
-        /* The write is in the file; the sync, and the reply that
-           waits on it, are the flush thread's job now. The caller
-           defers the reply until aof_synced_through() reaches the
-           returned sequence number, so the event loop never blocks
-           on the disk and replies still go out in command order.
-           The request is only flagged here, not signalled: the
-           event loop calls aof_kick() once per iteration, after the
-           whole read batch is processed, so a burst of appends
-           (one pipeline, or one iteration's worth of clients)
-           coalesces into a single sync instead of one sync per
-           command — signalling per append made the thread chase the
-           loop and sync each command separately, which collapsed
-           pipelined throughput. Without a thread, fall back to the
-           old inline sync: the sequence number is already covered
-           when we return. */
+        /* The record is staged, not yet in the file; the loop flushes
+           it before the kick below, so by the time the flush thread
+           syncs, the bytes are on disk and the sync covers this
+           append. The caller defers the reply until
+           aof_synced_through() reaches the returned sequence number,
+           so the event loop never blocks on the disk and replies
+           still go out in command order. The request is only flagged
+           here, not signalled: the event loop calls aof_kick() once
+           per iteration, after the whole read batch is processed, so
+           a burst of appends (one pipeline, or one iteration's worth
+           of clients) coalesces into a single sync instead of one
+           sync per command — signalling per append made the thread
+           chase the loop and sync each command separately, which
+           collapsed pipelined throughput. Without a thread, fall back
+           to the old inline sync, flushing the staged bytes first:
+           the sequence number is already covered when we return. */
         if (aof_thread_running) {
             pthread_mutex_lock(&aof_mu);
             aof_flush_requested = 1;
             pthread_mutex_unlock(&aof_mu);
         } else {
+            aof_flush_staged();
             fdatasync(aof_fd);
             pthread_mutex_lock(&aof_mu);
             aof_last_fsync_ms = mono_ms();
@@ -225,17 +304,19 @@ unsigned long long aof_append(char **argv, int argc) {
             pthread_mutex_unlock(&aof_mu);
         }
     } else if (aof_thread_running) {
-        /* everysec: the write is already in the file; only the sync
-           is deferred, and the flush thread owns it now. Poke it when
-           a second has passed so it does not wait for its next
-           100 ms wakeup. */
+        /* everysec: the record is staged; the loop flushes it to the
+           file before the next kick, and only the sync is deferred.
+           Poke the thread when a second has passed so it does not
+           wait for its next 100 ms wakeup. */
         if (due) {
             pthread_mutex_lock(&aof_mu);
             pthread_cond_signal(&aof_cv);
             pthread_mutex_unlock(&aof_mu);
         }
     } else {
-        /* No flush thread: fall back to the old in-loop sync. */
+        /* No flush thread: fall back to the old in-loop sync, flushing
+           the staged bytes first. */
+        aof_flush_staged();
         if (due) {
             fdatasync(aof_fd);
             pthread_mutex_lock(&aof_mu);
@@ -250,6 +331,10 @@ unsigned long long aof_append(char **argv, int argc) {
 
 void aof_wait_for(unsigned long long target) {
     if (aof_fd < 0) return;
+    /* Bytes still staged are not in the file yet, so no sync can
+       cover them: flush first, or the wait below could return while
+       the target append is still only in memory. */
+    aof_flush_staged();
     if (!aof_thread_running) {
         if (fdatasync(aof_fd) == 0) {
             pthread_mutex_lock(&aof_mu);
@@ -321,6 +406,10 @@ void aof_flush_info(AofFlushInfo *out) {
 
 void aof_close(void) {
     if (aof_fd < 0) return;
+    /* Flush any staged bytes to the file before stopping the thread:
+       its final sync can only cover bytes that are already written,
+       and it exits once the stop flag is set. */
+    aof_flush_staged();
     if (aof_thread_running) {
         /* Flush pending everysec data so a clean shutdown loses
            nothing, then join the thread before closing the file. */
@@ -336,6 +425,9 @@ void aof_close(void) {
     }
     close(aof_fd);
     aof_fd = -1;
+    free(aof_stage);
+    aof_stage = NULL;
+    aof_stage_len = aof_stage_cap = 0;
     if (aof_wakeup_fd_v >= 0) {
         close(aof_wakeup_fd_v);
         aof_wakeup_fd_v = -1;
