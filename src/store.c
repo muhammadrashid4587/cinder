@@ -1900,8 +1900,40 @@ int store_exists(Store *s, const char *key) {
 }
 
 int store_expire(Store *s, const char *key, long long expire_at) {
+    return store_expire_cond(s, key, expire_at, HFIELD_EXPIRE_NONE);
+}
+
+int store_expire_cond(Store *s, const char *key, long long expire_at,
+                      int cond) {
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
+    long long cur = e->expire_at;
+    /* The NX / XX / GT / LT condition is checked first, against the
+       current expiry: a key with no expiry counts as an infinite
+       TTL, so GT never accepts it and LT always does — the same
+       rule store_hexpire_field applies to a field with no expiry. */
+    switch (cond) {
+    case HFIELD_EXPIRE_NX:
+        if (cur != -1) return 0;
+        break;
+    case HFIELD_EXPIRE_XX:
+        if (cur == -1) return 0;
+        break;
+    case HFIELD_EXPIRE_GT:
+        if (cur == -1 || expire_at <= cur) return 0;
+        break;
+    case HFIELD_EXPIRE_LT:
+        if (cur != -1 && expire_at >= cur) return 0;
+        break;
+    default:
+        break;
+    }
+    if (cur == expire_at) {
+        /* The key already has exactly this expiry: nothing changes,
+           so no WATCH invalidation, but the command still
+           answers 1, as in Redis. */
+        return 1;
+    }
     e->expire_at = expire_at;
     entry_touch(s, e);
     return 1;

@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.90.0.
+Version 0.91.0.
 
 ## Why
 
@@ -74,7 +74,7 @@ OK
 | `BITOP op dest key [key ...]` | Bitwise `AND` / `OR` / `XOR` across string keys (`NOT` takes exactly one key); a missing source counts as an empty string, the result is as long as the longest input, it overwrites the destination and clears its TTL; when every source is missing the result is empty and the destination is deleted, returning `0` |
 | `BITFIELD key [GET type off] [SET type off value] [INCRBY type off inc] [OVERFLOW WRAP \| SAT \| FAIL]` | Packed integer fields in a string key: types `i1`–`i64` / `u1`–`u63` (`u64` is not supported, RESP integers are signed 64-bit), offsets in bits or `#n` for the n-th field of the width; `GET` reads a field (`0` when missing), `SET` returns the old value, `INCRBY` returns the new value; `OVERFLOW` sets the policy for the `SET`/`INCRBY` operations that follow it (default `WRAP`, `SAT` clamps, `FAIL` answers nil and leaves the field unchanged); a write creates the key zero-padded when missing and preserves the TTL; one reply element per operation, in order |
 | `DEL key [key ...]`, `EXISTS key [key ...]` | Multi-key delete / existence |
-| `EXPIRE key s`, `PEXPIRE key ms` | Set a TTL |
+| `EXPIRE key s [NX \| XX \| GT \| LT]`, `PEXPIRE key ms [NX \| XX \| GT \| LT]` | Set a TTL, with the Redis 7 conditions: `NX` only when the key has no expiry, `XX` only when it has one, `GT` only when the new expiry is later than the current one, `LT` only when it is earlier (a key with no expiry counts as infinite, so `GT` never accepts it and `LT` always does); answers `1` when the expiry was set, `0` when the key is missing or the condition was not met, and a condition not met changes nothing, so it is not logged and does not invalidate a `WATCH` |
 | `TTL key`, `PTTL key` | Remaining TTL (`-2` missing, `-1` no expiry) |
 | `INCR`, `DECR`, `INCRBY`, `DECRBY` | Integer counters; preserves TTL |
 | `LPUSH key e [e ...]`, `RPUSH key e [e ...]` | Push to head / tail; creates the list; returns new length |
@@ -584,7 +584,16 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
             # with the `WITH*` options, `COUNT` / `COUNT ... ANY`,
             # and `ASC` / `DESC`, while `STORE` and `STOREDIST`
             # are refused and write nothing; `COMMAND` listing
-            # all six), and bounding-box pre-filter checks (a
+            # all six), and `EXPIRE` / `PEXPIRE` condition checks
+            # (`NX` setting only a key with no expiry, `XX` only
+            # one that has one, `GT` only a later expiry and `LT`
+            # only an earlier one, a key with no expiry counting
+            # as infinite so `GT` never accepts it and `LT`
+            # always does, a lowercase option, the same conditions
+            # on `PEXPIRE`, a missing key answering `0`, a bad
+            # option and too many arguments erroring, and a real
+            # conditional `EXPIRE` invalidating a `WATCH` while a
+            # condition not met does not), and bounding-box pre-filter checks (a
             # worldwide grid plus edge members, with the expected
             # sets computed in the test by haversine: a 100 km
             # circle and its `DESC` form, a 1000 km circle around
@@ -2043,3 +2052,19 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       score, so a search over a huge set still costs O(N) decode
       work; true geohash-cell pruning would need the skip list
       ordered by score to serve range scans.
+
+- [x] `EXPIRE` / `PEXPIRE` conditions (0.91.0): the Redis 7
+      `NX` / `XX` / `GT` / `LT` options on both commands —
+      `NX` sets the expiry only when the key has none, `XX`
+      only when it has one, `GT` only when the new expiry is
+      later than the current one, `LT` only when it is earlier,
+      with a key that has no expiry counting as infinite for
+      `GT` / `LT` (the same rule the hash-field `HEXPIRE`
+      conditions already use). A condition not met answers `0`
+      and changes nothing, so it is not AOF-logged or replicated
+      and does not invalidate a `WATCH`; setting the expiry the
+      key already has answers `1` without touching the version
+      either. The raw command is logged when it changes state,
+      so AOF replay and live replication reproduce it.
+      Limitation: `EXPIREAT` / `PEXPIREAT` do not exist yet, so
+      the conditions are not available in absolute-time form.

@@ -40,7 +40,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.90.0"
+#define CINDER_VERSION "0.91.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -1293,12 +1293,29 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         return 0;
     }
     if (strcasecmp(cmd, "EXPIRE") == 0 || strcasecmp(cmd, "PEXPIRE") == 0) {
-        if (argc != 3) return dbuf_error(reply, "wrong number of arguments for 'expire' command"), 0;
+        /* EXPIRE key seconds [NX|XX|GT|LT], PEXPIRE the same in
+           milliseconds (Redis 7): NX sets the expiry only when the
+           key has none, XX only when it has one, GT only when the
+           new expiry is later than the current one, LT only when it
+           is earlier — a key with no expiry counts as infinite, so
+           GT never accepts it and LT always does. A condition not
+           met answers 0 and changes nothing, so it is not logged
+           and does not invalidate a WATCH. */
+        if (argc != 3 && argc != 4)
+            return dbuf_error(reply, "wrong number of arguments for 'expire' command"), 0;
+        int cond = HFIELD_EXPIRE_NONE;
+        if (argc == 4) {
+            if (strcasecmp(argv[3], "NX") == 0) cond = HFIELD_EXPIRE_NX;
+            else if (strcasecmp(argv[3], "XX") == 0) cond = HFIELD_EXPIRE_XX;
+            else if (strcasecmp(argv[3], "GT") == 0) cond = HFIELD_EXPIRE_GT;
+            else if (strcasecmp(argv[3], "LT") == 0) cond = HFIELD_EXPIRE_LT;
+            else return dbuf_error(reply, "syntax error"), 0;
+        }
         long long t;
         if (!parse_ll(argv[2], &t) || t < 0)
             return dbuf_error(reply, "invalid expire time in 'expire' command"), 0;
         long long at = strcasecmp(cmd, "EXPIRE") == 0 ? now_ms() + t * 1000 : now_ms() + t;
-        int ok = store_expire(g_store, argv[1], at);
+        int ok = store_expire_cond(g_store, argv[1], at, cond);
         dbuf_int(reply, ok);
         return ok ? 1 : 0;
     }

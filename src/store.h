@@ -551,6 +551,15 @@ int store_hscan(Store *s, const char *key, unsigned long long cursor,
    invalidate a WATCH; any other real change does. */
 int store_hexpire_field(Store *s, const char *key, const char *field,
                         long long expire_at, int cond);
+/* Set a whole key's expiry to the absolute ms time expire_at, under
+   the same condition codes as store_hexpire_field (a key with no
+   expiry counts as infinite for GT / LT, exactly as a field does).
+   Returns 1 when the expiry was set, 0 when the key does not exist
+   or the condition was not met. Setting the expiry the key already
+   has answers 1 and changes nothing, so it does not invalidate a
+   WATCH; any other real change does. */
+int store_expire_cond(Store *s, const char *key, long long expire_at,
+                      int cond);
 /* Remaining TTL of one field in ms: -2 = the key or the field does
    not exist, -1 = the field has no expiry, otherwise ms left.
    Returns -1 for a wrong-type key too; the caller checks the type
