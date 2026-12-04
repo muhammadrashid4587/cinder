@@ -5430,6 +5430,42 @@ long long store_xack(Store *s, const char *key, const char *group,
     return removed;
 }
 
+long long store_xdel(Store *s, const char *key, const uint64_t *ms,
+                     const uint64_t *seq, size_t n) {
+    Entry *e = store_find(s, key, NULL);
+    if (!e) return 0;
+    if (e->type != ENTRY_STREAM) return -1;
+    Stream *st = e->stream;
+    e->last_access = ++s->clock;
+    long long deleted = 0;
+    for (size_t k = 0; k < n; k++) {
+        for (size_t i = 0; i < st->len; i++) {
+            if (st->entries[i].ms == ms[k] && st->entries[i].seq == seq[k]) {
+                /* The highest ID deleted becomes the stream's
+                   max-deleted-entry-id, as XINFO STREAM reports
+                   it; a repeated ID is already gone, so it
+                   counts for nothing. */
+                if (ms[k] > st->max_del_ms ||
+                    (ms[k] == st->max_del_ms && seq[k] > st->max_del_seq)) {
+                    st->max_del_ms = ms[k];
+                    st->max_del_seq = seq[k];
+                }
+                stream_entry_free(&st->entries[i]);
+                memmove(&st->entries[i], &st->entries[i + 1],
+                        (st->len - i - 1) * sizeof(*st->entries));
+                st->len--;
+                deleted++;
+                break;
+            }
+        }
+    }
+    /* The key survives even when the stream is now empty, as in
+       Redis: its top ID and consumer groups stay put, so a later
+       XADD keeps sequencing from the same top ID. */
+    if (deleted > 0) entry_touch(s, e);
+    return deleted;
+}
+
 /* Claim one pending entry for a consumer: an entry already in the
    PEL gets its owner moved, its delivery time set and its delivery
    count bumped (or set to retrycount when that is >= 0); one that
@@ -5563,6 +5599,153 @@ int store_xclaim(Store *s, const char *key, const char *group,
     entry_touch(s, e);
     *entries_out = arg.entries;
     *n_out = arg.n;
+    return 0;
+}
+
+int store_xautoclaim(Store *s, const char *key, const char *group,
+                     const char *consumer, long long min_idle_ms,
+                     uint64_t start_ms, uint64_t start_seq,
+                     long long count, int justid,
+                     StreamEntry **entries_out, size_t *n_out,
+                     uint64_t **deleted_ms_out, uint64_t **deleted_seq_out,
+                     size_t *ndeleted_out,
+                     uint64_t *next_ms_out, uint64_t *next_seq_out) {
+    *entries_out = NULL;
+    *n_out = 0;
+    *deleted_ms_out = NULL;
+    *deleted_seq_out = NULL;
+    *ndeleted_out = 0;
+    *next_ms_out = 0;
+    *next_seq_out = 0;
+    Entry *e = store_find(s, key, NULL);
+    if (!e) return -3;
+    if (e->type != ENTRY_STREAM) return -1;
+    Stream *st = e->stream;
+    StreamGroup *g = stream_group_find(st, group);
+    if (!g) return -3;
+    e->last_access = ++s->clock;
+    long long now = now_ms();
+    /* The consumer attempted to interact — XINFO CONSUMERS
+       reports the time since this as `idle`. A claim is not a
+       read, so `inactive` is left alone. */
+    stream_group_consumer_seen(g, consumer, 0);
+    /* Pass 1: decide what the sweep does, without touching the
+       PEL, so a copy failure leaves the group untouched. The PEL
+       is in ID order, so the sweep walks it from the first entry
+       at or above `start`. */
+    struct xrange_collect_arg arg;
+    memset(&arg, 0, sizeof(arg));
+    arg.count = -1;
+    uint64_t *dms = NULL, *dseq = NULL;
+    size_t ndel = 0, capdel = 0;
+    long long scanned = 0;
+    long long scan_cap = count * 10;
+    size_t next_i = g->npel; /* first PEL entry the sweep did not reach */
+    int hit_limit = 0;
+    for (size_t i = 0; i < g->npel; i++) {
+        if (g->pel[i].ms < start_ms ||
+            (g->pel[i].ms == start_ms && g->pel[i].seq < start_seq))
+            continue;
+        if (scanned >= scan_cap || (long long)arg.n >= count) {
+            next_i = i;
+            hit_limit = 1;
+            break;
+        }
+        scanned++;
+        uint64_t ms = g->pel[i].ms, seq = g->pel[i].seq;
+        /* The entry must still be in the stream: one trimmed or
+           XDELed away is reported as deleted and dropped from the
+           PEL, and does not count against COUNT. */
+        const StreamEntry *en = NULL;
+        for (size_t j = 0; j < st->len; j++)
+            if (st->entries[j].ms == ms && st->entries[j].seq == seq) {
+                en = &st->entries[j];
+                break;
+            }
+        if (!en) {
+            if (ndel == capdel) {
+                size_t ncap = capdel ? capdel * 2 : 8;
+                uint64_t *ndms = realloc(dms, ncap * sizeof(*ndms));
+                uint64_t *ndseq = realloc(dseq, ncap * sizeof(*ndseq));
+                if (!ndms || !ndseq) {
+                    /* A failed realloc leaves its array live; a
+                       successful one already consumed its array,
+                       so free each side exactly once. */
+                    free(ndms);
+                    free(ndseq);
+                    if (!ndms) free(dms);
+                    if (!ndseq) free(dseq);
+                    stream_entries_free(arg.entries, arg.n);
+                    return -2;
+                }
+                dms = ndms;
+                dseq = ndseq;
+                capdel = ncap;
+            }
+            dms[ndel] = ms;
+            dseq[ndel] = seq;
+            ndel++;
+            continue;
+        }
+        /* Idle strictly longer than min-idle-time, as in Redis:
+           an entry idle exactly that long is filtered out. */
+        if (now - g->pel[i].delivery_time <= min_idle_ms) continue;
+        if (xrange_collect_copy(&arg, en->ms, en->seq, en->fields,
+                                en->values, en->nfields) != 0)
+            break;
+    }
+    if (arg.oom) {
+        free(dms);
+        free(dseq);
+        stream_entries_free(arg.entries, arg.n);
+        return -2;
+    }
+    if (hit_limit) {
+        *next_ms_out = g->pel[next_i].ms;
+        *next_seq_out = g->pel[next_i].seq;
+    }
+    /* Pass 2: apply the decisions. Deleted entries leave this
+       group's PEL; claimed entries move to this consumer, their
+       delivery time set to now and their count bumped — or left
+       alone under JUSTID, as in Redis. */
+    for (size_t k = 0; k < ndel; k++) {
+        for (size_t i = 0; i < g->npel; i++) {
+            if (g->pel[i].ms == dms[k] && g->pel[i].seq == dseq[k]) {
+                free(g->pel[i].consumer);
+                memmove(&g->pel[i], &g->pel[i + 1],
+                        (g->npel - i - 1) * sizeof(*g->pel));
+                g->npel--;
+                break;
+            }
+        }
+    }
+    for (size_t i = 0; i < arg.n; i++) {
+        long long retry = -1;
+        if (justid) {
+            StreamPending *p = stream_pel_find(g, arg.entries[i].ms,
+                                               arg.entries[i].seq);
+            if (p) retry = p->delivery_count;
+        }
+        if (stream_pel_claim(g, arg.entries[i].ms, arg.entries[i].seq,
+                             consumer, now, retry) != 0) {
+            free(dms);
+            free(dseq);
+            stream_entries_free(arg.entries, arg.n);
+            return -2;
+        }
+    }
+    if (arg.n > 0 && stream_group_add_consumer(g, consumer) != 0) {
+        free(dms);
+        free(dseq);
+        stream_entries_free(arg.entries, arg.n);
+        return -2;
+    }
+    if (arg.n > 0 || ndel > 0) entry_touch(s, e);
+    *entries_out = arg.entries;
+    *n_out = arg.n;
+    *deleted_ms_out = dms;
+    *deleted_seq_out = dseq;
+    *ndeleted_out = ndel;
     return 0;
 }
 

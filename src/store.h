@@ -1019,6 +1019,19 @@ int store_xreadgroup(Store *s, const char *key, const char *group,
    memory, -3 = no such key or consumer group. */
 long long store_xack(Store *s, const char *key, const char *group,
                      const uint64_t *ms, const uint64_t *seq, size_t n);
+/* XDEL: delete the given entry IDs from a stream, answering how
+   many entries were removed (a repeated ID counts once, an ID
+   that is not in the stream counts for nothing). Deleted entries
+   stay in the consumer groups' pending lists, as in Redis, so
+   they are still reported by XPENDING and a later XAUTOCLAIM
+   sweep reports them as deleted; the highest ID deleted becomes
+   the stream's max-deleted-entry-id, as XINFO STREAM reports it.
+   Deleting the last entry leaves an empty stream behind, as in
+   Redis — the key survives, with its top ID and groups intact.
+   Returns the number removed, -1 = the key holds a non-stream
+   value. A missing key deletes nothing. */
+long long store_xdel(Store *s, const char *key, const uint64_t *ms,
+                     const uint64_t *seq, size_t n);
 /* XCLAIM: take over pending entries of a group for another
    consumer. An entry is claimed when it has been idle at least
    min_idle_ms since its last delivery, or when force is set (which
@@ -1039,6 +1052,35 @@ int store_xclaim(Store *s, const char *key, const char *group,
                  const uint64_t *ms, const uint64_t *seq, size_t n,
                  int force, long long retrycount, long long delivery_time,
                  StreamEntry **entries_out, size_t *n_out);
+/* XAUTOCLAIM: sweep a group's pending list from `start` (the PEL
+   entries with an ID at or above it, in ID order), claiming for
+   `consumer` the entries idle longer than min_idle_ms — strictly
+   longer, as in Redis — up to `count` of them. Pending entries
+   whose stream entry is gone (trimmed or XDELed) are dropped from
+   the PEL and reported as deleted IDs. The sweep examines at most
+   count * 10 pending entries, as in Redis, so a call may claim
+   fewer than `count` when most of what it saw was not idle yet.
+   The claimed entries are returned as copies in PEL order, free
+   them with stream_entries_free; the deleted IDs come back as
+   parallel ms/seq arrays owned by the caller (free them with
+   free()). With justid set, the claimed entries are still
+   returned, but their delivery counts are left alone (the caller
+   answers only the IDs, as in Redis) — without it, each claim
+   bumps the delivery count by one. *next_ms_out and *next_seq_out hold
+   the ID to pass as `start` on the next call: the first pending
+   entry the sweep did not reach, or 0-0 when it walked to the end
+   of the PEL. Returns 0 on success, -1 = the key holds a
+   non-stream value, -2 = out of memory, -3 = no such key or
+   consumer group. A claim changes delivery state, so the caller
+   logs and replicates it like a write. */
+int store_xautoclaim(Store *s, const char *key, const char *group,
+                     const char *consumer, long long min_idle_ms,
+                     uint64_t start_ms, uint64_t start_seq,
+                     long long count, int justid,
+                     StreamEntry **entries_out, size_t *n_out,
+                     uint64_t **deleted_ms_out, uint64_t **deleted_seq_out,
+                     size_t *ndeleted_out,
+                     uint64_t *next_ms_out, uint64_t *next_seq_out);
 /* One pending entry as XPENDING reports it: the entry ID, the
    consumer it was last delivered to, how long (ms) since it was
    last delivered, and how many times it has been delivered. */

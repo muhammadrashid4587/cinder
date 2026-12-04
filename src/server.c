@@ -40,7 +40,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.93.0"
+#define CINDER_VERSION "0.94.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -2970,6 +2970,42 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         dbuf_int(reply, removed);
         return removed > 0 ? 1 : 0;
     }
+    if (strcasecmp(cmd, "XDEL") == 0) {
+        /* XDEL key id [id ...]: delete entries from a stream,
+           answering how many were deleted. IDs are "ms-seq", a
+           bare ms (the whole millisecond: "ms-0"), "-" (0-0) or
+           "+" (the maximum ID), as in XRANGE's bounds; ">" is
+           not a stream ID and is an error, as in Redis. A
+           missing key deletes nothing, and an ID that is not in
+           the stream — or one an earlier ID in the same call
+           already deleted — counts for nothing. A real delete is
+           logged to the AOF and replicated, and invalidates a
+           WATCH on the key. */
+        if (argc < 3)
+            return dbuf_error(reply, "wrong number of arguments for 'xdel' command"), 0;
+        size_t n = (size_t)(argc - 2);
+        uint64_t *ms = malloc(n * sizeof(uint64_t));
+        uint64_t *seq = malloc(n * sizeof(uint64_t));
+        if (!ms || !seq) {
+            free(ms);
+            free(seq);
+            return dbuf_error(reply, "out of memory"), 0;
+        }
+        for (size_t k = 0; k < n; k++) {
+            if (stream_parse_bound(argv[2 + (int)k], 0, &ms[k], &seq[k]) != 0) {
+                free(ms);
+                free(seq);
+                return dbuf_error(reply, "Invalid stream ID specified as stream command argument"), 0;
+            }
+        }
+        long long deleted = store_xdel(g_store, argv[1], ms, seq, n);
+        free(ms);
+        free(seq);
+        if (deleted == -1)
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        dbuf_int(reply, deleted);
+        return deleted > 0 ? 1 : 0;
+    }
     if (strcasecmp(cmd, "XCLAIM") == 0) {
         /* XCLAIM key group consumer min-idle-time id [id ...]
            [IDLE ms] [TIME ms-unix-time] [RETRYCOUNT count] [FORCE]
@@ -3113,6 +3149,106 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         }
         stream_entries_free(entries, nclaimed);
         return nclaimed > 0 ? 1 : 0;
+    }
+    if (strcasecmp(cmd, "XAUTOCLAIM") == 0) {
+        /* XAUTOCLAIM key group consumer min-idle-time start
+           [COUNT count] [JUSTID]: sweep a group's pending list
+           from `start`, claiming for this consumer the entries
+           idle longer than min-idle-time, up to COUNT of them
+           (default 100, at most COUNT * 10 pending entries
+           examined), and dropping pending entries whose stream
+           entry is gone, as in Redis. The reply is [next-start,
+           claimed, deleted]: next-start is the first pending
+           entry the sweep did not reach, or 0-0 when it walked
+           to the end of the PEL — pass it back as `start` to
+           continue the scan, and run the scan again from 0-0
+           later to pick up entries that were not idle yet.
+           JUSTID answers only the claimed IDs and leaves their
+           delivery counts alone. A real claim, or a dropped
+           deleted entry, is logged to the AOF and replicated
+           like a write. */
+        if (argc < 6)
+            return dbuf_error(reply, "wrong number of arguments for 'xautoclaim' command"), 0;
+        long long min_idle = 0;
+        if (!parse_ll(argv[4], &min_idle) || min_idle < 0)
+            return dbuf_error(reply, "Invalid min-idle-time"), 0;
+        uint64_t start_ms, start_seq;
+        if (stream_parse_bound(argv[5], 0, &start_ms, &start_seq) != 0)
+            return dbuf_error(reply, "Invalid stream ID specified as stream command argument"), 0;
+        long long count = 100;
+        int justid = 0;
+        size_t i = 6;
+        while (i < (size_t)argc) {
+            if (strcasecmp(argv[i], "COUNT") == 0) {
+                if (i + 1 >= (size_t)argc ||
+                    !parse_ll(argv[i + 1], &count) || count < 1)
+                    return dbuf_error(reply, "COUNT must be a positive integer"), 0;
+                i += 2;
+            } else if (strcasecmp(argv[i], "JUSTID") == 0) {
+                justid = 1;
+                i++;
+            } else {
+                return dbuf_error(reply, "syntax error"), 0;
+            }
+        }
+        StreamEntry *entries = NULL;
+        size_t nclaimed = 0;
+        uint64_t *dms = NULL, *dseq = NULL;
+        size_t ndeleted = 0;
+        uint64_t next_ms = 0, next_seq = 0;
+        int rc = store_xautoclaim(g_store, argv[1], argv[2], argv[3],
+                                  min_idle, start_ms, start_seq, count,
+                                  justid, &entries, &nclaimed,
+                                  &dms, &dseq, &ndeleted,
+                                  &next_ms, &next_seq);
+        if (rc == -1)
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        if (rc == -2) {
+            stream_entries_free(entries, nclaimed);
+            free(dms);
+            free(dseq);
+            return dbuf_error(reply, "out of memory"), 0;
+        }
+        if (rc == -3) {
+            dbuf_putf(reply, "-ERR NOGROUP No such key '%s' or consumer group '%s'\r\n", argv[1], argv[2]);
+            return 0;
+        }
+        char nextbuf[48];
+        snprintf(nextbuf, sizeof(nextbuf), "%llu-%llu",
+                 (unsigned long long)next_ms, (unsigned long long)next_seq);
+        dbuf_array_header(reply, 3);
+        dbuf_bulk(reply, nextbuf, strlen(nextbuf));
+        dbuf_array_header(reply, (long long)nclaimed);
+        for (size_t k = 0; k < nclaimed; k++) {
+            char idbuf[48];
+            snprintf(idbuf, sizeof(idbuf), "%llu-%llu",
+                     (unsigned long long)entries[k].ms,
+                     (unsigned long long)entries[k].seq);
+            if (justid) {
+                dbuf_bulk(reply, idbuf, strlen(idbuf));
+                continue;
+            }
+            dbuf_array_header(reply, 2);
+            dbuf_bulk(reply, idbuf, strlen(idbuf));
+            dbuf_array_header(reply, (long long)(entries[k].nfields * 2));
+            for (size_t f = 0; f < entries[k].nfields; f++) {
+                dbuf_bulk(reply, entries[k].fields[f],
+                          strlen(entries[k].fields[f]));
+                dbuf_bulk(reply, entries[k].values[f],
+                          strlen(entries[k].values[f]));
+            }
+        }
+        dbuf_array_header(reply, (long long)ndeleted);
+        for (size_t k = 0; k < ndeleted; k++) {
+            char idbuf[48];
+            snprintf(idbuf, sizeof(idbuf), "%llu-%llu",
+                     (unsigned long long)dms[k], (unsigned long long)dseq[k]);
+            dbuf_bulk(reply, idbuf, strlen(idbuf));
+        }
+        stream_entries_free(entries, nclaimed);
+        free(dms);
+        free(dseq);
+        return (nclaimed > 0 || ndeleted > 0) ? 1 : 0;
     }
     if (strcasecmp(cmd, "XPENDING") == 0) {
         /* XPENDING key group: the summary — how many entries are
@@ -5338,7 +5474,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "HEXPIRE", "HPEXPIRE", "HEXPIREAT", "HPEXPIREAT",
             "HTTL", "HPTTL", "HPERSIST",
             "XADD", "XTRIM", "XRANGE", "XREVRANGE", "XLEN", "XREAD",
-            "XGROUP", "XREADGROUP", "XACK", "XPENDING", "XCLAIM", "XINFO",
+            "XGROUP", "XREADGROUP", "XACK", "XDEL", "XPENDING", "XCLAIM", "XAUTOCLAIM", "XINFO",
             "ZADD", "ZSCORE", "ZMSCORE", "ZDIFF", "ZUNION", "ZINTER", "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE", "ZCARD", "ZRANGE", "ZREVRANGE", "ZRANGEBYSCORE",
             "ZREVRANGEBYSCORE", "ZRANGEBYLEX", "ZLEXCOUNT", "ZREM",
             "ZREMRANGEBYSCORE", "ZREMRANGEBYRANK", "ZREMRANGEBYLEX",

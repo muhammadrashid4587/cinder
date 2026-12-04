@@ -2317,10 +2317,113 @@ def main():
         check("XCLAIM bad option",
               c.cmd("XCLAIM", "xg", "g1", "c2", "0", "2000-1", "FORCE", "FOO"),
               ("error", "ERR syntax error"))
+        # XDEL: delete entries by ID, answering how many went.
+        check("XDEL setup 1", c.cmd("XADD", "xdel", "1000-1", "a", "1"), "1000-1")
+        check("XDEL setup 2", c.cmd("XADD", "xdel", "1000-2", "a", "2"), "1000-2")
+        check("XDEL setup 3", c.cmd("XADD", "xdel", "2000-1", "a", "3"), "2000-1")
+        check("XDEL one", c.cmd("XDEL", "xdel", "1000-2"), 1)
+        check("XDEL len after", c.cmd("XLEN", "xdel"), 2)
+        check("XDEL range after", c.cmd("XRANGE", "xdel", "-", "+"),
+              [["1000-1", ["a", "1"]], ["2000-1", ["a", "3"]]])
+        check("XDEL missing id", c.cmd("XDEL", "xdel", "9999-0"), 0)
+        check("XDEL multi", c.cmd("XDEL", "xdel", "1000-1", "2000-1", "9999-0"), 2)
+        check("XDEL emptied len", c.cmd("XLEN", "xdel"), 0)
+        # Deleting the last entry leaves the key behind, as in
+        # Redis: the top ID survives, so the next XADD keeps
+        # sequencing from it.
+        check("XDEL emptied key survives", c.cmd("EXISTS", "xdel"), 1)
+        check("XDEL re-add after empty", c.cmd("XADD", "xdel", "2000-2", "a", "4"), "2000-2")
+        check("XDEL dup id once", c.cmd("XDEL", "xdel", "2000-2", "2000-2"), 1)
+        check("XDEL dash is no-op", c.cmd("XDEL", "xdel", "-"), 0)
+        check("XDEL plus is no-op", c.cmd("XDEL", "xdel", "+"), 0)
+        check("XDEL bare ms add", c.cmd("XADD", "xdel", "3000-0", "a", "5"), "3000-0")
+        check("XDEL bare ms deletes", c.cmd("XDEL", "xdel", "3000"), 1)
+        check("XDEL max deleted",
+              c.cmd("XINFO", "STREAM", "xdel")[5], "3000-0")
+        check("XDEL bad id", c.cmd("XDEL", "xdel", "abc"),
+              ("error", "ERR Invalid stream ID specified as stream command argument"))
+        check("XDEL gt is error", c.cmd("XDEL", "xdel", ">"),
+              ("error", "ERR Invalid stream ID specified as stream command argument"))
+        check("XDEL missing key", c.cmd("XDEL", "nope", "1000-1"), 0)
+        check("XDEL wrongtype", c.cmd("XDEL", "after", "1000-1"), wrongtype)
+        check("XDEL no ids", c.cmd("XDEL", "xdel"),
+              ("error", "ERR wrong number of arguments for 'xdel' command"))
+        # XAUTOCLAIM: sweep a group's PEL, claiming entries idle
+        # longer than min-idle-time for another consumer.
+        check("XAUTOCLAIM setup 1", c.cmd("XADD", "xac", "1000-1", "a", "1"), "1000-1")
+        check("XAUTOCLAIM setup 2", c.cmd("XADD", "xac", "1000-2", "a", "2"), "1000-2")
+        check("XAUTOCLAIM setup 3", c.cmd("XADD", "xac", "2000-1", "a", "3"), "2000-1")
+        check("XAUTOCLAIM group", c.cmd("XGROUP", "CREATE", "xac", "g", "0"), "OK")
+        check("XAUTOCLAIM read",
+              c.cmd("XREADGROUP", "GROUP", "g", "c1", "STREAMS", "xac", ">"),
+              [["xac", [["1000-1", ["a", "1"]], ["1000-2", ["a", "2"]], ["2000-1", ["a", "3"]]]]])
+        # Nothing is idle yet under a huge min-idle-time: the sweep
+        # walks the whole PEL and answers 0-0 with nothing claimed.
+        check("XAUTOCLAIM too idle",
+              c.cmd("XAUTOCLAIM", "xac", "g", "c2", "60000", "0-0"),
+              ["0-0", [], []])
+        # min-idle-time 0 claims everything delivered before this
+        # call — the sleep makes the idle time strictly longer
+        # than 0, which is what XAUTOCLAIM requires.
+        time.sleep(0.05)
+        check("XAUTOCLAIM basic",
+              c.cmd("XAUTOCLAIM", "xac", "g", "c2", "0", "0-0"),
+              ["0-0", [["1000-1", ["a", "1"]], ["1000-2", ["a", "2"]], ["2000-1", ["a", "3"]]], []])
+        check("XAUTOCLAIM pending moved", c.cmd("XPENDING", "xac", "g"),
+              [3, "1000-1", "2000-1", [["c2", 3]]])
+        pend = c.cmd("XPENDING", "xac", "g", "-", "+", "10")
+        check("XAUTOCLAIM deliveries bumped", pend[0][3], 2)
+        # COUNT limits the claims per call, and the cursor resumes
+        # the sweep where it stopped.
+        time.sleep(0.05)
+        check("XAUTOCLAIM count 1",
+              c.cmd("XAUTOCLAIM", "xac", "g", "c3", "0", "0-0", "COUNT", "1"),
+              ["1000-2", [["1000-1", ["a", "1"]]], []])
+        check("XAUTOCLAIM resume",
+              c.cmd("XAUTOCLAIM", "xac", "g", "c3", "0", "1000-2", "COUNT", "1"),
+              ["2000-1", [["1000-2", ["a", "2"]]], []])
+        check("XAUTOCLAIM resume end",
+              c.cmd("XAUTOCLAIM", "xac", "g", "c3", "0", "2000-1", "COUNT", "1"),
+              ["0-0", [["2000-1", ["a", "3"]]], []])
+        # JUSTID answers only the IDs and leaves the delivery
+        # counts alone, as in Redis.
+        time.sleep(0.05)
+        check("XAUTOCLAIM justid",
+              c.cmd("XAUTOCLAIM", "xac", "g", "c4", "0", "0-0", "COUNT", "1", "JUSTID"),
+              ["1000-2", ["1000-1"], []])
+        pend = c.cmd("XPENDING", "xac", "g", "-", "+", "10")
+        check("XAUTOCLAIM justid consumer", pend[0][1], "c4")
+        check("XAUTOCLAIM justid no bump", pend[0][3], 3)
+        # An entry XDELed while pending is reported as deleted by
+        # the next sweep, and dropped from the PEL.
+        check("XAUTOCLAIM del xdel", c.cmd("XDEL", "xac", "1000-2"), 1)
+        time.sleep(0.05)
+        check("XAUTOCLAIM deleted",
+              c.cmd("XAUTOCLAIM", "xac", "g", "c5", "0", "0-0"),
+              ["0-0", [["1000-1", ["a", "1"]], ["2000-1", ["a", "3"]]], ["1000-2"]])
+        check("XAUTOCLAIM pending after delete", c.cmd("XPENDING", "xac", "g")[0], 2)
+        check("XAUTOCLAIM nogroup", c.cmd("XAUTOCLAIM", "xac", "zz", "c2", "0", "0-0"),
+              ("error", "ERR NOGROUP No such key 'xac' or consumer group 'zz'"))
+        check("XAUTOCLAIM missing key", c.cmd("XAUTOCLAIM", "nope", "g", "c2", "0", "0-0"),
+              ("error", "ERR NOGROUP No such key 'nope' or consumer group 'g'"))
+        check("XAUTOCLAIM wrongtype", c.cmd("XAUTOCLAIM", "after", "g", "c2", "0", "0-0"),
+              wrongtype)
+        check("XAUTOCLAIM bad id", c.cmd("XAUTOCLAIM", "xac", "g", "c2", "0", "abc"),
+              ("error", "ERR Invalid stream ID specified as stream command argument"))
+        check("XAUTOCLAIM bad min idle", c.cmd("XAUTOCLAIM", "xac", "g", "c2", "-1", "0-0"),
+              ("error", "ERR Invalid min-idle-time"))
+        check("XAUTOCLAIM bad count",
+              c.cmd("XAUTOCLAIM", "xac", "g", "c2", "0", "0-0", "COUNT", "0"),
+              ("error", "ERR COUNT must be a positive integer"))
+        check("XAUTOCLAIM bad option", c.cmd("XAUTOCLAIM", "xac", "g", "c2", "0", "0-0", "FOO"),
+              ("error", "ERR syntax error"))
+        check("XAUTOCLAIM few args", c.cmd("XAUTOCLAIM", "xac", "g", "c2"),
+              ("error", "ERR wrong number of arguments for 'xautoclaim' command"))
         check("COMMAND lists XGROUP XREADGROUP XACK XPENDING",
               "XGROUP" in c.cmd("COMMAND") and "XREADGROUP" in c.cmd("COMMAND")
-              and "XACK" in c.cmd("COMMAND") and "XPENDING" in c.cmd("COMMAND"), True)
-        check("XGROUP cleanup", c.cmd("DEL", "xg", "xgm", "xgs", "xswatchkey"), 4)
+              and "XACK" in c.cmd("COMMAND") and "XPENDING" in c.cmd("COMMAND")
+              and "XDEL" in c.cmd("COMMAND") and "XAUTOCLAIM" in c.cmd("COMMAND"), True)
+        check("XGROUP cleanup", c.cmd("DEL", "xg", "xgm", "xgs", "xswatchkey", "xdel", "xac"), 6)
         # Sorted sets: add/update, scores, wrong type, TTL, AOF
         # persistence. Members are ordered by (score, member); range
         # commands are not implemented yet.
@@ -4823,7 +4926,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.93.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.94.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
