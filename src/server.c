@@ -40,7 +40,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.85.0"
+#define CINDER_VERSION "0.86.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -99,6 +99,11 @@ static pthread_mutex_t g_bgsave_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_bgsave_in_progress;
 static int g_bgsave_last_status; /* 0 = none yet, 1 = ok, -1 = error */
 static long long g_bgsave_last_ms; /* epoch ms of the last finished save, 0 = never */
+static long long g_rdb_last_save_time; /* epoch seconds of the last
+    *successful* SAVE/BGSAVE, 0 = none yet in this process. Unlike
+    g_bgsave_last_ms, which records when the last background save
+    finished either way, this only moves on a save that actually
+    landed, matching real Redis `rdb_last_save_time`. */
 
 typedef struct {
     char *data; /* serialized snapshot bytes; the worker frees them */
@@ -115,17 +120,20 @@ static void bgsave_run(void *arg) {
     g_bgsave_in_progress = 0;
     g_bgsave_last_status = rc == 0 ? 1 : -1;
     g_bgsave_last_ms = now_ms();
+    if (rc == 0) g_rdb_last_save_time = now_ms() / 1000;
     pthread_mutex_unlock(&g_bgsave_mu);
     printf("cinder: background save %s\n", rc == 0 ? "finished" : "failed");
     fflush(stdout);
 }
 
 /* Copy the background-save status out from under the mutex. */
-static void bgsave_info(int *in_progress, int *last_status, long long *last_ms) {
+static void bgsave_info(int *in_progress, int *last_status, long long *last_ms,
+                        long long *last_save_sec) {
     pthread_mutex_lock(&g_bgsave_mu);
     *in_progress = g_bgsave_in_progress;
     *last_status = g_bgsave_last_status;
     *last_ms = g_bgsave_last_ms;
+    *last_save_sec = g_rdb_last_save_time;
     pthread_mutex_unlock(&g_bgsave_mu);
 }
 
@@ -5181,12 +5189,13 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         dbuf_putf(&info, "threadpool_jobs_completed:%lld\r\n", tp_jobs_completed(g_pool));
         {
             int in_progress = 0, last_status = 0;
-            long long last_ms = 0;
-            bgsave_info(&in_progress, &last_status, &last_ms);
+            long long last_ms = 0, last_save_sec = 0;
+            bgsave_info(&in_progress, &last_status, &last_ms, &last_save_sec);
             dbuf_putf(&info, "bgsave_in_progress:%d\r\n", in_progress);
             dbuf_putf(&info, "last_bgsave_status:%s\r\n",
                       last_status == 0 ? "none" : last_status == 1 ? "ok" : "error");
             dbuf_putf(&info, "last_bgsave_time_ms:%lld\r\n", last_ms);
+            dbuf_putf(&info, "rdb_last_save_time:%lld\r\n", last_save_sec);
         }
         dbuf_putf(&info, "# Keyspace\r\n");
         dbuf_putf(&info, "keys:%zu\r\n", store_size(g_store));
@@ -5268,6 +5277,9 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
            to disk too, as SAVE did before snapshots existed. */
         if (rdb_save(g_store, g_rdb_path) < 0)
             return dbuf_error(reply, "ERR failed to write snapshot"), 0;
+        pthread_mutex_lock(&g_bgsave_mu);
+        g_rdb_last_save_time = now_ms() / 1000;
+        pthread_mutex_unlock(&g_bgsave_mu);
         aof_fsync();
         dbuf_simple(reply, "OK");
         return 0;
@@ -5279,8 +5291,8 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
            in progress is rejected rather than queued behind it, so a
            client never waits on a stale snapshot. */
         int in_progress = 0, last_status = 0;
-        long long last_ms = 0;
-        bgsave_info(&in_progress, &last_status, &last_ms);
+        long long last_ms = 0, last_save_sec = 0;
+        bgsave_info(&in_progress, &last_status, &last_ms, &last_save_sec);
         if (in_progress)
             return dbuf_error(reply, "background save already in progress"), 0;
         /* Serialize on the event-loop thread: the snapshot is a

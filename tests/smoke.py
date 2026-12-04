@@ -4326,9 +4326,17 @@ def main():
                     return int(line.split(":", 1)[1])
             return 0
 
+        def rdb_last_save_time(info):
+            for line in info.split("\r\n"):
+                if line.startswith("rdb_last_save_time:"):
+                    return int(line.split(":", 1)[1])
+            return -1
+
         info = c.cmd("INFO")
         check("bgsave INFO threads", "threads:2" in info, True)
         check("bgsave INFO no save yet", "last_bgsave_status:none" in info, True)
+        check("bgsave INFO rdb_last_save_time 0 before any save",
+              rdb_last_save_time(info), 0)
         check("bgsave SET", c.cmd("SET", "bgstr", "hello"), "OK")
         check("bgsave RPUSH", c.cmd("RPUSH", "bglist", "x", "y"), 2)
         check("bgsave SADD", c.cmd("SADD", "bgset", "a", "b"), 2)
@@ -4347,6 +4355,23 @@ def main():
             time.sleep(0.05)
         check("bgsave completes", saved, True)
         check("bgsave INFO not in progress", "bgsave_in_progress:0" in c.cmd("INFO"), True)
+        # rdb_last_save_time is epoch seconds of the last successful
+        # save: 0 until one lands, then within a few seconds of now,
+        # and in step with last_bgsave_time_ms.
+        t_save = rdb_last_save_time(c.cmd("INFO"))
+        check("bgsave INFO rdb_last_save_time set", t_save > 0, True)
+        check("bgsave INFO rdb_last_save_time near now",
+              abs(t_save - int(time.time())) <= 5, True)
+        check("bgsave INFO rdb_last_save_time matches bgsave ms",
+              abs(t_save * 1000 - bgsave_ms(c.cmd("INFO"))) < 5000, True)
+        # A synchronous SAVE advances it too: two saves a second apart
+        # must report a later epoch second.
+        check("bgsave SAVE", c.cmd("SAVE"), "OK")
+        t1 = rdb_last_save_time(c.cmd("INFO"))
+        time.sleep(1.2)
+        check("bgsave SAVE again", c.cmd("SAVE"), "OK")
+        t2 = rdb_last_save_time(c.cmd("INFO"))
+        check("bgsave INFO rdb_last_save_time advances on SAVE", t2 > t1, True)
         check("bgsave INFO jobs completed",
               "threadpool_jobs_completed:1" in c.cmd("INFO"), True)
         with open(os.path.join(bg_dir, "dump.rdb"), "rb") as f:
@@ -4415,7 +4440,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.85.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.86.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
