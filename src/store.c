@@ -35,6 +35,7 @@ static int entry_expired(const Entry *e) {
 /* Forward declarations: the lazy field-expiry purge below runs from
    store_find, which sits above the definitions of both. */
 static void entry_touch(Store *s, Entry *e);
+static void entry_access(Store *s, Entry *e);
 static int entry_purge_expired_fields(Store *s, Entry *e, Entry **pp);
 static void stream_free(Stream *st);
 static Stream *stream_new(void);
@@ -1161,6 +1162,16 @@ static void entry_touch(Store *s, Entry *e) {
     e->version = ++s->mod_seq;
 }
 
+/* Stamp an entry as accessed: the logical clock moves (approximate
+   LRU eviction orders on it) and the wall-clock time is recorded
+   alongside it, so OBJECT IDLETIME can answer in real seconds. The
+   two stamps always move together; every site that used to write
+   last_access directly calls this instead. */
+static void entry_access(Store *s, Entry *e) {
+    e->last_access = ++s->clock;
+    e->last_access_ms = now_ms();
+}
+
 int store_set(Store *s, const char *key, const char *value, long long expire_at) {
     return store_set_len(s, key, value, strlen(value), expire_at);
 }
@@ -1202,7 +1213,7 @@ int store_set_len(Store *s, const char *key, const char *value, size_t vlen,
         e->value = nv;
         e->value_len = vlen;
         e->expire_at = expire_at;
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         entry_touch(s, e);
         return 1;
     }
@@ -1221,7 +1232,7 @@ int store_set_len(Store *s, const char *key, const char *value, size_t vlen,
     e->value_len = vlen;
     e->type = ENTRY_STRING;
     e->expire_at = expire_at;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     e->version = ++s->mod_seq;
     size_t idx = h % s->cap;
     e->next = s->buckets[idx];
@@ -1238,7 +1249,7 @@ char *store_get(Store *s, const char *key) {
 char *store_get_len(Store *s, const char *key, size_t *len_out) {
     Entry *e = store_find(s, key, NULL);
     if (!e || e->type != ENTRY_STRING) return NULL;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     char *copy = malloc(e->value_len + 1);
     if (!copy) return NULL;
     memcpy(copy, e->value, e->value_len);
@@ -1296,7 +1307,7 @@ int store_incr(Store *s, const char *key, long long delta, long long *out) {
         }
         memcpy(e->value, vbuf, nlen + 1);
         e->value_len = nlen;
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         entry_touch(s, e);
     } else {
         if (s->count * LOAD_FACTOR_DEN > s->cap * LOAD_FACTOR_NUM)
@@ -1312,7 +1323,7 @@ int store_incr(Store *s, const char *key, long long delta, long long *out) {
         e->value_len = strlen(vbuf);
         e->type = ENTRY_STRING;
         e->expire_at = -1;
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         e->version = ++s->mod_seq;
         size_t idx = hash_key(key) % s->cap;
         e->next = s->buckets[idx];
@@ -1338,7 +1349,7 @@ long long store_append(Store *s, const char *key, const char *value) {
         e->value = nv;
         memcpy(e->value + old, value, add + 1);
         e->value_len = old + add;
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         entry_touch(s, e);
         return (long long)(old + add);
     }
@@ -1355,7 +1366,7 @@ long long store_append(Store *s, const char *key, const char *value) {
     e->value_len = strlen(value);
     e->type = ENTRY_STRING;
     e->expire_at = -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     e->version = ++s->mod_seq;
     size_t idx = hash_key(key) % s->cap;
     e->next = s->buckets[idx];
@@ -1371,7 +1382,7 @@ int store_getrange(Store *s, const char *key, long long start, long long stop,
     *n_out = 0;
     if (!e) return 0; /* missing key: empty string, as in Redis */
     if (e->type != ENTRY_STRING) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     long long len = (long long)e->value_len;
     if (start < 0) start += len;
     if (stop < 0) stop += len;
@@ -1422,7 +1433,7 @@ long long store_setrange(Store *s, const char *key, long long offset,
         memcpy(e->value + off, value, vlen);
         e->value[newlen] = '\0';
         e->value_len = newlen;
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         entry_touch(s, e);
         return (long long)newlen;
     }
@@ -1445,7 +1456,7 @@ long long store_setrange(Store *s, const char *key, long long offset,
     e->value_len = newlen;
     e->type = ENTRY_STRING;
     e->expire_at = -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     e->version = ++s->mod_seq;
     size_t idx = hash_key(key) % s->cap;
     e->next = s->buckets[idx];
@@ -1479,7 +1490,7 @@ int store_setbit(Store *s, const char *key, long long offset, int value,
             e->value[newlen] = '\0';
             e->value_len = newlen;
             if (value) e->value[byte] |= (char)mask;
-            e->last_access = ++s->clock;
+            entry_access(s, e);
             entry_touch(s, e);
             *old_out = 0;
             *changed_out = 1;
@@ -1493,12 +1504,12 @@ int store_setbit(Store *s, const char *key, long long offset, int value,
                does not invalidate a WATCH, as with SADD of a member
                already present. */
             *changed_out = 0;
-            e->last_access = ++s->clock;
+            entry_access(s, e);
             return 0;
         }
         if (value) e->value[byte] |= (char)mask;
         else e->value[byte] &= (char)~mask;
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         entry_touch(s, e);
         *changed_out = 1;
         return 0;
@@ -1521,7 +1532,7 @@ int store_setbit(Store *s, const char *key, long long offset, int value,
     e->value_len = newlen;
     e->type = ENTRY_STRING;
     e->expire_at = -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     e->version = ++s->mod_seq;
     size_t idx = hash_key(key) % s->cap;
     e->next = s->buckets[idx];
@@ -1540,7 +1551,7 @@ int store_getbit(Store *s, const char *key, long long offset, int *out) {
         return 0;
     }
     if (e->type != ENTRY_STRING) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     size_t byte = (size_t)(offset / 8);
     if (byte >= e->value_len) {
         *out = 0;
@@ -1556,7 +1567,7 @@ int store_bitcount(Store *s, const char *key, long long start, long long end,
     *out = 0;
     if (!e) return 0; /* missing key: 0, as in Redis */
     if (e->type != ENTRY_STRING) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     long long len = (long long)e->value_len;
     long long lo = 0, hi = len - 1;
     if (has_range) {
@@ -1832,7 +1843,7 @@ int store_bitfield(Store *s, const char *key, const BitfieldOp *ops, int nops,
             e->value_len = needed;
             e->type = ENTRY_STRING;
             e->expire_at = -1;
-            e->last_access = ++s->clock;
+            entry_access(s, e);
             e->version = ++s->mod_seq;
             size_t idx = hash_key(key) % s->cap;
             e->next = s->buckets[idx];
@@ -1858,7 +1869,7 @@ int store_bitfield(Store *s, const char *key, const BitfieldOp *ops, int nops,
         if (!old_bytes) return -2;
         memcpy(old_bytes, e->value, old_len);
     }
-    if (e) e->last_access = ++s->clock;
+    if (e) entry_access(s, e);
     for (int i = 0; i < nops; i++) {
         const BitfieldOp *op = &ops[i];
         if (op->kind == BITFIELD_GET) {
@@ -2139,7 +2150,7 @@ int store_copy(Store *s, const char *src, const char *dst, int replace) {
     ne->next = s->buckets[idx];
     s->buckets[idx] = ne;
     s->count++;
-    ne->last_access = ++s->clock;
+    entry_access(s, ne);
     /* A fresh version, so a WATCH on the destination sees the
        change; the source is untouched, so a WATCH on it does not. */
     ne->version = ++s->mod_seq;
@@ -2433,6 +2444,10 @@ int store_type(Store *s, const char *key) {
     return 1;
 }
 
+const Entry *store_entry(Store *s, const char *key) {
+    return store_find(s, key, NULL);
+}
+
 /* Push onto an existing list, or create the list when the key is missing. */
 static long long store_list_push(Store *s, const char *key, const char *elem,
                                  int at_head) {
@@ -2442,7 +2457,7 @@ static long long store_list_push(Store *s, const char *key, const char *elem,
         if (!(at_head ? list_push_head(e->list, elem)
                       : list_push_tail(e->list, elem)))
             return -2;
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         entry_touch(s, e);
         return (long long)e->list->len;
     }
@@ -2458,7 +2473,7 @@ static long long store_list_push(Store *s, const char *key, const char *elem,
     }
     e->type = ENTRY_LIST;
     e->expire_at = -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     e->version = ++s->mod_seq;
     if (!(at_head ? list_push_head(e->list, elem)
                   : list_push_tail(e->list, elem))) {
@@ -2498,7 +2513,7 @@ static char *store_list_pop(Store *s, const char *key, int *wrongtype,
         store_drop_entry(s, e);
         s->count--;
     } else {
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         entry_touch(s, e);
     }
     return el;
@@ -2516,7 +2531,7 @@ long long store_llen(Store *s, const char *key) {
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_LIST) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     return (long long)e->list->len;
 }
 
@@ -2527,7 +2542,7 @@ int store_lrange(Store *s, const char *key, long long start, long long stop,
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_LIST) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     List *l = e->list;
     long long len = (long long)l->len;
     if (start < 0) start += len;
@@ -2571,7 +2586,7 @@ int store_lindex(Store *s, const char *key, long long index, char **out) {
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_LIST) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     List *l = e->list;
     long long len = (long long)l->len;
     if (index < 0) index += len;
@@ -2594,7 +2609,7 @@ int store_lset(Store *s, const char *key, long long index, const char *elem) {
     if (!ne) return -2;
     free(l->items[pos]);
     l->items[pos] = ne;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     entry_touch(s, e);
     return 0;
 }
@@ -2628,7 +2643,7 @@ long long store_linsert(Store *s, const char *key, int before,
             (l->len - pos) * sizeof(char *));
     l->items[pos] = ne;
     l->len++;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     entry_touch(s, e);
     return (long long)l->len;
 }
@@ -2644,7 +2659,7 @@ static long long store_list_pushx(Store *s, const char *key, const char *elem,
     if (!(at_head ? list_push_head(e->list, elem)
                   : list_push_tail(e->list, elem)))
         return -2;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     entry_touch(s, e);
     return (long long)e->list->len;
 }
@@ -2682,7 +2697,7 @@ int store_ltrim(Store *s, const char *key, long long start, long long stop) {
     }
     size_t keep = (size_t)(stop - start + 1);
     if (keep == l->len) {
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         entry_touch(s, e);
         return 0;
     }
@@ -2693,7 +2708,7 @@ int store_ltrim(Store *s, const char *key, long long start, long long stop) {
         memmove(l->items, &l->items[start], keep * sizeof(char *));
     l->len = keep;
     l->head = 0;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     entry_touch(s, e);
     return 0;
 }
@@ -2752,7 +2767,7 @@ long long store_sadd(Store *s, const char *key, const char *member) {
         int rc = set_add(e->set, member);
         if (rc < 0) return -2;
         if (rc) {
-            e->last_access = ++s->clock;
+            entry_access(s, e);
             entry_touch(s, e);
         }
         return rc;
@@ -2769,7 +2784,7 @@ long long store_sadd(Store *s, const char *key, const char *member) {
     }
     e->type = ENTRY_SET;
     e->expire_at = -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     e->version = ++s->mod_seq;
     if (set_add(e->set, member) < 0) {
         entry_free(e);
@@ -2794,7 +2809,7 @@ long long store_srem(Store *s, const char *key, const char *member) {
         store_drop_entry(s, e);
         s->count--;
     } else {
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         entry_touch(s, e);
     }
     return 1;
@@ -2804,7 +2819,7 @@ int store_sismember(Store *s, const char *key, const char *member) {
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_SET) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     return set_find(e->set, member) >= 0 ? 1 : 0;
 }
 
@@ -2812,7 +2827,7 @@ long long store_scard(Store *s, const char *key) {
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_SET) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     return (long long)e->set->len;
 }
 
@@ -2822,7 +2837,7 @@ int store_smembers(Store *s, const char *key, char ***out, size_t *n_out) {
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_SET) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     Set *st = e->set;
     if (st->len == 0) return 0;
     char **res = malloc(st->len * sizeof(char *));
@@ -2849,7 +2864,7 @@ int store_sscan(Store *s, const char *key, unsigned long long cursor,
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_SET) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     Set *st = e->set;
     if (count == 0 || cursor >= st->len) return 0;
     char **res = NULL;
@@ -2905,7 +2920,7 @@ long long store_hset(Store *s, const char *key, const char *field,
         int rc = hash_put(e->hash, field, value, 1, &changed);
         if (rc < 0) return -2;
         if (changed) {
-            e->last_access = ++s->clock;
+            entry_access(s, e);
             entry_touch(s, e);
         }
         return rc;
@@ -2922,7 +2937,7 @@ long long store_hset(Store *s, const char *key, const char *field,
     }
     e->type = ENTRY_HASH;
     e->expire_at = -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     e->version = ++s->mod_seq;
     if (hash_put(e->hash, field, value, 1, NULL) < 0) {
         entry_free(e);
@@ -2938,7 +2953,7 @@ long long store_hset(Store *s, const char *key, const char *field,
 char *store_hget(Store *s, const char *key, const char *field) {
     Entry *e = store_find(s, key, NULL);
     if (!e || e->type != ENTRY_HASH) return NULL;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     long long idx = hash_find(e->hash, field);
     if (idx < 0) return NULL;
     return strdup(e->hash->values[idx]);
@@ -2956,7 +2971,7 @@ long long store_hdel(Store *s, const char *key, const char *field) {
         store_drop_entry(s, e);
         s->count--;
     } else {
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         entry_touch(s, e);
     }
     return 1;
@@ -2966,7 +2981,7 @@ int store_hexists(Store *s, const char *key, const char *field) {
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_HASH) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     return hash_find(e->hash, field) >= 0 ? 1 : 0;
 }
 
@@ -2974,7 +2989,7 @@ long long store_hlen(Store *s, const char *key) {
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_HASH) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     return (long long)e->hash->len;
 }
 
@@ -2984,7 +2999,7 @@ int store_hgetall(Store *s, const char *key, char ***out, size_t *n_out) {
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_HASH) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     Hash *h = e->hash;
     if (h->len == 0) return 0;
     char **res = malloc(h->len * 2 * sizeof(char *));
@@ -3037,7 +3052,7 @@ int store_hincrby(Store *s, const char *key, const char *field,
         return 1;
     }
     if (hash_put(e->hash, field, vbuf, 0, NULL) < 0) return -4;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     entry_touch(s, e);
     *out = v;
     return have_field ? 0 : 1;
@@ -3082,7 +3097,7 @@ int store_hincrbyfloat(Store *s, const char *key, const char *field,
         return 1;
     }
     if (hash_put(e->hash, field, vbuf, 0, NULL) < 0) return -4;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     entry_touch(s, e);
     *out = v;
     return have_field ? 0 : 1;
@@ -3097,7 +3112,7 @@ int store_hscan(Store *s, const char *key, unsigned long long cursor,
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_HASH) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     Hash *h = e->hash;
     if (count == 0 || cursor >= h->len) return 0;
     char **res = NULL;
@@ -3178,7 +3193,7 @@ int store_hexpire_field(Store *s, const char *key, const char *field,
             store_drop_entry(s, e);
             s->count--;
         } else {
-            e->last_access = ++s->clock;
+            entry_access(s, e);
             entry_touch(s, e);
         }
         return 2;
@@ -3190,7 +3205,7 @@ int store_hexpire_field(Store *s, const char *key, const char *field,
         return 1;
     }
     e->hash->field_expire[idx] = expire_at;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     entry_touch(s, e);
     return 1;
 }
@@ -3215,7 +3230,7 @@ int store_hfield_persist(Store *s, const char *key, const char *field) {
     if (idx < 0) return -2;
     if (e->hash->field_expire[idx] == -1) return -1;
     e->hash->field_expire[idx] = -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     entry_touch(s, e);
     return 1;
 }
@@ -3233,7 +3248,7 @@ long long store_zadd(Store *s, const char *key, const char *member,
             /* A new member or a changed score is a real change; an
                identical score re-add touches nothing, so a WATCH on
                the key is not invalidated by it. */
-            e->last_access = ++s->clock;
+            entry_access(s, e);
             entry_touch(s, e);
         }
         return rc;
@@ -3250,7 +3265,7 @@ long long store_zadd(Store *s, const char *key, const char *member,
     }
     e->type = ENTRY_ZSET;
     e->expire_at = -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     e->version = ++s->mod_seq;
     if (zset_put(e->zset, member, score) < 0) {
         entry_free(e);
@@ -3268,7 +3283,7 @@ int store_zscore(Store *s, const char *key, const char *member,
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_ZSET) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     zslNode *node = zset_find(e->zset, member);
     if (!node) return 0;
     *out = node->score;
@@ -3279,7 +3294,7 @@ long long store_zcard(Store *s, const char *key) {
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_ZSET) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     return (long long)e->zset->len;
 }
 
@@ -3295,7 +3310,7 @@ long long store_zrem(Store *s, const char *key, const char *member) {
         store_drop_entry(s, e);
         s->count--;
     } else {
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         entry_touch(s, e);
     }
     return 1;
@@ -3309,7 +3324,7 @@ int store_zrank(Store *s, const char *key, const char *member, int reverse,
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_ZSET) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     zslNode *node = zset_find(e->zset, member);
     if (!node) return 0;
     /* zsl_get_rank is 1-based; a 0-based rank is one less, and the
@@ -3336,7 +3351,7 @@ int store_zrange(Store *s, const char *key, long long start, long long stop,
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_ZSET) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     ZSet *z = e->zset;
     long long len = (long long)z->len;
     if (start < 0) start += len;
@@ -3394,7 +3409,7 @@ int store_zscan(Store *s, const char *key, unsigned long long cursor,
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_ZSET) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     ZSet *z = e->zset;
     if (count == 0 || cursor >= z->len) return 0;
     char **members = NULL;
@@ -3467,7 +3482,7 @@ int store_zrangebyscore(Store *s, const char *key, double min, int min_excl,
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_ZSET) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     ZSet *z = e->zset;
     if (min > max) return 0;
     zslNode *first = zsl_first_in_range(z->sl, min, min_excl, max, max_excl);
@@ -3565,7 +3580,7 @@ int store_zrangebylex(Store *s, const char *key, const char *min, int min_excl,
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_ZSET) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     ZSet *z = e->zset;
     if (min && max && strcmp(min, max) > 0) return 0;
     char **members = NULL;
@@ -3647,7 +3662,7 @@ long long store_zlexcount(Store *s, const char *key, const char *min,
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_ZSET) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     ZSet *z = e->zset;
     if (min && max && strcmp(min, max) > 0) return 0;
     long long n = 0;
@@ -3697,7 +3712,7 @@ long long store_zremrangebyscore(Store *s, const char *key, double min,
         store_drop_entry(s, e);
         s->count--;
     } else {
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         entry_touch(s, e);
     }
     return removed;
@@ -3737,7 +3752,7 @@ long long store_zremrangebyrank(Store *s, const char *key, long long start,
         store_drop_entry(s, e);
         s->count--;
     } else {
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         entry_touch(s, e);
     }
     return removed;
@@ -3787,7 +3802,7 @@ long long store_zremrangebylex(Store *s, const char *key, const char *min,
         store_drop_entry(s, e);
         s->count--;
     } else {
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         entry_touch(s, e);
     }
     return removed;
@@ -3813,14 +3828,14 @@ int store_zincrby(Store *s, const char *key, const char *member,
             double next = cur + incr;
             int rc = zset_put(e->zset, member, next);
             if (rc < 0) return -2;
-            e->last_access = ++s->clock;
+            entry_access(s, e);
             entry_touch(s, e);
             *out = next;
             return 0;
         }
         int rc = zset_put(e->zset, member, incr);
         if (rc < 0) return -2;
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         entry_touch(s, e);
         *out = incr;
         return 1;
@@ -3837,7 +3852,7 @@ int store_zincrby(Store *s, const char *key, const char *member,
     }
     e->type = ENTRY_ZSET;
     e->expire_at = -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     e->version = ++s->mod_seq;
     if (zset_put(e->zset, member, incr) < 0) {
         entry_free(e);
@@ -3908,7 +3923,7 @@ int store_zpop(Store *s, const char *key, long long count, int from_max,
         store_drop_entry(s, e);
         s->count--;
     } else {
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         entry_touch(s, e);
     }
     *members_out = members;
@@ -3931,7 +3946,7 @@ int store_zrandmember(Store *s, const char *key, long long count,
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_ZSET) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     ZSet *z = e->zset;
     if (count == 0 || z->len == 0) return 0;
     size_t n;
@@ -4116,7 +4131,7 @@ int store_pfadd(Store *s, const char *key, const char **elems, int nelems,
         }
         free(buf);
     } else if (changed) {
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         entry_touch(s, e);
     }
     *changed_out = changed;
@@ -4138,7 +4153,7 @@ int store_pfcount(Store *s, const char **keys, int nkeys, long long *out) {
             free(merged);
             return -3;
         }
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         for (size_t i = 0; i < HLL_REGISTERS; i++)
             if (regs[i] > merged[i]) merged[i] = regs[i];
     }
@@ -4174,7 +4189,7 @@ int store_pfmerge(Store *s, const char *dest, const char **sources,
             free(merged);
             return -3;
         }
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         for (size_t i = 0; i < HLL_REGISTERS; i++)
             if (regs[i] > merged[i]) merged[i] = regs[i];
     }
@@ -4609,7 +4624,7 @@ int store_geosearch(Store *s, const char *key, double clon, double clat,
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_ZSET) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     struct geo_collect_arg arg;
     memset(&arg, 0, sizeof(arg));
     arg.clon = clon;
@@ -4836,7 +4851,7 @@ int store_xadd(Store *s, const char *key, const char *id,
         }
         e->type = ENTRY_STREAM;
         e->expire_at = -1;
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         e->version = ++s->mod_seq;
         size_t idx = hash_key(key) % s->cap;
         e->next = s->buckets[idx];
@@ -4873,7 +4888,7 @@ int store_xadd(Store *s, const char *key, const char *id,
             return 0;
         }
     }
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     entry_touch(s, e);
     snprintf(id_out, 48, "%llu-%llu",
              (unsigned long long)ms, (unsigned long long)seq);
@@ -4991,7 +5006,7 @@ int store_xtrim(Store *s, const char *key, int by_minid, long long maxlen,
         store_del(s, key);
         return 0;
     }
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     entry_touch(s, e);
     return 0;
 }
@@ -5032,7 +5047,7 @@ long long store_xlen(Store *s, const char *key) {
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_STREAM) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     return (long long)e->stream->len;
 }
 
@@ -5045,7 +5060,7 @@ int store_stream_top(Store *s, const char *key, uint64_t *ms_out,
         return 0;
     }
     if (e->type != ENTRY_STREAM) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     if (e->stream->len == 0) {
         /* A stream with no entries, which the store never keeps
            around, has top ID 0-0, so every later entry qualifies. */
@@ -5184,7 +5199,7 @@ int store_xrange(Store *s, const char *key, uint64_t start_ms,
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_STREAM) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     struct xrange_collect_arg arg;
     memset(&arg, 0, sizeof(arg));
     arg.start_ms = start_ms;
@@ -5211,7 +5226,7 @@ int store_xrevrange(Store *s, const char *key, uint64_t start_ms,
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;
     if (e->type != ENTRY_STREAM) return -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     struct xrange_collect_arg arg;
     memset(&arg, 0, sizeof(arg));
     arg.start_ms = start_ms;
@@ -5381,7 +5396,7 @@ int store_xgroup_create(Store *s, const char *key, const char *group,
         }
         e->type = ENTRY_STREAM;
         e->expire_at = -1;
-        e->last_access = ++s->clock;
+        entry_access(s, e);
         e->version = ++s->mod_seq;
         size_t idx = hash_key(key) % s->cap;
         e->next = s->buckets[idx];
@@ -5407,7 +5422,7 @@ int store_xgroup_create(Store *s, const char *key, const char *group,
        entries-read as nil until a `>` read delivers something. */
     g->entries_read = -1;
     st->ngroups++;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     entry_touch(s, e);
     return 0;
 }
@@ -5424,7 +5439,7 @@ int store_xgroup_setid(Store *s, const char *key, const char *group,
     g->last_ms = ms;
     g->last_seq = seq;
     if (entries_read >= 0) g->entries_read = entries_read;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     entry_touch(s, e);
     return 1;
 }
@@ -5452,7 +5467,7 @@ int store_xgroup_destroy(Store *s, const char *key, const char *group) {
     memmove(&st->groups[idx], &st->groups[idx + 1],
             (st->ngroups - idx - 1) * sizeof(*st->groups));
     st->ngroups--;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     entry_touch(s, e);
     return 1;
 }
@@ -5495,7 +5510,7 @@ long long store_xgroup_delconsumer(Store *s, const char *key,
     memmove(&g->consumers[cidx], &g->consumers[cidx + 1],
             (g->nconsumers - cidx - 1) * sizeof(*g->consumers));
     g->nconsumers--;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     entry_touch(s, e);
     return removed;
 }
@@ -5515,7 +5530,7 @@ int store_xgroup_createconsumer(Store *s, const char *key,
     for (size_t i = 0; i < g->nconsumers; i++)
         if (strcmp(g->consumers[i].name, consumer) == 0) return 0;
     if (stream_group_add_consumer(g, consumer) != 0) return -2;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     entry_touch(s, e);
     return 1;
 }
@@ -5577,7 +5592,7 @@ int store_xreadgroup(Store *s, const char *key, const char *group,
     Stream *st = e->stream;
     StreamGroup *g = stream_group_find(st, group);
     if (!g) return -3;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     /* The consumer attempted to interact, whether or not the read
        returns anything — XINFO CONSUMERS reports the time since
        this as `idle`. A consumer that does not exist yet is
@@ -5662,7 +5677,7 @@ long long store_xack(Store *s, const char *key, const char *group,
     Stream *st = e->stream;
     StreamGroup *g = stream_group_find(st, group);
     if (!g) return -3;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     long long removed = 0;
     for (size_t k = 0; k < n; k++) {
         for (size_t i = 0; i < g->npel; i++) {
@@ -5686,7 +5701,7 @@ long long store_xdel(Store *s, const char *key, const uint64_t *ms,
     if (!e) return 0;
     if (e->type != ENTRY_STREAM) return -1;
     Stream *st = e->stream;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     long long deleted = 0;
     for (size_t k = 0; k < n; k++) {
         for (size_t i = 0; i < st->len; i++) {
@@ -5783,7 +5798,7 @@ int store_xclaim(Store *s, const char *key, const char *group,
     Stream *st = e->stream;
     StreamGroup *g = stream_group_find(st, group);
     if (!g) return -3;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     long long now = now_ms();
     /* The consumer attempted to interact — XINFO CONSUMERS
        reports the time since this as `idle`. A claim is not a
@@ -5873,7 +5888,7 @@ int store_xautoclaim(Store *s, const char *key, const char *group,
     Stream *st = e->stream;
     StreamGroup *g = stream_group_find(st, group);
     if (!g) return -3;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     long long now = now_ms();
     /* The consumer attempted to interact — XINFO CONSUMERS
        reports the time since this as `idle`. A claim is not a
@@ -6025,7 +6040,7 @@ int store_xpending_summary(Store *s, const char *key, const char *group,
     Stream *st = e->stream;
     StreamGroup *g = stream_group_find(st, group);
     if (!g) return -3;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     *total_out = (long long)g->npel;
     /* The PEL is kept in ID order, so the first and last entries
        are the lowest and highest pending IDs. */
@@ -6083,7 +6098,7 @@ int store_xpending_range(Store *s, const char *key, const char *group,
     Stream *st = e->stream;
     StreamGroup *g = stream_group_find(st, group);
     if (!g) return -3;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     long long now = now_ms();
     StreamPendingInfo *infos = NULL;
     size_t n = 0, cap = 0;
@@ -6141,7 +6156,7 @@ int store_xinfo_consumers(Store *s, const char *key, const char *group,
     Stream *st = e->stream;
     StreamGroup *g = stream_group_find(st, group);
     if (!g) return -3;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     /* One "now" for the whole reply, so the idle and inactive
        times are consistent with each other. */
     long long now = now_ms();
@@ -6212,7 +6227,7 @@ int store_xinfo_stream(Store *s, const char *key, StreamInfo *info_out) {
     if (!e) return -3;
     if (e->type != ENTRY_STREAM) return -1;
     Stream *st = e->stream;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     info_out->length = (long long)st->len;
     info_out->last_ms = st->last_ms;
     info_out->last_seq = st->last_seq;
@@ -6245,7 +6260,7 @@ int store_xinfo_groups(Store *s, const char *key,
     if (!e) return 0; /* no such key: an empty array, as in Redis */
     if (e->type != ENTRY_STREAM) return -1;
     Stream *st = e->stream;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     StreamGroupInfo *infos =
         calloc(st->ngroups ? st->ngroups : 1, sizeof(*infos));
     if (!infos) return -2;
@@ -6288,7 +6303,7 @@ int store_stream_ensure(Store *s, const char *key) {
     }
     e->type = ENTRY_STREAM;
     e->expire_at = -1;
-    e->last_access = ++s->clock;
+    entry_access(s, e);
     e->version = ++s->mod_seq;
     size_t idx = hash_key(key) % s->cap;
     e->next = s->buckets[idx];

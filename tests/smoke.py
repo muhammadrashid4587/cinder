@@ -385,6 +385,60 @@ def main():
                                      "clist", "clist2", "cset", "cset2", "chash", "chash2",
                                      "czset", "czset2", "cstream", "cstream2", "cdst",
                                      "wsrc", "wdst", "wcopy"), 19)
+        # OBJECT: ENCODING answers the real internal representation
+        # per type, IDLETIME counts whole seconds since the last
+        # access, REFCOUNT/FREQ are honest errors, and a missing key
+        # answers nil for every subcommand.
+        check("SET ostr", c.cmd("SET", "ostr", "v"), "OK")
+        check("OBJECT ENCODING string", c.cmd("OBJECT", "ENCODING", "ostr"), "raw")
+        check("OBJECT IDLETIME fresh", c.cmd("OBJECT", "IDLETIME", "ostr"), 0)
+        check("LPUSH olist", c.cmd("LPUSH", "olist", "a"), 1)
+        check("OBJECT ENCODING list", c.cmd("OBJECT", "ENCODING", "olist"), "quicklist")
+        check("SADD oset", c.cmd("SADD", "oset", "m"), 1)
+        check("OBJECT ENCODING set", c.cmd("OBJECT", "ENCODING", "oset"), "hashtable")
+        check("HSET ohash", c.cmd("HSET", "ohash", "f", "v"), 1)
+        check("OBJECT ENCODING hash", c.cmd("OBJECT", "ENCODING", "ohash"), "hashtable")
+        check("ZADD ozset", c.cmd("ZADD", "ozset", "1", "m"), 1)
+        check("OBJECT ENCODING zset", c.cmd("OBJECT", "ENCODING", "ozset"), "skiplist")
+        check("XADD ostream", c.cmd("XADD", "ostream", "1000-1", "f", "v"), "1000-1")
+        check("OBJECT ENCODING stream", c.cmd("OBJECT", "ENCODING", "ostream"), "stream")
+        check("OBJECT ENCODING missing", c.cmd("OBJECT", "ENCODING", "onope"), None)
+        check("OBJECT IDLETIME missing", c.cmd("OBJECT", "IDLETIME", "onope"), None)
+        check("OBJECT REFCOUNT missing", c.cmd("OBJECT", "REFCOUNT", "onope"), None)
+        check("OBJECT FREQ missing", c.cmd("OBJECT", "FREQ", "onope"), None)
+        check("OBJECT REFCOUNT", c.cmd("OBJECT", "REFCOUNT", "ostr"),
+              ("error", "ERR OBJECT REFCOUNT is not supported: cinder does not track reference counts"))
+        check("OBJECT FREQ", c.cmd("OBJECT", "FREQ", "ostr"),
+              ("error", "ERR OBJECT FREQ is not supported: cinder evicts by LRU, not LFU, so it tracks no access frequency"))
+        check("OBJECT bad subcommand", c.cmd("OBJECT", "BOGUS", "ostr"),
+              ("error", "ERR Unknown subcommand or wrong number of arguments for 'object'. Try OBJECT HELP."))
+        check("OBJECT no args", c.cmd("OBJECT"),
+              ("error", "ERR wrong number of arguments for 'object' command"))
+        check("OBJECT too many args", c.cmd("OBJECT", "ENCODING", "ostr", "extra"),
+              ("error", "ERR wrong number of arguments for 'object' command"))
+        check("OBJECT HELP", c.cmd("OBJECT", "HELP")[0].startswith("OBJECT <subcommand>"), True)
+        check("COMMAND lists OBJECT", "OBJECT" in c.cmd("COMMAND"), True)
+        # IDLETIME grows while the key sits idle, OBJECT itself does
+        # not reset it, and a real read does.
+        check("SET oidles key", c.cmd("SET", "oidle", "v"), "OK")
+        time.sleep(1.2)
+        check("OBJECT IDLETIME after sleep", c.cmd("OBJECT", "IDLETIME", "oidle") >= 1, True)
+        check("OBJECT ENCODING idle key", c.cmd("OBJECT", "ENCODING", "oidle"), "raw")
+        check("OBJECT IDLETIME not reset by OBJECT", c.cmd("OBJECT", "IDLETIME", "oidle") >= 1, True)
+        check("GET idle key", c.cmd("GET", "oidle"), "v")
+        check("OBJECT IDLETIME after GET", c.cmd("OBJECT", "IDLETIME", "oidle"), 0)
+        # OBJECT does not invalidate a WATCH.
+        check("SET owkey", c.cmd("SET", "owkey", "v"), "OK")
+        cw = Client(PORT)
+        check("WATCH owkey", c.cmd("WATCH", "owkey"), "OK")
+        check("MULTI owkey", c.cmd("MULTI"), "OK")
+        check("queued owkey", c.cmd("SET", "owkey", "q"), "QUEUED")
+        check("OBJECT watched key", cw.cmd("OBJECT", "ENCODING", "owkey"), "raw")
+        check("EXEC after OBJECT runs", c.cmd("EXEC"), ["OK"])
+        check("GET watched key set", c.cmd("GET", "owkey"), "q")
+        cw.close()
+        check("OBJECT cleanup", c.cmd("DEL", "ostr", "olist", "oset", "ohash",
+                                       "ozset", "ostream", "oidle", "owkey"), 8)
         check("KEYS *", sorted(c.cmd("KEYS", "*")), ["counter", "name", "temp"])
         check("KEYS c*", c.cmd("KEYS", "c*"), ["counter"])
         # SCAN: cursor-based iteration with MATCH and COUNT. The helper
@@ -5072,7 +5126,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.99.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.100.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

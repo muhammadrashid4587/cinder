@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.99.0.
+Version 0.100.0.
 
 ## Why
 
@@ -79,6 +79,10 @@ OK
 | `RENAMENX key newkey` | The same rename, only when `newkey` does not exist; answers `1` when it renamed, `0` when the destination already existed (and then nothing changes) |
 | `COPY source dest [REPLACE]` | Copy the value at `source` to `dest`, whatever type it holds, keeping the source's TTL; the source is untouched. Answers `1` when it copied, `0` when the source is missing or the destination already exists and `REPLACE` was not given; copying a key to itself is an error, as is any option other than `REPLACE` (there is only one database here, so the Redis `DB` option does not apply). A stream's entries are copied but its consumer groups are not, as in Redis; a hash copy keeps each field's expiry. A real copy is AOF-logged and replicated as the raw command, invalidates a `WATCH` on the destination but not on the source, and survives a restart through the AOF and RDB snapshots |
 | `UNLINK key [key ...]` | Delete keys, answering how many were deleted — the same replies, AOF logging, replication, and `WATCH` invalidation as `DEL`. Redis deletes asynchronously on a background thread; cinder is single-threaded with no reclamation thread, so `UNLINK` deletes synchronously here, exactly like `DEL` — the only difference from `DEL` is the name |
+| `OBJECT ENCODING key` | The value's real internal encoding: `raw` for a string (cinder stores every string as a separately allocated buffer, so there is no `int`/`embstr` distinction), `quicklist` for a list (a single circular buffer, reported under the Redis list-encoding name), `hashtable` for a set or hash (array plus hash-table dict), `skiplist` for a sorted set, `stream` for a stream; `nil` when the key is missing |
+| `OBJECT IDLETIME key` | Whole seconds since the key was last read or written, from a wall-clock stamp kept next to the LRU clock (the LRU clock counts accesses, not seconds); `nil` when the key is missing. `OBJECT` itself is introspection and does not reset the idle time, or `IDLETIME` could never report anything |
+| `OBJECT REFCOUNT key`, `OBJECT FREQ key` | Not supported, and answered with an error rather than an invented number: cinder tracks no reference counts, and it evicts by LRU, not LFU, so there is no access frequency to report; `nil` when the key is missing |
+| `OBJECT HELP` | The subcommands above, as a list of lines |
 | `EXPIRE key s [NX \| XX \| GT \| LT]`, `PEXPIRE key ms [NX \| XX \| GT \| LT]` | Set a TTL, with the Redis 7 conditions: `NX` only when the key has no expiry, `XX` only when it has one, `GT` only when the new expiry is later than the current one, `LT` only when it is earlier (a key with no expiry counts as infinite, so `GT` never accepts it and `LT` always does); answers `1` when the expiry was set, `0` when the key is missing or the condition was not met, and a condition not met changes nothing, so it is not logged and does not invalidate a `WATCH` |
 | `EXPIREAT key unix-time-s [NX \| XX \| GT \| LT]`, `PEXPIREAT key unix-time-ms [NX \| XX \| GT \| LT]` | The same expiry, as an absolute Unix time (seconds / milliseconds) instead of a relative one, with the same `NX` / `XX` / `GT` / `LT` conditions; an absolute time already past deletes the key at once and answers `1`, as in Redis; a time too large to convert to milliseconds is an error |
 | `TTL key`, `PTTL key` | Remaining TTL (`-2` missing, `-1` no expiry) |
@@ -2317,5 +2321,25 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       work to, and the README says so plainly instead of pretending
       otherwise. A real copy invalidates a `WATCH` on the
       destination but not on the source, which it leaves untouched.
-      Limitation: there is still no `OBJECT`, so the key-command set
-      is not yet complete.
+      Limitation (fixed in 0.100.0): there was as yet no `OBJECT`, so
+      the key-command set was not yet complete.
+- [x] `OBJECT` (0.100.0): key introspection. `OBJECT ENCODING` answers
+      the value's real internal representation — `raw` for a string,
+      `quicklist` for a list, `hashtable` for a set or hash, `skiplist`
+      for a sorted set, `stream` for a stream — and `nil` for a missing
+      key. The names are the Redis ones, and the README table says
+      plainly where cinder's structure differs from the name: strings
+      have a single heap-buffer representation (no `int`/`embstr`), and
+      a list is one circular buffer rather than a linked list of
+      listpacks. `OBJECT IDLETIME` answers whole seconds since the key
+      was last read or written, from a wall-clock stamp (`last_access_ms`
+      on the entry) that `entry_access` keeps next to the logical LRU
+      clock at every site that used to stamp the clock alone — the
+      logical clock counts accesses, not seconds, so it cannot answer
+      this on its own, and the eviction order it drives is unchanged.
+      `OBJECT` is a read: it is not AOF-logged or replicated, it does
+      not invalidate a `WATCH`, and it does not stamp the key — stamping
+      it would make `IDLETIME` always answer 0. `OBJECT REFCOUNT` and
+      `OBJECT FREQ` are honest errors, not invented numbers: cinder
+      tracks no reference counts and evicts by LRU, not LFU. A missing
+      key answers `nil` for every subcommand, as in Redis.

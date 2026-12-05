@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.99.0"
+#define CINDER_VERSION "0.100.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -1374,6 +1374,79 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         for (int i = 1; i < argc; i++) n += store_del(g_store, argv[i]);
         dbuf_int(reply, n);
         return n > 0 ? 1 : 0;
+    }
+    if (strcasecmp(cmd, "OBJECT") == 0) {
+        /* OBJECT ENCODING|IDLETIME|REFCOUNT|FREQ key, or OBJECT HELP:
+           introspection on a key, as in Redis. ENCODING answers the
+           value's real internal representation: every string is a
+           separately allocated buffer, so there is no int/embstr
+           distinction and strings always answer "raw"; a list is a
+           single circular buffer, reported as "quicklist", the Redis
+           list encoding, since no closer Redis name exists; a set or
+           hash is an array plus a hash-table dict, so "hashtable";
+           a sorted set is a skip list plus a dict, so "skiplist";
+           a stream answers "stream". IDLETIME answers whole seconds
+           since the key was last read or written, from the
+           wall-clock stamp entry_access keeps next to the logical
+           LRU clock (the logical clock counts accesses, not
+           seconds, so it cannot answer this). REFCOUNT and FREQ are
+           honest errors, not invented numbers: cinder does not
+           track reference counts, and it evicts by LRU, not LFU, so
+           there is no frequency to report. A missing key answers
+           nil for ENCODING, IDLETIME, REFCOUNT and FREQ, as in
+           Redis. OBJECT is a read: it is not AOF-logged or
+           replicated, it touches neither the key's version (so a
+           WATCH survives it) nor its last-access stamp — stamping
+           it here would make IDLETIME always answer 0, since the
+           lookup would be the last access. */
+        if (argc == 2 && strcasecmp(argv[1], "HELP") == 0) {
+            static const char *help[] = {
+                "OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+                "ENCODING <key>",
+                "    Return the encoding of the object stored at <key>.",
+                "IDLETIME <key>",
+                "    Return the idle time of the object stored at <key>, in seconds.",
+                "REFCOUNT <key>",
+                "    Not supported: cinder does not track reference counts.",
+                "FREQ <key>",
+                "    Not supported: cinder evicts by LRU, not LFU.",
+                "HELP",
+                "    Return this help.",
+            };
+            dbuf_array_header(reply, (long long)(sizeof(help) / sizeof(help[0])));
+            for (size_t i = 0; i < sizeof(help) / sizeof(help[0]); i++)
+                dbuf_bulk(reply, help[i], strlen(help[i]));
+            return 0;
+        }
+        if (argc != 3)
+            return dbuf_error(reply, "wrong number of arguments for 'object' command"), 0;
+        if (strcasecmp(argv[1], "ENCODING") == 0) {
+            const Entry *e = store_entry(g_store, argv[2]);
+            if (!e) return dbuf_null(reply), 0;
+            static const char *enc[] = {"raw", "quicklist", "hashtable",
+                                        "hashtable", "skiplist", "stream"};
+            const char *s = enc[e->type];
+            dbuf_bulk(reply, s, strlen(s));
+            return 0;
+        }
+        if (strcasecmp(argv[1], "IDLETIME") == 0) {
+            const Entry *e = store_entry(g_store, argv[2]);
+            if (!e) return dbuf_null(reply), 0;
+            long long idle = e->last_access_ms
+                ? (now_ms() - e->last_access_ms) / 1000 : 0;
+            if (idle < 0) idle = 0;
+            dbuf_int(reply, idle);
+            return 0;
+        }
+        if (strcasecmp(argv[1], "REFCOUNT") == 0) {
+            if (!store_entry(g_store, argv[2])) return dbuf_null(reply), 0;
+            return dbuf_error(reply, "OBJECT REFCOUNT is not supported: cinder does not track reference counts"), 0;
+        }
+        if (strcasecmp(argv[1], "FREQ") == 0) {
+            if (!store_entry(g_store, argv[2])) return dbuf_null(reply), 0;
+            return dbuf_error(reply, "OBJECT FREQ is not supported: cinder evicts by LRU, not LFU, so it tracks no access frequency"), 0;
+        }
+        return dbuf_error(reply, "Unknown subcommand or wrong number of arguments for 'object'. Try OBJECT HELP."), 0;
     }
     if (strcasecmp(cmd, "EXPIRE") == 0 || strcasecmp(cmd, "PEXPIRE") == 0 ||
         strcasecmp(cmd, "EXPIREAT") == 0 || strcasecmp(cmd, "PEXPIREAT") == 0) {
@@ -5542,7 +5615,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "MSET", "MGET", "GETDEL", "GETEX",
             "SETNX", "SETEX", "GETSET", "APPEND", "STRLEN",
             "GETRANGE", "SETRANGE", "SETBIT", "GETBIT", "BITCOUNT", "BITOP", "BITFIELD",
-            "DEL", "EXISTS", "TYPE", "RENAME", "RENAMENX", "COPY", "UNLINK", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "INCR", "DECR",
+            "DEL", "EXISTS", "TYPE", "RENAME", "RENAMENX", "COPY", "UNLINK", "OBJECT", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "INCR", "DECR",
             "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
             "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM",
             "LMOVE",

@@ -159,6 +159,11 @@ typedef struct Entry {
     Stream *stream; /* stream values (type == ENTRY_STREAM) */
     long long expire_at; /* ms since epoch, -1 = no expiry */
     unsigned long long last_access; /* logical clock, for approximate LRU */
+    long long last_access_ms; /* wall-clock ms of the last access, the
+                                 same moment last_access stamps, in real
+                                 time: OBJECT IDLETIME answers in
+                                 seconds from this, since the logical
+                                 clock counts accesses, not seconds */
     unsigned long long version; /* bumped on every real change to this
                                    key (WATCH compares it); 0 is never
                                    a live version, it means "no key" */
@@ -396,6 +401,13 @@ int store_foreach(Store *s, store_foreach_fn fn, void *arg);
 /* 0 = no such key, 1 = string, 2 = list, 3 = set, 4 = hash, 5 = zset,
    6 = stream. */
 int store_type(Store *s, const char *key);
+
+/* Read-only lookup for OBJECT: the live entry for key, or NULL when
+   missing or expired. It does not count as an access: OBJECT is
+   introspection, and stamping the clock here would make OBJECT
+   IDLETIME always answer 0, since the lookup would be the last
+   access. The caller must not modify or free the entry. */
+const Entry *store_entry(Store *s, const char *key);
 
 /* Push one element. Returns the new length, -1 = key holds a string,
    -2 = out of memory. Creates the list when the key is missing. */
