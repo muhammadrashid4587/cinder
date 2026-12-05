@@ -329,6 +329,16 @@ int store_del(Store *s, const char *key);
    caller rejects source == destination. */
 int store_rename(Store *s, const char *src, const char *dst,
                  int only_if_absent);
+/* Copy a key's value to a new name, Redis COPY semantics: the value
+   is deep-copied, whatever type it holds, and the copy keeps the
+   source's TTL. The source is untouched, so a WATCH on it is not
+   invalidated; the destination gets a fresh version, and a replaced
+   destination is deleted first (so a WATCH on it sees the change),
+   as with RENAME. A stream's entries are copied but its consumer
+   groups are not, as in Redis. Returns 1 copied, 0 = the source is
+   missing, or the destination exists and replace was not set,
+   -1 = out of memory. The caller rejects source == destination. */
+int store_copy(Store *s, const char *src, const char *dst, int replace);
 /* Append value to a string key's value, creating the key when missing.
    Preserves the key's TTL, as in Redis. Returns the new length,
    -1 = wrong type, -2 = out of memory. */

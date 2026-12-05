@@ -37,6 +37,7 @@ static int entry_expired(const Entry *e) {
 static void entry_touch(Store *s, Entry *e);
 static int entry_purge_expired_fields(Store *s, Entry *e, Entry **pp);
 static void stream_free(Stream *st);
+static Stream *stream_new(void);
 static long long stream_trim_front(Stream *st, long long maxlen);
 static long long stream_trim_front_mode(Stream *st, long long maxlen,
                                         int ref_mode);
@@ -1941,6 +1942,207 @@ int store_rename(Store *s, const char *src, const char *dst,
     e->next = s->buckets[idx];
     s->buckets[idx] = e;
     entry_touch(s, e);
+    return 1;
+}
+
+/* Deep-copy one value, per type, for store_copy. Each returns a new
+   heap value, or NULL on out of memory (the caller frees nothing on
+   that path: the partial value is freed inside). A list keeps its
+   circular-buffer shape (head, cap) so the copy costs no
+   re-pushing; a set and a hash are rebuilt through set_add /
+   hash_put, so their dicts are consistent with the arrays; a hash
+   copy keeps each field's expiry, and a sorted set is rebuilt
+   member by member through zset_put, so the skip list and its dict
+   stay in step. A stream copy carries the entries, the top ID, the
+   entries-added count and the max-deleted ID, but no consumer
+   groups — as in Redis, COPY does not copy a stream's groups. */
+static List *list_dup(const List *src) {
+    List *l = calloc(1, sizeof(List));
+    if (!l) return NULL;
+    l->cap = src->cap;
+    l->head = src->head;
+    l->len = src->len;
+    l->items = calloc(l->cap, sizeof(char *));
+    if (!l->items) {
+        free(l);
+        return NULL;
+    }
+    for (size_t i = 0; i < l->cap; i++) {
+        if (!src->items[i]) continue;
+        l->items[i] = strdup(src->items[i]);
+        if (!l->items[i]) {
+            list_free(l);
+            return NULL;
+        }
+    }
+    return l;
+}
+
+static Set *set_dup(const Set *src) {
+    Set *st = set_new();
+    if (!st) return NULL;
+    for (size_t i = 0; i < src->len; i++) {
+        if (set_add(st, src->members[i]) < 0) {
+            set_free(st);
+            return NULL;
+        }
+    }
+    return st;
+}
+
+static Hash *hash_dup(const Hash *src) {
+    Hash *h = hash_new();
+    if (!h) return NULL;
+    for (size_t i = 0; i < src->len; i++) {
+        /* clear_ttl = 0: a fresh hash_put leaves the field's expiry
+           alone, and the copy below restores the source's. */
+        if (hash_put(h, src->fields[i], src->values[i], 0, NULL) < 0) {
+            hash_free(h);
+            return NULL;
+        }
+        long long idx = hash_find(h, src->fields[i]);
+        if (idx >= 0) h->field_expire[idx] = src->field_expire[i];
+    }
+    return h;
+}
+
+typedef struct {
+    ZSet *dst;
+    int failed;
+} ZsetDupCtx;
+
+static int zset_dup_one(const char *member, double score, void *arg) {
+    ZsetDupCtx *ctx = arg;
+    if (zset_put(ctx->dst, member, score) < 0) {
+        ctx->failed = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static ZSet *zset_dup(const ZSet *src) {
+    ZSet *z = zset_new();
+    if (!z) return NULL;
+    ZsetDupCtx ctx = {z, 0};
+    zset_foreach(src, zset_dup_one, &ctx);
+    if (ctx.failed) {
+        zset_free(z);
+        return NULL;
+    }
+    return z;
+}
+
+static Stream *stream_dup(const Stream *src) {
+    Stream *st = stream_new();
+    if (!st) return NULL;
+    st->cap = src->cap;
+    st->entries = calloc(st->cap ? st->cap : 1, sizeof(StreamEntry));
+    if (!st->entries) {
+        free(st);
+        return NULL;
+    }
+    st->len = src->len;
+    st->last_ms = src->last_ms;
+    st->last_seq = src->last_seq;
+    st->entries_added = src->entries_added;
+    st->max_del_ms = src->max_del_ms;
+    st->max_del_seq = src->max_del_seq;
+    for (size_t i = 0; i < src->len; i++) {
+        const StreamEntry *se = &src->entries[i];
+        StreamEntry *de = &st->entries[i];
+        de->ms = se->ms;
+        de->seq = se->seq;
+        de->nfields = se->nfields;
+        de->cap = se->cap;
+        de->fields = calloc(de->cap ? de->cap : 1, sizeof(char *));
+        de->values = calloc(de->cap ? de->cap : 1, sizeof(char *));
+        if (!de->fields || !de->values) {
+            stream_free(st);
+            return NULL;
+        }
+        for (size_t j = 0; j < se->nfields; j++) {
+            de->fields[j] = strdup(se->fields[j]);
+            de->values[j] = strdup(se->values[j]);
+            if (!de->fields[j] || !de->values[j]) {
+                stream_free(st);
+                return NULL;
+            }
+        }
+    }
+    return st;
+}
+
+int store_copy(Store *s, const char *src, const char *dst, int replace) {
+    Entry *e = store_find(s, src, NULL);
+    if (!e) return 0;
+    if (store_find(s, dst, NULL)) {
+        if (!replace) return 0;
+        /* Overwriting the destination deletes it first, whatever it
+           held, and notes its tombstone, so a WATCH on it sees the
+           change — the same order store_rename uses. */
+        store_del(s, dst);
+    }
+    /* Deep-copy the value before touching the store, so an
+       out-of-memory failure leaves the dataset exactly as it was. */
+    Entry *ne = calloc(1, sizeof(Entry));
+    if (!ne) return -1;
+    ne->key = strdup(dst);
+    if (!ne->key) {
+        free(ne);
+        return -1;
+    }
+    ne->type = e->type;
+    ne->expire_at = e->expire_at;
+    int oom = 0;
+    switch (e->type) {
+    case ENTRY_STRING:
+        ne->value = malloc(e->value_len + 1);
+        if (!ne->value) oom = 1;
+        else {
+            memcpy(ne->value, e->value, e->value_len);
+            ne->value[e->value_len] = '\0';
+            ne->value_len = e->value_len;
+        }
+        break;
+    case ENTRY_LIST:
+        ne->list = list_dup(e->list);
+        if (!ne->list) oom = 1;
+        break;
+    case ENTRY_SET:
+        ne->set = set_dup(e->set);
+        if (!ne->set) oom = 1;
+        break;
+    case ENTRY_HASH:
+        ne->hash = hash_dup(e->hash);
+        if (!ne->hash) oom = 1;
+        break;
+    case ENTRY_ZSET:
+        ne->zset = zset_dup(e->zset);
+        if (!ne->zset) oom = 1;
+        break;
+    case ENTRY_STREAM:
+        ne->stream = stream_dup(e->stream);
+        if (!ne->stream) oom = 1;
+        break;
+    default:
+        oom = 1;
+        break;
+    }
+    if (oom) {
+        entry_free(ne);
+        return -1;
+    }
+    if (s->count * LOAD_FACTOR_DEN > s->cap * LOAD_FACTOR_NUM)
+        store_resize(s);
+    unsigned long h = hash_key(dst);
+    size_t idx = h % s->cap;
+    ne->next = s->buckets[idx];
+    s->buckets[idx] = ne;
+    s->count++;
+    ne->last_access = ++s->clock;
+    /* A fresh version, so a WATCH on the destination sees the
+       change; the source is untouched, so a WATCH on it does not. */
+    ne->version = ++s->mod_seq;
     return 1;
 }
 

@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.98.0"
+#define CINDER_VERSION "0.99.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -1327,6 +1327,53 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         if (nx) dbuf_int(reply, 1);
         else dbuf_simple(reply, "OK");
         return 1;
+    }
+    if (strcasecmp(cmd, "COPY") == 0) {
+        /* COPY source dest [REPLACE]: deep-copy the value at source
+           to dest, whatever type it holds, keeping the source's TTL,
+           as in Redis. Answers 1 when it copied, 0 when the source
+           is missing or the destination already exists and REPLACE
+           was not given. Copying a key to itself is an error, as is
+           any option other than REPLACE (there is only one database
+           here, so the Redis DB option does not apply). A real copy
+           is a mutation, so it is AOF-logged and replicated as the
+           raw command — replaying it copies the same key, so the
+           replica matches exactly — and it invalidates a WATCH on
+           the destination, but not on the source, which it leaves
+           untouched; a copy that did nothing logs nothing. */
+        int replace = 0;
+        if (argc != 3 && argc != 4)
+            return dbuf_error(reply, "wrong number of arguments for 'copy' command"), 0;
+        if (argc == 4) {
+            if (strcasecmp(argv[3], "REPLACE") == 0) replace = 1;
+            else return dbuf_error(reply, "syntax error"), 0;
+        }
+        if (strcmp(argv[1], argv[2]) == 0)
+            return dbuf_error(reply, "source and destination objects are the same"), 0;
+        int rc = store_copy(g_store, argv[1], argv[2], replace);
+        if (rc < 0) return dbuf_error(reply, "out of memory"), 0;
+        dbuf_int(reply, rc);
+        if (rc == 1) {
+            if (g_max_entries) store_evict_lru(g_store, g_max_entries);
+            return 1;
+        }
+        return 0;
+    }
+    if (strcasecmp(cmd, "UNLINK") == 0) {
+        /* UNLINK key [key ...]: delete keys, answering how many were
+           deleted, as in Redis. Redis deletes asynchronously, on a
+           background thread, so a client never pays the cost of
+           freeing a large value; cinder is single-threaded with no
+           reclamation thread, so UNLINK deletes synchronously here,
+           exactly like DEL — same replies, same AOF logging and
+           replication, same WATCH invalidation. The command exists
+           so clients that unlink (rather than delete) work
+           unchanged; the only difference from DEL is the name. */
+        if (argc < 2) return dbuf_error(reply, "wrong number of arguments for 'unlink' command"), 0;
+        long long n = 0;
+        for (int i = 1; i < argc; i++) n += store_del(g_store, argv[i]);
+        dbuf_int(reply, n);
+        return n > 0 ? 1 : 0;
     }
     if (strcasecmp(cmd, "EXPIRE") == 0 || strcasecmp(cmd, "PEXPIRE") == 0 ||
         strcasecmp(cmd, "EXPIREAT") == 0 || strcasecmp(cmd, "PEXPIREAT") == 0) {
@@ -5495,7 +5542,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "MSET", "MGET", "GETDEL", "GETEX",
             "SETNX", "SETEX", "GETSET", "APPEND", "STRLEN",
             "GETRANGE", "SETRANGE", "SETBIT", "GETBIT", "BITCOUNT", "BITOP", "BITFIELD",
-            "DEL", "EXISTS", "TYPE", "RENAME", "RENAMENX", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "INCR", "DECR",
+            "DEL", "EXISTS", "TYPE", "RENAME", "RENAMENX", "COPY", "UNLINK", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "INCR", "DECR",
             "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
             "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM",
             "LMOVE",

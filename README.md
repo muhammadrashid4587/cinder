@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.98.0.
+Version 0.99.0.
 
 ## Why
 
@@ -77,6 +77,8 @@ OK
 | `TYPE key` | The type of the value at `key` (`string`, `list`, `set`, `hash`, `zset`, `stream`, or `none` when missing) |
 | `RENAME key newkey` | Rename `key` to `newkey`, whatever type it holds, overwriting `newkey` when it exists and keeping the key's TTL; an error when the source is missing (`ERR no such key`) or the two names are the same |
 | `RENAMENX key newkey` | The same rename, only when `newkey` does not exist; answers `1` when it renamed, `0` when the destination already existed (and then nothing changes) |
+| `COPY source dest [REPLACE]` | Copy the value at `source` to `dest`, whatever type it holds, keeping the source's TTL; the source is untouched. Answers `1` when it copied, `0` when the source is missing or the destination already exists and `REPLACE` was not given; copying a key to itself is an error, as is any option other than `REPLACE` (there is only one database here, so the Redis `DB` option does not apply). A stream's entries are copied but its consumer groups are not, as in Redis; a hash copy keeps each field's expiry. A real copy is AOF-logged and replicated as the raw command, invalidates a `WATCH` on the destination but not on the source, and survives a restart through the AOF and RDB snapshots |
+| `UNLINK key [key ...]` | Delete keys, answering how many were deleted — the same replies, AOF logging, replication, and `WATCH` invalidation as `DEL`. Redis deletes asynchronously on a background thread; cinder is single-threaded with no reclamation thread, so `UNLINK` deletes synchronously here, exactly like `DEL` — the only difference from `DEL` is the name |
 | `EXPIRE key s [NX \| XX \| GT \| LT]`, `PEXPIRE key ms [NX \| XX \| GT \| LT]` | Set a TTL, with the Redis 7 conditions: `NX` only when the key has no expiry, `XX` only when it has one, `GT` only when the new expiry is later than the current one, `LT` only when it is earlier (a key with no expiry counts as infinite, so `GT` never accepts it and `LT` always does); answers `1` when the expiry was set, `0` when the key is missing or the condition was not met, and a condition not met changes nothing, so it is not logged and does not invalidate a `WATCH` |
 | `EXPIREAT key unix-time-s [NX \| XX \| GT \| LT]`, `PEXPIREAT key unix-time-ms [NX \| XX \| GT \| LT]` | The same expiry, as an absolute Unix time (seconds / milliseconds) instead of a relative one, with the same `NX` / `XX` / `GT` / `LT` conditions; an absolute time already past deletes the key at once and answers `1`, as in Redis; a time too large to convert to milliseconds is an error |
 | `TTL key`, `PTTL key` | Remaining TTL (`-2` missing, `-1` no expiry) |
@@ -2297,5 +2299,23 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       tombstone and the moved entry gets a new version, so a
       `WATCH` on either name sees the change, including the
       create-plus-delete round trip that ends in a rename.
-      Limitation: there is still no `COPY`, `UNLINK`, or `OBJECT`,
-      so the key-command set is not yet complete.
+- [x] `COPY` / `UNLINK` (0.99.0): two more basic key commands. `COPY`
+      deep-copies the value at the source to the destination, whatever
+      type it holds — strings (including HyperLogLog values, which are
+      strings), lists, sets, hashes (each field's expiry travels
+      too), sorted sets, and streams (entries, top ID, entries-added
+      and max-deleted ID, but no consumer groups, as in Redis) — and
+      keeps the source's TTL, answering `1` when it copied and `0`
+      when the source is missing or the destination exists without
+      `REPLACE`. Copying a key to itself is an error, as is any
+      option other than `REPLACE`. The copy is built whole before
+      the store is touched, so an out-of-memory failure leaves the
+      dataset exactly as it was. `UNLINK` deletes keys like `DEL`
+      (same replies, logging, replication, and `WATCH` invalidation),
+      only synchronously: cinder is single-threaded with no
+      reclamation thread, so there is no background free to hand the
+      work to, and the README says so plainly instead of pretending
+      otherwise. A real copy invalidates a `WATCH` on the
+      destination but not on the source, which it leaves untouched.
+      Limitation: there is still no `OBJECT`, so the key-command set
+      is not yet complete.
