@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.97.0.
+Version 0.98.0.
 
 ## Why
 
@@ -74,6 +74,9 @@ OK
 | `BITOP op dest key [key ...]` | Bitwise `AND` / `OR` / `XOR` across string keys (`NOT` takes exactly one key); a missing source counts as an empty string, the result is as long as the longest input, it overwrites the destination and clears its TTL; when every source is missing the result is empty and the destination is deleted, returning `0` |
 | `BITFIELD key [GET type off] [SET type off value] [INCRBY type off inc] [OVERFLOW WRAP \| SAT \| FAIL]` | Packed integer fields in a string key: types `i1`–`i64` / `u1`–`u63` (`u64` is not supported, RESP integers are signed 64-bit), offsets in bits or `#n` for the n-th field of the width; `GET` reads a field (`0` when missing), `SET` returns the old value, `INCRBY` returns the new value; `OVERFLOW` sets the policy for the `SET`/`INCRBY` operations that follow it (default `WRAP`, `SAT` clamps, `FAIL` answers nil and leaves the field unchanged); a write creates the key zero-padded when missing and preserves the TTL; one reply element per operation, in order |
 | `DEL key [key ...]`, `EXISTS key [key ...]` | Multi-key delete / existence |
+| `TYPE key` | The type of the value at `key` (`string`, `list`, `set`, `hash`, `zset`, `stream`, or `none` when missing) |
+| `RENAME key newkey` | Rename `key` to `newkey`, whatever type it holds, overwriting `newkey` when it exists and keeping the key's TTL; an error when the source is missing (`ERR no such key`) or the two names are the same |
+| `RENAMENX key newkey` | The same rename, only when `newkey` does not exist; answers `1` when it renamed, `0` when the destination already existed (and then nothing changes) |
 | `EXPIRE key s [NX \| XX \| GT \| LT]`, `PEXPIRE key ms [NX \| XX \| GT \| LT]` | Set a TTL, with the Redis 7 conditions: `NX` only when the key has no expiry, `XX` only when it has one, `GT` only when the new expiry is later than the current one, `LT` only when it is earlier (a key with no expiry counts as infinite, so `GT` never accepts it and `LT` always does); answers `1` when the expiry was set, `0` when the key is missing or the condition was not met, and a condition not met changes nothing, so it is not logged and does not invalidate a `WATCH` |
 | `EXPIREAT key unix-time-s [NX \| XX \| GT \| LT]`, `PEXPIREAT key unix-time-ms [NX \| XX \| GT \| LT]` | The same expiry, as an absolute Unix time (seconds / milliseconds) instead of a relative one, with the same `NX` / `XX` / `GT` / `LT` conditions; an absolute time already past deletes the key at once and answers `1`, as in Redis; a time too large to convert to milliseconds is an error |
 | `TTL key`, `PTTL key` | Remaining TTL (`-2` missing, `-1` no expiry) |
@@ -2276,3 +2279,23 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       section; the remaining per-command costs (AOF encode, reply
       formatting, per-key allocations) are untouched and are the
       next place to look if the gap reappears on a quieter host.
+- [x] `TYPE` / `RENAME` / `RENAMENX` (0.98.0): three basic key
+      commands were missing, so a client could not ask what a key
+      holds or move a key to a new name. `TYPE` answers the value's
+      type (`string`, `list`, `set`, `hash`, `zset`, `stream`, or
+      `none` when missing), from the `store_type` helper the
+      wrong-type checks already used. `RENAME` moves the entry
+      itself — value, type, TTL and LRU clock travel with it — to
+      the new name, overwriting the destination whatever it held,
+      and `RENAMENX` does the same only when the destination does
+      not exist, answering `1` when it renamed and `0` when it did
+      not. Renaming a missing source is an error (`ERR no such
+      key`), as is renaming a key to itself, and a rename that
+      moves nothing logs nothing; a real rename is AOF-logged and
+      replicated as the raw command, so a replay renames the same
+      key and the replica matches exactly. The source key notes a
+      tombstone and the moved entry gets a new version, so a
+      `WATCH` on either name sees the change, including the
+      create-plus-delete round trip that ends in a rename.
+      Limitation: there is still no `COPY`, `UNLINK`, or `OBJECT`,
+      so the key-command set is not yet complete.

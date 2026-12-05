@@ -319,6 +319,16 @@ int store_bitfield(Store *s, const char *key, const BitfieldOp *ops, int nops,
    -3 = out of memory. */
 int store_incr(Store *s, const char *key, long long delta, long long *out);
 int store_del(Store *s, const char *key);
+/* Rename a key, Redis RENAME semantics: the entry keeps its value,
+   type and TTL and moves to the new name; a destination key is
+   overwritten, whatever it held. The source key notes a tombstone,
+   so a WATCH on it sees the deletion, and the moved entry gets a
+   new version, so a WATCH on the destination sees the change too.
+   Returns 1 renamed, 0 = source missing, or the destination exists
+   and only_if_absent was set (RENAMENX), -1 = out of memory. The
+   caller rejects source == destination. */
+int store_rename(Store *s, const char *src, const char *dst,
+                 int only_if_absent);
 /* Append value to a string key's value, creating the key when missing.
    Preserves the key's TTL, as in Redis. Returns the new length,
    -1 = wrong type, -2 = out of memory. */

@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.97.0"
+#define CINDER_VERSION "0.98.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -1297,6 +1297,36 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         for (int i = 1; i < argc; i++) n += store_exists(g_store, argv[i]);
         dbuf_int(reply, n);
         return 0;
+    }
+    if (strcasecmp(cmd, "TYPE") == 0) {
+        if (argc != 2) return dbuf_error(reply, "wrong number of arguments for 'type' command"), 0;
+        static const char *names[] = {"none", "string", "list", "set",
+                                      "hash", "zset", "stream"};
+        dbuf_simple(reply, names[store_type(g_store, argv[1])]);
+        return 0;
+    }
+    if (strcasecmp(cmd, "RENAME") == 0 || strcasecmp(cmd, "RENAMENX") == 0) {
+        /* RENAME source dest: move the key, whatever type it holds,
+           overwriting the destination and keeping the TTL, as in
+           Redis; RENAMENX does the same only when the destination
+           does not exist, answering 1 when it renamed and 0 when it
+           did not. A real rename is a mutation, so it is AOF-logged
+           and replicated as the raw command (replaying it renames
+           the same key, so the replica matches exactly); a
+           RENAMENX that did nothing logs nothing. */
+        int nx = strcasecmp(cmd, "RENAMENX") == 0;
+        if (argc != 3)
+            return dbuf_error(reply, "wrong number of arguments for 'rename' command"), 0;
+        if (strcmp(argv[1], argv[2]) == 0)
+            return dbuf_error(reply, "source and destination objects are the same"), 0;
+        if (store_type(g_store, argv[1]) == 0)
+            return dbuf_error(reply, "no such key"), 0;
+        int rc = store_rename(g_store, argv[1], argv[2], nx);
+        if (rc < 0) return dbuf_error(reply, "out of memory"), 0;
+        if (rc == 0) return dbuf_int(reply, 0), 0;
+        if (nx) dbuf_int(reply, 1);
+        else dbuf_simple(reply, "OK");
+        return 1;
     }
     if (strcasecmp(cmd, "EXPIRE") == 0 || strcasecmp(cmd, "PEXPIRE") == 0 ||
         strcasecmp(cmd, "EXPIREAT") == 0 || strcasecmp(cmd, "PEXPIREAT") == 0) {
@@ -5465,7 +5495,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "MSET", "MGET", "GETDEL", "GETEX",
             "SETNX", "SETEX", "GETSET", "APPEND", "STRLEN",
             "GETRANGE", "SETRANGE", "SETBIT", "GETBIT", "BITCOUNT", "BITOP", "BITFIELD",
-            "DEL", "EXISTS", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "INCR", "DECR",
+            "DEL", "EXISTS", "TYPE", "RENAME", "RENAMENX", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "INCR", "DECR",
             "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
             "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM",
             "LMOVE",

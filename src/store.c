@@ -1902,14 +1902,45 @@ int store_bitfield(Store *s, const char *key, const BitfieldOp *ops, int nops,
 }
 
 int store_del(Store *s, const char *key) {
-    Entry *prev = NULL;
-    (void)prev;
     Entry **pp = NULL;
     Entry *e = store_find(s, key, &pp);
     if (!e) return 0;
     *pp = e->next;
     store_drop_entry(s, e);
     s->count--;
+    return 1;
+}
+
+int store_rename(Store *s, const char *src, const char *dst,
+                 int only_if_absent) {
+    Entry **pp = NULL;
+    Entry *e = store_find(s, src, &pp);
+    if (!e) return 0;
+    if (only_if_absent && store_find(s, dst, NULL)) return 0;
+    char *nk = strdup(dst);
+    if (!nk) return -1;
+    /* Overwriting the destination deletes it first, whatever it
+       held, and notes its tombstone, so a WATCH on it sees the
+       change. */
+    if (store_exists(s, dst)) store_del(s, dst);
+    /* The source key is gone too: note its tombstone, so a WATCH
+       taken while it existed (or a create-plus-delete round trip
+       ending in a rename) still reads as a change. */
+    store_tombstone_note(s, src);
+    *pp = e->next;
+    free(e->key);
+    e->key = nk;
+    /* Re-link under the new name: the hash is of the new key, so the
+       bucket can change. The value, type, TTL and LRU clock move
+       with the entry, as in Redis; only the version moves, so a
+       WATCH on either name sees the change. The count is unchanged:
+       one entry leaves its old bucket and enters the new one, and a
+       deleted destination already decremented it. */
+    unsigned long h = hash_key(dst);
+    size_t idx = h % s->cap;
+    e->next = s->buckets[idx];
+    s->buckets[idx] = e;
+    entry_touch(s, e);
     return 1;
 }
 
