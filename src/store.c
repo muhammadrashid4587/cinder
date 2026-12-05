@@ -837,13 +837,22 @@ static long long hash_find(Hash *h, const char *field) {
 /* Set field to value, adding it if absent. Returns 1 new, 0 updated,
    -1 = OOM. clear_ttl mirrors Redis: an HSET that overwrites a field
    clears that field's expiry, while an increment (HINCRBY and
-   friends) leaves it alone. A new field never has an expiry. */
+   friends) leaves it alone. A new field never has an expiry.
+   changed_out, when given, reports whether the stored state moved:
+   1 for a new field, or for an existing field whose value differs or
+   whose expiry this write clears; 0 when an existing field is
+   overwritten with the identical value and keeps no expiry — so the
+   caller can tell a no-op write from a real change without a second
+   lookup of its own. */
 static int hash_put(Hash *h, const char *field, const char *value,
-                    int clear_ttl) {
+                    int clear_ttl, int *changed_out) {
     long long idx = hash_find(h, field);
     if (idx >= 0) {
         char *v = strdup(value);
         if (!v) return -1;
+        if (changed_out)
+            *changed_out = strcmp(h->values[idx], value) != 0 ||
+                           (clear_ttl && h->field_expire[idx] != -1);
         free(h->values[idx]);
         h->values[idx] = v;
         if (clear_ttl) h->field_expire[idx] = -1;
@@ -886,6 +895,7 @@ static int hash_put(Hash *h, const char *field, const char *value,
         h->field_expire[h->len] = -1;
         return -1;
     }
+    if (changed_out) *changed_out = 1;
     return 1;
 }
 
@@ -2644,15 +2654,14 @@ long long store_hset(Store *s, const char *key, const char *field,
     Entry *e = store_find(s, key, NULL);
     if (e) {
         if (e->type != ENTRY_HASH) return -1;
-        /* A field set to the value it already holds changes nothing,
-           so it does not touch the version; a new field, a changed
-           value, or an overwritten field whose expiry is cleared by
-           the write does. */
-        long long idx = hash_find(e->hash, field);
-        int had_expire = idx >= 0 && e->hash->field_expire[idx] != -1;
-        int changed = idx < 0 || strcmp(e->hash->values[idx], value) != 0 ||
-                      had_expire;
-        int rc = hash_put(e->hash, field, value, 1);
+        /* hash_put reports whether the stored state moved, so one
+           field-dict lookup answers both the write and the
+           no-op check: a field set to the value it already holds
+           changes nothing, so it does not touch the version; a new
+           field, a changed value, or an overwritten field whose
+           expiry is cleared by the write does. */
+        int changed = 0;
+        int rc = hash_put(e->hash, field, value, 1, &changed);
         if (rc < 0) return -2;
         if (changed) {
             e->last_access = ++s->clock;
@@ -2674,7 +2683,7 @@ long long store_hset(Store *s, const char *key, const char *field,
     e->expire_at = -1;
     e->last_access = ++s->clock;
     e->version = ++s->mod_seq;
-    if (hash_put(e->hash, field, value, 1) < 0) {
+    if (hash_put(e->hash, field, value, 1, NULL) < 0) {
         entry_free(e);
         return -2;
     }
@@ -2786,7 +2795,7 @@ int store_hincrby(Store *s, const char *key, const char *field,
         *out = v;
         return 1;
     }
-    if (hash_put(e->hash, field, vbuf, 0) < 0) return -4;
+    if (hash_put(e->hash, field, vbuf, 0, NULL) < 0) return -4;
     e->last_access = ++s->clock;
     entry_touch(s, e);
     *out = v;
@@ -2831,7 +2840,7 @@ int store_hincrbyfloat(Store *s, const char *key, const char *field,
         *out = v;
         return 1;
     }
-    if (hash_put(e->hash, field, vbuf, 0) < 0) return -4;
+    if (hash_put(e->hash, field, vbuf, 0, NULL) < 0) return -4;
     e->last_access = ++s->clock;
     entry_touch(s, e);
     *out = v;

@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.95.0.
+Version 0.96.0.
 
 ## Why
 
@@ -191,7 +191,9 @@ src/
              hash table for O(1) membership),
              hashes (parallel field/value arrays, insertion order,
              plus a field-to-index hash table for O(1) lookup and a
-             per-field expiry array for hash field TTLs)
+             per-field expiry array for hash field TTLs; since 0.96.0
+             the put reports whether the stored state moved, so
+             `HSET` looks the field up once instead of twice)
              and sorted sets (skip list ordered by score then
              member, plus a member-to-node hash table for O(1)
              lookup), and HyperLogLogs (a string value with a
@@ -294,7 +296,15 @@ src/
   still completing) before `epoll_wait`. Unlike the `poll()` loop it
   replaced, no fd array is allocated per iteration, and the ready set is
   fixed when `epoll_wait` returns, so a client added mid-iteration
-  cannot run past the end of the event array. The loop also watches the
+  cannot run past the end of the event array. After a client's read
+  batch is processed, the loop tries one non-blocking write of that
+  client's pending output at once, instead of leaving it for the next
+  iteration's `EPOLLOUT` turn — a sequential client otherwise pays a
+  whole extra `epoll_wait` plus an interest re-sync per request before
+  it sees its reply; a partial write leaves the rest buffered for the
+  `EPOLLOUT` branch as before. Accepted client sockets, and the
+  outbound replication socket, set `TCP_NODELAY`, as real Redis does,
+  so a small reply never waits on Nagle for an ACK. The loop also watches the
   AOF flush thread's wakeup eventfd, so a reply deferred on a sync is
   released as soon as that sync lands, and it drains the deferred-reply
   queue once per iteration as a backstop.
@@ -429,6 +439,32 @@ same-ballpark numbers on a shared host, not lab precision. The `always`
 column was not re-measured for 0.95.0: a sequential write under `always`
 still waits on one `fdatasync` per write (~25 ms on this disk, as measured
 for 0.84.0), so the numbers would measure the disk, not the code.
+
+Re-measured for 0.96.0 with the same tool (`tools/bench.py`, 5,000 requests per
+operation, pipeline depth 50, mean of 6 runs each), cinder 0.96.0 under
+`everysec` against the same real Redis 7.0.15 back-to-back on the same
+host, after the sequential-latency work in the 0.96.0 roadmap entry
+(TCP_NODELAY, the reply written at once after a read batch, and one
+field-dict lookup per `HSET` instead of two):
+
+| Operation | cinder `everysec` | Redis 7.0.15 |
+| --- | ---: | ---: |
+| `SET` | ~20,000 | ~25,000 |
+| `GET` | ~25,000 | ~25,000 |
+| `INCR` | ~23,000 | ~23,000 |
+| `LPUSH` | ~22,000 | ~24,000 |
+| `HSET` | ~22,000 | ~23,000 |
+| `SET` pipelined | ~163,000 | ~198,000 |
+| `GET` pipelined | ~202,000 | ~144,000 |
+
+Sequential `INCR`, `LPUSH` and `HSET` are now within ~7% of Redis on
+the mean (they were ~15%, ~31% and ~33% behind at 0.95.0), `GET` is at
+parity and `SET` ~18% behind. The pipelined columns swung far more
+this session than at 0.95.0 — both servers ranged ~63k–272k across
+runs, pipelined `SET` for Redis as well as for cinder — so read the
+pipelined means as same-ballpark, not a verdict. The absolute numbers
+are lower than the 0.95.0 session for both servers (the host was
+busier), so the comparison is in the ratios, not the absolutes.
 `SET` still pays one `fdatasync` per write under the `always` policy
 — verified with `strace`, 20 sequential SETs cost 21 `fdatasync`s
 (the extra one on shutdown), all of them on the flush thread, never
@@ -2161,3 +2197,27 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       re-measured: a sequential write still waits on one
       `fdatasync` per write on this disk, so it would measure
       the disk, not the code.
+- [x] Close the sequential latency gap vs real Redis (0.96.0):
+      the pipelined numbers were already at or above Redis, so
+      the per-command work was not the gap — the gap was
+      round-trip latency, one extra `epoll_wait` cycle per
+      sequential request. Three changes: after a client's read
+      batch is processed, the loop tries one non-blocking write
+      of that client's pending output at once instead of leaving
+      it for the next iteration's `EPOLLOUT` turn (a pipeline
+      still costs one write, not one per command; a partial write
+      leaves the rest buffered for the `EPOLLOUT` branch, and
+      replies parked on an `always` sync never reach the output
+      buffer until their sync lands, so nothing overtakes one);
+      accepted client sockets, and the outbound replication
+      socket, set `TCP_NODELAY`, as real Redis does, so a small
+      reply never waits on Nagle for an ACK; and `HSET` does the
+      field-dict lookup once — `hash_put` now reports whether
+      the stored state moved, so the no-op check that used to
+      look the field up a second time is gone. Re-measured with
+      the same tool (mean of 6 runs each): sequential `INCR` /
+      `LPUSH` / `HSET` are now within ~7% of Redis 7.0.15
+      (`GET` at parity, `SET` ~18% behind), and the numbers are
+      recorded in the Benchmarks section. The pipelined columns
+      swung too wildly on this host to conclude anything from
+      them this session (both servers ranged ~63k–272k).

@@ -18,6 +18,7 @@
 #include <math.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -40,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.95.0"
+#define CINDER_VERSION "0.96.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -5818,6 +5819,16 @@ static int set_nonblocking(int fd) {
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
+/* Disable Nagle on a socket: a small reply must not wait for an ACK
+   before it goes out, which is exactly the latency a sequential
+   request/reply client pays — real Redis sets TCP_NODELAY on every
+   client socket for the same reason. Best effort: a failed
+   setsockopt never fails the connection. */
+static void set_tcp_nodelay(int fd) {
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+}
+
 /* ---------- deferred replies (the `always` fsync slice) ----------
  * Under `always` a mutating command's reply must wait for the fsync
  * covering its AOF append, but the fdatasync runs on the flush
@@ -6543,6 +6554,7 @@ static int replicaof_connect(const char *host, int port, Dbuf *reply) {
         return -1;
     }
     set_nonblocking(fd);
+    set_tcp_nodelay(fd);
     int rc = connect(fd, res->ai_addr, res->ai_addrlen);
     freeaddrinfo(res);
     if (rc < 0 && errno != EINPROGRESS) {
@@ -7201,6 +7213,7 @@ int main(int argc, char **argv) {
                         int cfd = accept(listener, NULL, NULL);
                         if (cfd < 0) break;
                         set_nonblocking(cfd);
+                        set_tcp_nodelay(cfd);
                         client_add(cfd);
                     }
                 }
@@ -7564,6 +7577,28 @@ int main(int argc, char **argv) {
                 if (off > 0) {
                     memmove(c->inbuf, c->inbuf + off, c->inlen - off);
                     c->inlen -= off;
+                }
+                /* Push the replies out at once instead of waiting for
+                   the next iteration's EPOLLOUT turn: a sequential
+                   client otherwise pays a whole extra epoll_wait plus
+                   an interest re-sync per request before it sees its
+                   reply. One non-blocking write for the whole batch,
+                   so a pipeline still costs one write, not one per
+                   command; a partial write leaves the rest buffered
+                   and the EPOLLOUT branch above picks it up as
+                   before. Replies parked on an `always` sync never
+                   reach c->out until their sync lands, so this cannot
+                   overtake one. */
+                if (!c->dead && c->out.len > 0) {
+                    ssize_t w = write(c->fd, c->out.data, c->out.len);
+                    if (w > 0) {
+                        memmove(c->out.data, c->out.data + w,
+                                c->out.len - (size_t)w);
+                        c->out.len -= (size_t)w;
+                    } else if (w < 0 && errno != EAGAIN &&
+                               errno != EWOULDBLOCK) {
+                        c->dead = 1;
+                    }
                 }
                 if (shutdown) g_running = 0;
             }
