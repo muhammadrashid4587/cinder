@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.96.0"
+#define CINDER_VERSION "0.97.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -855,9 +855,14 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
                 return dbuf_error(reply, "syntax error"), 0;
             }
         }
-        int exists = store_exists(g_store, argv[1]);
-        if (nx && exists) return dbuf_null(reply), 0;
-        if (xx && !exists) return dbuf_null(reply), 0;
+        /* The existence check is a whole second hash lookup, and it
+           is only needed for NX/XX: a plain SET overwrites whatever
+           is there, so skip it. */
+        if (nx || xx) {
+            int exists = store_exists(g_store, argv[1]);
+            if (nx && exists) return dbuf_null(reply), 0;
+            if (xx && !exists) return dbuf_null(reply), 0;
+        }
         if (!store_set(g_store, argv[1], argv[2], expire_at))
             return dbuf_error(reply, "out of memory"), 0;
         if (g_max_entries) store_evict_lru(g_store, g_max_entries);

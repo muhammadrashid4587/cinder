@@ -1123,8 +1123,9 @@ static void store_resize(Store *s) {
    every access — read, write, EXISTS, TYPE, TTL, WATCH — sees
    only live fields, and a hash emptied by field expiry reads as
    a missing key. */
-static Entry *store_find(Store *s, const char *key, Entry ***prev_out) {
-    size_t idx = hash_key(key) % s->cap;
+static Entry *store_find_hashed(Store *s, const char *key, unsigned long h,
+                                Entry ***prev_out) {
+    size_t idx = h % s->cap;
     Entry **prev = &s->buckets[idx];
     Entry *e = *prev;
     while (e) {
@@ -1147,6 +1148,10 @@ static Entry *store_find(Store *s, const char *key, Entry ***prev_out) {
     return NULL;
 }
 
+static Entry *store_find(Store *s, const char *key, Entry ***prev_out) {
+    return store_find_hashed(s, key, hash_key(key), prev_out);
+}
+
 /* Stamp an entry with the next modification sequence number: every
    real change to a key calls this, so WATCH can tell the key moved.
    A write that changes nothing (SADD of a member already present,
@@ -1161,7 +1166,10 @@ int store_set(Store *s, const char *key, const char *value, long long expire_at)
 
 int store_set_len(Store *s, const char *key, const char *value, size_t vlen,
                   long long expire_at) {
-    Entry *e = store_find(s, key, NULL);
+    /* Hash the key once: the lookup and the insert below share it,
+       instead of hashing twice (once to find, once to place). */
+    unsigned long h = hash_key(key);
+    Entry *e = store_find_hashed(s, key, h, NULL);
     if (e) {
         char *nv = malloc(vlen + 1);
         if (!nv) return 0;
@@ -1214,7 +1222,7 @@ int store_set_len(Store *s, const char *key, const char *value, size_t vlen,
     e->expire_at = expire_at;
     e->last_access = ++s->clock;
     e->version = ++s->mod_seq;
-    size_t idx = hash_key(key) % s->cap;
+    size_t idx = h % s->cap;
     e->next = s->buckets[idx];
     s->buckets[idx] = e;
     s->count++;

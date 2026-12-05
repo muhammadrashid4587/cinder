@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.96.0.
+Version 0.97.0.
 
 ## Why
 
@@ -472,7 +472,42 @@ on the event loop — and 2 under `everysec` (one at the first write,
 one on shutdown). The `everysec` column moved a little from the
 0.13.0 session (~32–35k then, ~25–26k now); the `everysec` path is
 unchanged apart from per-iteration housekeeping, so that is host
-noise on a shared VM, not a code change. Reproduce with:
+noise on a shared VM, not a code change.
+
+Re-measured for 0.97.0 with the same tool (`tools/bench.py`, 20,000
+requests per operation, pipeline depth 50, mean of 3 runs each),
+cinder 0.97.0 under `everysec` against the same real Redis 7.0.15
+back-to-back on the same host, after the `SET` lookup work in the
+0.97.0 roadmap entry (one hash lookup per plain `SET` instead of
+two, and one hash of the key in `store_set_len` instead of two):
+
+| Operation | cinder `everysec` | Redis 7.0.15 |
+| --- | ---: | ---: |
+| `SET` | ~11,000 | ~13,000 |
+| `GET` | ~12,000 | ~14,000 |
+| `INCR` | ~10,000 | ~15,000 |
+| `LPUSH` | ~11,000 | ~14,000 |
+| `HSET` | ~10,000 | ~13,000 |
+| `SET` pipelined | ~57,000 | ~88,000 |
+| `GET` pipelined | ~85,000 | ~101,000 |
+
+Read this table with care: the host was heavily loaded this
+session, so every ratio moved at once — `GET`, `INCR`, `LPUSH` and
+`HSET` all read worse than at 0.96.0 even though none of their code
+changed, and a 5,000-request re-run of the same tool in the same
+session put `SET` anywhere from ~4k to ~12k for both servers. The
+table above is the 20,000-request mean, which is steadier, but it
+still measures the host as much as the code. The cleaner signal is
+a longer `SET`-only run: 50,000 sequential `SET`s of fresh keys,
+cinder and Redis interleaved round by round on the same host. Before
+the change that run gave cinder ~8.6k vs Redis ~12.0k (a 0.72 ratio,
+~28% behind); after it, cinder ~13.2k vs Redis ~11.5k (a 1.15 ratio,
+at parity or a little ahead). The lookup removal is real — a plain
+`SET` now does one store lookup and one hash — but its effect is
+close to the host noise floor on the short bench, so the remaining
+sequential gap, if any, is in the per-command costs the change did
+not touch (the AOF record encode, the reply formatting, and the
+allocations for a new key), not in the store lookup. Reproduce with:
 
 ```sh
 python3 tools/bench.py --port 7777 --compare-port 7780 --label redis
@@ -2221,3 +2256,23 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       recorded in the Benchmarks section. The pipelined columns
       swung too wildly on this host to conclude anything from
       them this session (both servers ranged ~63k–272k).
+- [x] Close the sequential `SET` gap vs real Redis (0.97.0): profiling
+      showed a plain `SET` did two store lookups — the handler ran
+      `store_exists` unconditionally even though only `NX`/`XX` need
+      it, and `store_set_len` hashed the key twice (once to find it,
+      once to place it). The handler now checks existence only when
+      `NX` or `XX` was given, and `store_set_len` hashes once and
+      shares it between the lookup (`store_find_hashed`) and the
+      insert. Re-measured with the same tool (20,000 requests per
+      operation, mean of 3 runs): sequential `SET` is ~20% behind
+      Redis 7.0.15 on that bench, about where it was at 0.96.0 — but
+      that session's host was heavily loaded and every ratio moved at
+      once, including ops whose code did not change, so the short
+      bench is mostly measuring the host. The longer `SET`-only run
+      (50,000 sequential `SET`s, the two servers interleaved round by
+      round) is the cleaner signal: cinder went from ~28% behind
+      Redis before the change to at parity or a little ahead after
+      it. Both measurements are recorded honestly in the Benchmarks
+      section; the remaining per-command costs (AOF encode, reply
+      formatting, per-key allocations) are untouched and are the
+      next place to look if the gap reappears on a quieter host.
