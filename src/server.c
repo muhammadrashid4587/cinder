@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.100.0"
+#define CINDER_VERSION "0.101.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -1905,6 +1905,24 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         if (rc == -1)
             return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
         dbuf_int(reply, rc);
+        return 0;
+    }
+    if (strcasecmp(cmd, "SMISMEMBER") == 0) {
+        if (argc < 3) return dbuf_error(reply, "wrong number of arguments for 'smismember' command"), 0;
+        /* The type check depends only on the key, not the member,
+           so one probe up front proves the whole call is well-typed
+           before any reply bytes are written; a wrong-type key
+           errors out cleanly instead of leaving a half-written
+           array behind. Each member is then one O(1) dict lookup,
+           as in SISMEMBER. A read, so nothing is logged, nothing
+           is replicated, and no WATCH is invalidated. */
+        int first = store_sismember(g_store, argv[1], argv[2]);
+        if (first == -1)
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        dbuf_array_header(reply, (long long)(argc - 2));
+        dbuf_int(reply, first);
+        for (int i = 3; i < argc; i++)
+            dbuf_int(reply, store_sismember(g_store, argv[1], argv[i]));
         return 0;
     }
     if (strcasecmp(cmd, "SCARD") == 0) {
@@ -5619,7 +5637,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
             "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM",
             "LMOVE",
-            "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SCARD",
+            "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SCARD",
             "PFADD", "PFCOUNT", "PFMERGE",
             "GEOADD", "GEODIST", "GEOPOS", "GEOHASH",
             "GEOSEARCH", "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER",

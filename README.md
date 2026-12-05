@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.100.0.
+Version 0.101.0.
 
 ## Why
 
@@ -102,6 +102,7 @@ OK
 | `SMEMBERS key` | All members (insertion order) |
 | `SSCAN key cursor [MATCH pattern] [COUNT n]` | Cursor-based iteration over a set's members: start at cursor `0`, repeat with the returned cursor until it comes back `0`; each call returns the next cursor and an array of matching members; `MATCH` filters member names with the same glob as `KEYS`, `COUNT` (default 10) is a hint for how many matching members to return per call |
 | `SISMEMBER key member` | `1` if member, `0` if not |
+| `SMISMEMBER key member [member ...]` | `1` / `0` per member, in order, as an array (`0` for every member when the key is missing); each member is one O(1) lookup, as in `SISMEMBER`, and it is a read, so nothing is logged or replicated |
 | `SCARD key` | Set size (`0` when missing) |
 | `PFADD key element [element ...]` | Add elements to the HyperLogLog at `key`, creating it when missing; returns `1` when a register changed, `0` when every element hashed into a register that already held at least that value; a plain string key is an error (`WRONGTYPE Key is not a valid HyperLogLog string value.`), as is any non-string key; preserves the TTL |
 | `PFCOUNT key [key ...]` | Estimate the cardinality of the union of the HyperLogLogs at `key` (or several keys, merged register-wise); a missing key counts as empty (`0` for no keys at all); a plain string or non-string key is an error, as for `PFADD` |
@@ -539,7 +540,10 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
             # checks (push/pop both ends, length, range with negative
             # indexes, wrong-type errors, list TTL expiry), set checks
             # (add/dedup, membership, remove, wrong-type errors, set
-            # TTL expiry, emptying a set deletes the key, and a 100-member
+            # TTL expiry, emptying a set deletes the key, `SMISMEMBER`
+            # answering one 1/0 per member in order including a missing
+            # key, a duplicate member, and a wrong-type key, and
+            # `COMMAND` listing it, and a 100-member
             # set exercising the member dict: dict growth, a duplicate add,
             # removing a middle member and finding the member that swapped
             # into its hole, removing the last member, re-adding a removed
@@ -2343,3 +2347,12 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       `OBJECT FREQ` are honest errors, not invented numbers: cinder
       tracks no reference counts and evicts by LRU, not LFU. A missing
       key answers `nil` for every subcommand, as in Redis.
+- [x] `SMISMEMBER` (0.101.0): multi-membership check, Redis 6.2.
+      `SMISMEMBER key member [member ...]` answers one `1`/`0` per
+      member, in order, as an array — `0` for every member when the
+      key is missing, a duplicate member answered once per occurrence.
+      Each member is one O(1) dict lookup through the same
+      `store_sismember` `SISMEMBER` uses, and the key's type is probed
+      once up front so a wrong-type key errors before any reply bytes
+      are written. A read: nothing is AOF-logged or replicated, no
+      `WATCH` is invalidated, and it is safe to run on a replica.
