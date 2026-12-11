@@ -4571,6 +4571,66 @@ def main():
         check("EXEC zmpop real watch aborts", c.cmd("EXEC"), None)
         check("wzmpop unchanged after zmpop abort", c.cmd("GET", "wzmpop"), "v1")
         check("ZMPOP cleanup", c.cmd("DEL", "wzmpop"), 1)
+        # LMPOP. mpl1 holds a,b,c; mpl2 holds x,y (head first).
+        check("RPUSH mpl1", c.cmd("RPUSH", "mpl1", "a", "b", "c"), 3)
+        check("RPUSH mpl2", c.cmd("RPUSH", "mpl2", "x", "y"), 2)
+        check("LMPOP left first key", c.cmd("LMPOP", "2", "mpl1", "mpl2", "LEFT"),
+              ["mpl1", ["a"]])
+        check("LMPOP right count", c.cmd("LMPOP", "2", "mpl1", "mpl2", "RIGHT", "COUNT", "2"),
+              ["mpl1", ["c", "b"]])
+        check("EXISTS emptied by LMPOP", c.cmd("EXISTS", "mpl1"), 0)
+        check("LMPOP falls through to next key",
+              c.cmd("LMPOP", "3", "ghostlist", "mpl1", "mpl2", "left", "count", "1"),
+              ["mpl2", ["x"]])
+        check("LMPOP count past end", c.cmd("LMPOP", "1", "mpl2", "RIGHT", "COUNT", "99"),
+              ["mpl2", ["y"]])
+        check("LMPOP all missing nil", c.cmd("LMPOP", "2", "mpl1", "mpl2", "LEFT"), None)
+        check("RPUSH mpl3", c.cmd("RPUSH", "mpl3", "m", "n"), 2)
+        check("LMPOP wrongtype first", c.cmd("LMPOP", "2", "after", "mpl3", "LEFT"), wrongtype)
+        check("LLEN after LMPOP wrongtype", c.cmd("LLEN", "mpl3"), 2)
+        check("LMPOP wrongtype after popped key",
+              c.cmd("LMPOP", "2", "mpl3", "after", "LEFT"), ["mpl3", ["m"]])
+        check("LMPOP no args", c.cmd("LMPOP"),
+              ("error", "ERR wrong number of arguments for 'lmpop' command"))
+        check("LMPOP missing LEFT/RIGHT", c.cmd("LMPOP", "1", "mpl3"),
+              ("error", "ERR wrong number of arguments for 'lmpop' command"))
+        check("LMPOP numkeys too large", c.cmd("LMPOP", "3", "mpl3", "LEFT"),
+              ("error", "ERR wrong number of arguments for 'lmpop' command"))
+        check("LMPOP zero numkeys", c.cmd("LMPOP", "0", "mpl3", "LEFT"),
+              ("error", "ERR at least 1 input key is needed for 'lmpop' command"))
+        check("LMPOP bad numkeys", c.cmd("LMPOP", "x", "mpl3", "LEFT"),
+              ("error", "ERR at least 1 input key is needed for 'lmpop' command"))
+        check("LMPOP bad direction", c.cmd("LMPOP", "1", "mpl3", "MIDDLE"),
+              ("error", "ERR syntax error"))
+        check("LMPOP count missing value", c.cmd("LMPOP", "1", "mpl3", "LEFT", "COUNT"),
+              ("error", "ERR syntax error"))
+        check("LMPOP duplicate count",
+              c.cmd("LMPOP", "1", "mpl3", "LEFT", "COUNT", "1", "COUNT", "1"),
+              ("error", "ERR syntax error"))
+        check("LMPOP bad option", c.cmd("LMPOP", "1", "mpl3", "LEFT", "BOGUS", "1"),
+              ("error", "ERR syntax error"))
+        check("LMPOP zero count", c.cmd("LMPOP", "1", "mpl3", "LEFT", "COUNT", "0"),
+              ("error", "ERR value is out of range, must be positive"))
+        check("LMPOP negative count", c.cmd("LMPOP", "1", "mpl3", "LEFT", "COUNT", "-1"),
+              ("error", "ERR value is out of range, must be positive"))
+        check("LMPOP bad count", c.cmd("LMPOP", "1", "mpl3", "LEFT", "COUNT", "xx"),
+              ("error", "ERR value is not an integer or out of range"))
+        check("LLEN after LMPOP errors", c.cmd("LLEN", "mpl3"), 1)
+        check("COMMAND lists LMPOP", "LMPOP" in c.cmd("COMMAND"), True)
+        check("COMMAND does not list BLMPOP", "BLMPOP" in c.cmd("COMMAND"), False)
+        check("WATCH lmpop nil", c.cmd("WATCH", "mpl3"), "OK")
+        check("LMPOP nil under watch", c.cmd("LMPOP", "1", "ghostlist", "LEFT"), None)
+        check("MULTI lmpop nil watch", c.cmd("MULTI"), "OK")
+        check("MULTI lmpop nil SET queued", c.cmd("SET", "wlmpop", "v1"), "QUEUED")
+        check("EXEC lmpop nil watch runs", c.cmd("EXEC"), ["OK"])
+        check("WATCH lmpop real", c.cmd("WATCH", "mpl3"), "OK")
+        check("LMPOP real under watch", c.cmd("LMPOP", "1", "mpl3", "LEFT"),
+              ["mpl3", ["n"]])
+        check("MULTI lmpop real watch", c.cmd("MULTI"), "OK")
+        check("MULTI lmpop real SET queued", c.cmd("SET", "wlmpop", "v2"), "QUEUED")
+        check("EXEC lmpop real watch aborts", c.cmd("EXEC"), None)
+        check("wlmpop unchanged after lmpop abort", c.cmd("GET", "wlmpop"), "v1")
+        check("LMPOP cleanup", c.cmd("DEL", "wlmpop"), 1)
         # ZRANDMEMBER. randzset holds x=1, y=2, z=3; the single-member
         # form is random, so the checks assert membership, not a
         # particular member, and the count forms sort before comparing.
@@ -5661,7 +5721,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.110.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.111.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

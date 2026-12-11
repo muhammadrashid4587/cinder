@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.110.0.
+Version 0.111.0.
 
 ## Why
 
@@ -97,6 +97,7 @@ OK
 | `LPUSHX key e [e ...]`, `RPUSHX key e [e ...]` | Push to head / tail only when the key already holds a list; returns the new length, `0` when the key is missing (creates nothing, logs nothing) |
 | `LTRIM key start stop` | Keep only elements from `start` to `stop` inclusive, negative indexes from the end; an empty range deletes the key; preserves the TTL |
 | `LMOVE source dest LEFT\|RIGHT LEFT\|RIGHT` | Move the head or tail element of `source` to the head or tail of `dest` (creating `dest` when missing); returns the moved element, `nil` when the source is missing or empty; emptying the source deletes it; same-key moves rotate the list; the destination keeps its TTL |
+| `LMPOP numkeys key [key ...] <LEFT \| RIGHT> [COUNT count]` | Pop `count` (default 1, must be positive) elements from the head (`LEFT`) or tail (`RIGHT`) of the first non-empty list in the key list, answering `[key, [element, ...]]`, or `nil` when every key is missing/empty; a count past the end pops the whole list and popping the last element deletes the key; keys are scanned in order, so a wrong-type key met before any non-empty list is a `WRONGTYPE` error and keys after the one popped from are never looked at. `BLMPOP` is not implemented — there is no blocking-pop infrastructure here (only stream `XREAD`/`XREADGROUP` `BLOCK` parking) — so it is an unknown command, not a non-blocking alias |
 | `SADD key member [member ...]` | Add to set; returns number added (duplicates ignored); creates the set |
 | `SREM key member [member ...]` | Remove from set; returns number removed; emptying the set deletes the key |
 | `SMEMBERS key` | All members (insertion order) |
@@ -2576,3 +2577,27 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       the `XREAD` parking), or audit the remaining Redis
       sorted-set/list commands (for example `LMPOP`) for the
       next gap.
+- [x] `LMPOP` (0.111.0): multi-key list pop, as in Redis 7.0 —
+      `LMPOP numkeys key [key ...] <LEFT|RIGHT> [COUNT count]`
+      pops from the first non-empty list in the list and answers
+      `[key, [element, ...]]`, or `nil` when every key is
+      missing/empty, mirroring `ZMPOP` (0.110.0). `COUNT` defaults
+      to 1 and must be positive; a count past the end pops the
+      whole list, and popping the last element deletes the key.
+      Keys are scanned in order: a missing key is skipped, a
+      wrong-type key met before any non-empty list is a
+      `WRONGTYPE` error that pops nothing, and keys after the one
+      popped from are never looked at. The pop is deterministic —
+      the first non-empty key and the popped elements are fixed by
+      list order — so the raw command is what is AOF-logged and
+      replicated, no rewrite like `SPOP` needs, and only a real
+      pop is written: a `nil` pop changes nothing, so it is not
+      logged, not replicated, and does not invalidate a `WATCH`,
+      while a real pop touches the popped key's version through
+      `store_lpop`/`store_rpop` (tombstoned when emptied).
+      `BLMPOP` is honestly not implemented for the same reason as
+      `BZMPOP`: no blocking-pop infrastructure to park on, so it
+      stays an unknown command and `COMMAND` does not list it.
+      Next: `BLMPOP`/`BZMPOP` on a real parked-client mechanism
+      (generalizing the `XREAD` parking), or audit the remaining
+      Redis list commands for the next gap.

@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.110.0"
+#define CINDER_VERSION "0.111.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -1790,6 +1790,89 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         dbuf_bulk(reply, el, strlen(el));
         free(el);
         return 1;
+    }
+    if (strcasecmp(cmd, "LMPOP") == 0) {
+        /* LMPOP numkeys key [key ...] <LEFT|RIGHT> [COUNT count], as
+           in Redis 7.0: pop from the first non-empty list in the
+           list, the list counterpart to ZMPOP. BLMPOP is not
+           implemented: there is no blocking-pop infrastructure here
+           to park on (only XREAD/XREADGROUP BLOCK parking, which is
+           stream-specific), so it stays an unknown command rather
+           than a fake non-blocking alias. */
+        if (argc < 4)
+            return dbuf_error(reply, "wrong number of arguments for 'lmpop' command"), 0;
+        long long numkeys;
+        if (!parse_ll(argv[1], &numkeys) || numkeys < 1)
+            return dbuf_error(reply, "at least 1 input key is needed for 'lmpop' command"), 0;
+        if (argc < 3 + numkeys)
+            return dbuf_error(reply, "wrong number of arguments for 'lmpop' command"), 0;
+        int where = (int)(2 + numkeys); /* LEFT/RIGHT position */
+        int from_head;
+        if (strcasecmp(argv[where], "LEFT") == 0) from_head = 1;
+        else if (strcasecmp(argv[where], "RIGHT") == 0) from_head = 0;
+        else return dbuf_error(reply, "syntax error"), 0;
+        long long count = 1;
+        if (argc == where + 3) {
+            if (strcasecmp(argv[where + 1], "COUNT") != 0)
+                return dbuf_error(reply, "syntax error"), 0;
+            if (!parse_ll(argv[where + 2], &count))
+                return dbuf_error(reply, "value is not an integer or out of range"), 0;
+            if (count < 1)
+                return dbuf_error(reply, "value is out of range, must be positive"), 0;
+        } else if (argc != where + 1) {
+            return dbuf_error(reply, "syntax error"), 0;
+        }
+        /* Keys are scanned in order, as in Redis: a missing key is
+           skipped, a wrong-type key met before any non-empty list
+           is a WRONGTYPE error, and keys after the one popped from
+           are never looked at. */
+        for (long long k = 0; k < numkeys; k++) {
+            const char *key = argv[2 + k];
+            int t = store_type(g_store, key);
+            if (t != 0 && t != 2)
+                return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+            if (t == 0) continue;
+            long long len = store_llen(g_store, key);
+            if (len <= 0) continue;
+            size_t n = (size_t)(count < len ? count : len);
+            char **elems = malloc(n * sizeof(char *));
+            if (!elems)
+                return dbuf_error(reply, "out of memory"), 0;
+            size_t got = 0;
+            for (size_t i = 0; i < n; i++) {
+                int wrongtype = 0;
+                char *el = from_head ? store_lpop(g_store, key, &wrongtype)
+                                     : store_rpop(g_store, key, &wrongtype);
+                if (!el) break;
+                elems[got++] = el;
+            }
+            if (got == 0) {
+                free(elems);
+                continue;
+            }
+            /* [key, [element, ...]], as in Redis. */
+            dbuf_array_header(reply, 2);
+            dbuf_bulk(reply, key, strlen(key));
+            dbuf_array_header(reply, (long long)got);
+            for (size_t i = 0; i < got; i++) {
+                dbuf_bulk(reply, elems[i], strlen(elems[i]));
+                free(elems[i]);
+            }
+            free(elems);
+            /* A real pop is logged and replicated as the raw
+               command, which replays identically — the first
+               non-empty key and the popped elements are determined
+               by list order, so a replica (and an AOF replay) pops
+               the same elements from the same key. No rewrite like
+               SPOP needs. Each store_lpop/store_rpop touched the
+               key's version (or tombstoned it when the last element
+               went), so a WATCH on it is invalidated. */
+            return 1;
+        }
+        /* Every key missing/empty: nil, and nothing changed, so
+           nothing is logged or replicated and no WATCH is
+           invalidated. */
+        return dbuf_null(reply), 0;
     }
     if (strcasecmp(cmd, "LLEN") == 0) {
         if (argc != 2) return dbuf_error(reply, "wrong number of arguments for 'llen' command"), 0;
@@ -6600,7 +6683,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "DEL", "EXISTS", "TYPE", "RENAME", "RENAMENX", "COPY", "UNLINK", "OBJECT", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "INCR", "DECR",
             "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
             "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM",
-            "LMOVE",
+            "LMOVE", "LMPOP",
             "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SPOP", "SCARD", "SDIFF", "SDIFFSTORE", "SINTER", "SINTERSTORE", "SINTERCARD", "SUNION", "SUNIONSTORE", "SMOVE",
             "PFADD", "PFCOUNT", "PFMERGE",
             "GEOADD", "GEODIST", "GEOPOS", "GEOHASH",
