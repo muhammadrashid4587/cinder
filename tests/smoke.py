@@ -1253,6 +1253,85 @@ def main():
         check("SINTERSTORE dest is input members", c.cmd("SMEMBERS", "iset1"), ["b"])
         check("SINTER cleanup", c.cmd("DEL", "iset1", "iset2", "iset3", "idest2", "strdest5",
                                       "wtestkey3"), 6)
+        # SUNION. uset1 holds a, b, c; uset2 holds b, d; uset3 holds
+        # c, e. Members come back once each, in first-seen order.
+        check("SADD uset1", c.cmd("SADD", "uset1", "a", "b", "c"), 3)
+        check("SADD uset2", c.cmd("SADD", "uset2", "b", "d"), 2)
+        check("SADD uset3", c.cmd("SADD", "uset3", "c", "e"), 2)
+        check("SUNION one", c.cmd("SUNION", "uset1"), ["a", "b", "c"])
+        check("SUNION two", c.cmd("SUNION", "uset1", "uset2"), ["a", "b", "c", "d"])
+        check("SUNION three", c.cmd("SUNION", "uset1", "uset2", "uset3"),
+              ["a", "b", "c", "d", "e"])
+        check("SUNION order follows inputs", c.cmd("SUNION", "uset2", "uset1"),
+              ["b", "d", "a", "c"])
+        check("SUNION same key twice", c.cmd("SUNION", "uset1", "uset1"), ["a", "b", "c"])
+        check("SUNION missing other", c.cmd("SUNION", "uset1", "ghostset"), ["a", "b", "c"])
+        check("SUNION missing first", c.cmd("SUNION", "ghostset", "uset2"), ["b", "d"])
+        check("SUNION all missing", c.cmd("SUNION", "ghostset", "ghostset2"), [])
+        check("SUNION wrongtype", c.cmd("SUNION", "uset1", "after"), wrongtype)
+        check("SUNION wrongtype first", c.cmd("SUNION", "after", "uset1"), wrongtype)
+        check("SUNION no keys", c.cmd("SUNION"),
+              ("error", "ERR wrong number of arguments for 'sunion' command"))
+        check("COMMAND lists SUNION", "SUNION" in c.cmd("COMMAND"), True)
+        # SUNIONSTORE. The union of uset1 and uset2 is a, b, c, d.
+        check("SUNIONSTORE one", c.cmd("SUNIONSTORE", "udest2", "uset1"), 3)
+        check("SUNIONSTORE one members", c.cmd("SMEMBERS", "udest2"), ["a", "b", "c"])
+        check("SUNIONSTORE two", c.cmd("SUNIONSTORE", "udest2", "uset1", "uset2"), 4)
+        check("SUNIONSTORE two members", c.cmd("SMEMBERS", "udest2"), ["a", "b", "c", "d"])
+        check("SUNIONSTORE three", c.cmd("SUNIONSTORE", "udest2", "uset1", "uset2", "uset3"), 5)
+        check("SUNIONSTORE three members", c.cmd("SMEMBERS", "udest2"),
+              ["a", "b", "c", "d", "e"])
+        check("SUNIONSTORE missing other", c.cmd("SUNIONSTORE", "udest2", "uset1", "ghostset"), 3)
+        check("SUNIONSTORE missing other members", c.cmd("SMEMBERS", "udest2"),
+              ["a", "b", "c"])
+        check("SUNIONSTORE missing first", c.cmd("SUNIONSTORE", "udest2", "ghostset", "uset2"), 2)
+        check("SUNIONSTORE missing first members", c.cmd("SMEMBERS", "udest2"), ["b", "d"])
+        # Overwriting a string destination replaces it, and the
+        # destination's TTL is cleared by the overwrite.
+        check("SUNIONSTORE string dest setup", c.cmd("SET", "strdest6", "old"), "OK")
+        check("SUNIONSTORE overwrites string", c.cmd("SUNIONSTORE", "strdest6", "uset1", "uset2"), 4)
+        check("SUNIONSTORE string dest is set", c.cmd("TYPE", "strdest6"), "set")
+        check("SUNIONSTORE string dest GET wrongtype", c.cmd("GET", "strdest6"), wrongtype)
+        check("SUNIONSTORE restore union", c.cmd("SUNIONSTORE", "udest2", "uset1", "uset2"), 4)
+        check("SUNIONSTORE TTL setup", c.cmd("EXPIRE", "udest2", "100"), 1)
+        check("SUNIONSTORE overwrites TTL", c.cmd("SUNIONSTORE", "udest2", "uset1"), 3)
+        check("SUNIONSTORE TTL cleared", c.cmd("TTL", "udest2"), -1)
+        # An empty result deletes the destination instead of leaving
+        # an empty set, and a missing destination stays missing.
+        check("SUNIONSTORE empty deletes", c.cmd("SUNIONSTORE", "udest2", "ghostset"), 0)
+        check("SUNIONSTORE empty dest gone", c.cmd("EXISTS", "udest2"), 0)
+        check("SUNIONSTORE empty missing dest", c.cmd("SUNIONSTORE", "newdest5", "ghostset"), 0)
+        check("SUNIONSTORE empty missing dest gone", c.cmd("EXISTS", "newdest5"), 0)
+        check("SUNIONSTORE wrongtype", c.cmd("SUNIONSTORE", "udest2", "uset1", "after"), wrongtype)
+        check("SUNIONSTORE wrong args", c.cmd("SUNIONSTORE", "udest2"),
+              ("error", "ERR wrong number of arguments for 'sunionstore' command"))
+        check("COMMAND lists SUNIONSTORE", "SUNIONSTORE" in c.cmd("COMMAND"), True)
+        # A SUNIONSTORE that reproduces the destination exactly is a
+        # no-op and does not invalidate a WATCH; one that changes it
+        # does. Restore the plain union into udest2 first.
+        check("SUNIONSTORE restore union 2", c.cmd("SUNIONSTORE", "udest2", "uset1", "uset2"), 4)
+        check("WATCH sunionstore noop", c.cmd("WATCH", "udest2"), "OK")
+        check("SUNIONSTORE noop", c.cmd("SUNIONSTORE", "udest2", "uset2", "uset1"), 4)
+        check("MULTI sunionstore noop watch", c.cmd("MULTI"), "OK")
+        check("MULTI sunionstore noop SET queued", c.cmd("SET", "wtestkey4", "v1"), "QUEUED")
+        check("EXEC sunionstore noop watch runs", c.cmd("EXEC"), ["OK"])
+        check("wtestkey4 after sunionstore noop EXEC", c.cmd("GET", "wtestkey4"), "v1")
+        check("WATCH sunionstore change", c.cmd("WATCH", "udest2"), "OK")
+        check("SUNIONSTORE change", c.cmd("SUNIONSTORE", "udest2", "uset1"), 3)
+        check("MULTI sunionstore change watch", c.cmd("MULTI"), "OK")
+        check("MULTI sunionstore change SET queued", c.cmd("SET", "wtestkey4", "v2"), "QUEUED")
+        check("EXEC sunionstore change watch aborts", c.cmd("EXEC"), None)
+        check("wtestkey4 unchanged after sunionstore abort", c.cmd("GET", "wtestkey4"), "v1")
+        # The destination may be one of the inputs, first or later:
+        # the union is computed before the destination is overwritten.
+        check("SUNIONSTORE dest is first input", c.cmd("SUNIONSTORE", "uset1", "uset1", "uset2"), 4)
+        check("SUNIONSTORE dest is first input members", c.cmd("SMEMBERS", "uset1"),
+              ["a", "b", "c", "d"])
+        check("SUNIONSTORE dest is later input", c.cmd("SUNIONSTORE", "uset2", "uset3", "uset2"), 4)
+        check("SUNIONSTORE dest is later input members", c.cmd("SMEMBERS", "uset2"),
+              ["c", "e", "b", "d"])
+        check("SUNION cleanup", c.cmd("DEL", "uset1", "uset2", "uset3", "udest2", "strdest6",
+                                      "wtestkey4"), 6)
         check("SMEMBERS", sorted(c.cmd("SMEMBERS", "myset")), ["a", "b", "c", "d"])
         check("SREM", c.cmd("SREM", "myset", "a", "zzz"), 1)
         check("SCARD after SREM", c.cmd("SCARD", "myset"), 3)
@@ -5333,7 +5412,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.105.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.106.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

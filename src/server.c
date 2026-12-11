@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.105.0"
+#define CINDER_VERSION "0.106.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -878,6 +878,64 @@ static unsigned long long propagate_command(char **argv, int argc,
         free(buf.data);
     }
     return seq;
+}
+
+/* Collect the union of the sets at argv[first..argc-1] into a
+   malloc'd array of malloc'd member strings (the caller frees both),
+   in first-seen order: each input's members in its insertion order,
+   skipping any member an earlier input already contributed. The
+   caller has type-checked every input (a missing key counts as an
+   empty set), so a member is a duplicate exactly when
+   store_sismember finds it in an earlier input — that also covers
+   the same key named twice, whose second pass contributes nothing.
+   Returns 0 on success, -1 on a wrong-type input (unreachable after
+   the caller's check), -2 on out of memory; on failure everything
+   collected so far is freed and the outputs are NULL / 0. */
+static int collect_sunion(char **argv, int first, int argc,
+                          char ***out, size_t *out_n) {
+    char **kept = NULL;
+    size_t kn = 0, kcap = 0;
+    *out = NULL;
+    *out_n = 0;
+    for (int k = first; k < argc; k++) {
+        char **members = NULL;
+        size_t n = 0;
+        int rc = store_smembers(g_store, argv[k], &members, &n);
+        if (rc != 0) {
+            for (size_t i = 0; i < kn; i++) free(kept[i]);
+            free(kept);
+            return rc;
+        }
+        for (size_t i = 0; i < n; i++) {
+            int dup = 0;
+            for (int e = first; e < k && !dup; e++) {
+                if (store_sismember(g_store, argv[e], members[i]) == 1)
+                    dup = 1;
+            }
+            if (dup) {
+                free(members[i]);
+                continue;
+            }
+            if (kn == kcap) {
+                size_t ncap = kcap ? kcap * 2 : 16;
+                char **grown = realloc(kept, ncap * sizeof(*grown));
+                if (!grown) {
+                    for (size_t j = i; j < n; j++) free(members[j]);
+                    free(members);
+                    for (size_t j = 0; j < kn; j++) free(kept[j]);
+                    free(kept);
+                    return -2;
+                }
+                kept = grown;
+                kcap = ncap;
+            }
+            kept[kn++] = members[i];
+        }
+        free(members);
+    }
+    *out = kept;
+    *out_n = kn;
+    return 0;
 }
 
 static int dispatch(char **argv, int argc, Dbuf *reply) {
@@ -2216,6 +2274,38 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
            and does not invalidate WATCH. */
         return 0;
     }
+    if (strcasecmp(cmd, "SUNION") == 0) {
+        if (argc < 2)
+            return dbuf_error(reply, "wrong number of arguments for 'sunion' command"), 0;
+        /* The type of every input key is checked before any set is
+           read: a non-set key is a WRONGTYPE error, and a missing
+           key counts as an empty set, as in Redis. */
+        for (int k = 1; k < argc; k++) {
+            int t = store_type(g_store, argv[k]);
+            if (t != 0 && t != 3)
+                return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        }
+        /* Every member of every input, each once, in first-seen
+           order (see collect_sunion). */
+        char **kept = NULL;
+        size_t kn = 0;
+        int rc = collect_sunion(argv, 1, argc, &kept, &kn);
+        if (rc == -1)
+            /* Unreachable: the type check above already rejected
+               non-set keys, and the loop is single-threaded. */
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        if (rc == -2)
+            return dbuf_error(reply, "out of memory"), 0;
+        dbuf_array_header(reply, (long long)kn);
+        for (size_t i = 0; i < kn; i++) {
+            dbuf_bulk(reply, kept[i], strlen(kept[i]));
+            free(kept[i]);
+        }
+        free(kept);
+        /* A read, so it is not logged to the AOF, not replicated,
+           and does not invalidate WATCH. */
+        return 0;
+    }
     if (strcasecmp(cmd, "SDIFFSTORE") == 0) {
         if (argc < 3)
             return dbuf_error(reply, "wrong number of arguments for 'sdiffstore' command"), 0;
@@ -2401,6 +2491,87 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             free(kept);
             return dbuf_error(reply, "out of memory"), 0;
         }
+        /* Only a real change is written: when the destination
+           already holds exactly this set — same members, order
+           aside, since sets are unordered — the command changes
+           nothing, so it is not logged, not replicated, and does
+           not invalidate a WATCH, like a no-op SADD. A non-set
+           destination is always a change: it is overwritten. */
+        int changed = 1;
+        char **dmembers = NULL;
+        size_t dn = 0;
+        int drc = store_smembers(g_store, dest, &dmembers, &dn);
+        if (drc == 0 && dn == kn) {
+            changed = 0;
+            for (size_t i = 0; i < kn; i++) {
+                if (store_sismember(g_store, dest, kept[i]) != 1) {
+                    changed = 1;
+                    break;
+                }
+            }
+        }
+        for (size_t i = 0; i < dn; i++) free(dmembers[i]);
+        free(dmembers);
+        if (drc == -2) {
+            for (size_t i = 0; i < kn; i++) free(kept[i]);
+            free(kept);
+            return dbuf_error(reply, "out of memory"), 0;
+        }
+        if (changed) {
+            /* The destination is overwritten whatever it held, and
+               its TTL is cleared with it, as in Redis; an empty
+               result deletes it instead of leaving an empty set. */
+            store_del(g_store, dest);
+            for (size_t i = 0; i < kn; i++) {
+                long long src = store_sadd(g_store, dest, kept[i]);
+                if (src == -2) {
+                    /* The members already added were freed in the
+                       loop above, so only this one and the ones not
+                       yet written are still owned here. */
+                    for (size_t j = i; j < kn; j++) free(kept[j]);
+                    free(kept);
+                    return dbuf_error(reply, "out of memory"), 0;
+                }
+                free(kept[i]);
+            }
+            free(kept);
+            if (g_max_entries) store_evict_lru(g_store, g_max_entries);
+            dbuf_int(reply, (long long)kn);
+            /* A real write, so it is logged to the AOF, replicated,
+               and invalidates a WATCH on the destination. */
+            return 1;
+        }
+        for (size_t i = 0; i < kn; i++) free(kept[i]);
+        free(kept);
+        dbuf_int(reply, (long long)kn);
+        return 0;
+    }
+    if (strcasecmp(cmd, "SUNIONSTORE") == 0) {
+        if (argc < 3)
+            return dbuf_error(reply, "wrong number of arguments for 'sunionstore' command"), 0;
+        const char *dest = argv[1];
+        /* The type of every input key is checked before any set is
+           read: a non-set key is a WRONGTYPE error, and a missing
+           key counts as an empty set, as in Redis. The destination
+           is not type-checked here, so it may hold any type — it is
+           overwritten — and it may be one of the inputs, since the
+           union is computed before the destination is touched. */
+        for (int k = 2; k < argc; k++) {
+            int t = store_type(g_store, argv[k]);
+            if (t != 0 && t != 3)
+                return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        }
+        /* Every member of every input, each once, in first-seen
+           order, as in SUNION (see collect_sunion). */
+        char **kept = NULL;
+        size_t kn = 0;
+        int rc = collect_sunion(argv, 2, argc, &kept, &kn);
+        if (rc == -1)
+            /* Unreachable: the type check above already rejected
+               non-set keys, and the loop is single-threaded. */
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        if (rc == -2)
+            return dbuf_error(reply, "out of memory"), 0;
         /* Only a real change is written: when the destination
            already holds exactly this set — same members, order
            aside, since sets are unordered — the command changes
@@ -6168,7 +6339,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
             "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM",
             "LMOVE",
-            "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SPOP", "SCARD", "SDIFF", "SDIFFSTORE", "SINTER", "SINTERSTORE",
+            "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SPOP", "SCARD", "SDIFF", "SDIFFSTORE", "SINTER", "SINTERSTORE", "SUNION", "SUNIONSTORE",
             "PFADD", "PFCOUNT", "PFMERGE",
             "GEOADD", "GEODIST", "GEOPOS", "GEOHASH",
             "GEOSEARCH", "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER",

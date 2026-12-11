@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.105.0.
+Version 0.106.0.
 
 ## Why
 
@@ -110,6 +110,8 @@ OK
 | `SDIFFSTORE destination key [key ...]` | Store the difference of several sets at `destination` and return the number of members stored; only members of the first set that are in none of the others are stored; the destination is overwritten whatever it held and its TTL is cleared, it may be one of the inputs, and an empty result deletes it; a missing key counts as an empty set; a store that reproduces the destination exactly changes nothing, so it is not logged, not replicated, and does not invalidate a `WATCH` |
 | `SINTER key [key ...]` | Members present in every input set, in the first set's insertion order; a missing key counts as an empty set, so one missing input makes the answer empty; a read, so nothing is logged or replicated |
 | `SINTERSTORE destination key [key ...]` | Store the intersection of several sets at `destination` and return the number of members stored; only members present in every input set are stored; the destination is overwritten whatever it held and its TTL is cleared, it may be one of the inputs, and an empty result deletes it; a missing key counts as an empty set; a store that reproduces the destination exactly changes nothing, so it is not logged, not replicated, and does not invalidate a `WATCH` |
+| `SUNION key [key ...]` | Members present in any of the input sets, each once, in first-seen order (each input's members in its insertion order, skipping members an earlier input already contributed); a missing key counts as an empty set; a read, so nothing is logged or replicated |
+| `SUNIONSTORE destination key [key ...]` | Store the union of several sets at `destination` and return the number of members stored; the destination is overwritten whatever it held and its TTL is cleared, it may be one of the inputs, and an empty result deletes it; a missing key counts as an empty set; a store that reproduces the destination exactly changes nothing, so it is not logged, not replicated, and does not invalidate a `WATCH` |
 | `PFADD key element [element ...]` | Add elements to the HyperLogLog at `key`, creating it when missing; returns `1` when a register changed, `0` when every element hashed into a register that already held at least that value; a plain string key is an error (`WRONGTYPE Key is not a valid HyperLogLog string value.`), as is any non-string key; preserves the TTL |
 | `PFCOUNT key [key ...]` | Estimate the cardinality of the union of the HyperLogLogs at `key` (or several keys, merged register-wise); a missing key counts as empty (`0` for no keys at all); a plain string or non-string key is an error, as for `PFADD` |
 | `PFMERGE destkey sourcekey [sourcekey ...]` | Merge the HyperLogLogs at `sourcekey` into `destkey` (registers merged by maximum), creating it when missing and overwriting it when it exists (its TTL is cleared); a missing source counts as empty, so merging only missing sources creates an empty HyperLogLog; sources are never modified, and the destination may itself be a source; a plain string or non-string key at either end is an error, as for `PFADD`; a merge that reproduces the destination exactly changes nothing, so it is not logged, not replicated, and does not invalidate a `WATCH` |
@@ -2449,3 +2451,30 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       (same members, order aside, since sets are unordered) changes
       nothing, so it is not logged, not replicated, and does not
       invalidate a `WATCH`, as in `ZINTERSTORE`.
+- [x] `SUNION` / `SUNIONSTORE` (0.106.0): the set union family,
+      completing the plain-set multi-set operations alongside
+      `SDIFF` / `SDIFFSTORE` (0.104.0) and `SINTER` / `SINTERSTORE`
+      (0.105.0), and the plain-set counterpart to `ZUNION` /
+      `ZUNIONSTORE`. `SUNION key [key ...]` answers every member of
+      every input set, each once, in first-seen order — each
+      input's members in its insertion order, skipping any member
+      an earlier input already contributed; a missing key counts as
+      an empty set, and a non-set key is a `WRONGTYPE` error,
+      checked for every input before any set is read. The shared
+      `collect_sunion` helper tests each member against the earlier
+      inputs with `store_sismember`, which answers `0` for a
+      missing key, so the missing-key case needs no special casing
+      and naming the same key twice contributes its members once.
+      `SUNIONSTORE destination key [key ...]` stores that union and
+      answers the number of members stored: the destination is
+      overwritten whatever it held and its TTL is cleared, it may
+      be one of the inputs (first or later) since the union is
+      computed before the destination is touched, and an empty
+      result deletes it instead of leaving an empty set. The union
+      itself is deterministic, so the raw command is what is
+      AOF-logged and replicated — no rewrite like `SPOP` needs.
+      Only a real change is written: a store that reproduces the
+      destination exactly (same members, order aside, since sets
+      are unordered) changes nothing, so it is not logged, not
+      replicated, and does not invalidate a `WATCH`, as in
+      `ZUNIONSTORE`.
