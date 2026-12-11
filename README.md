@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.116.0.
+Version 0.117.0.
 
 ## Why
 
@@ -100,6 +100,8 @@ OK
 | `LREM key count element` | Remove elements equal to `element`: up to `count` of them from the head for a positive count, up to `-count` from the tail for a negative one, every one for `0`; answers how many were removed (`0` when missing or no match). Removing the last element deletes the key, a partial removal preserves the TTL, and only a removal that removed something is AOF-logged and replicated (as the raw command, which replays deterministically) and invalidates a `WATCH`; a no-op removal logs nothing |
 | `LMOVE source dest LEFT\|RIGHT LEFT\|RIGHT` | Move the head or tail element of `source` to the head or tail of `dest` (creating `dest` when missing); returns the moved element, `nil` when the source is missing or empty; emptying the source deletes it; same-key moves rotate the list; the destination keeps its TTL |
 | `BLMOVE source dest LEFT\|RIGHT LEFT\|RIGHT timeout` | Blocking `LMOVE`: moves at once when the source has an element, otherwise parks the client until a push makes the source non-empty or `timeout` seconds (a double, last argument; `0` waits forever) pass, answering the moved element as a bulk string, or a nil bulk (not a nil array) on timeout; same-key moves rotate; a wrong-type source, or a wrong-type destination once the source has an element, errors at once and leaves the source untouched, while a key that turns wrong-type while parked is skipped on re-check, so fixing it while the element is still there can still release the waiter; inside `MULTI` it tries once at `EXEC` instead of blocking |
+| `RPOPLPUSH source dest` | Deprecated alias for `LMOVE source dest RIGHT LEFT`: move the tail element of `source` to the head of `dest` (creating `dest` when missing); returns the moved element, `nil` when the source is missing or empty; emptying the source deletes it; same-key moves rotate the list; the destination keeps its TTL; only a real move is AOF-logged and replicated (as the raw command, which replays deterministically) and invalidates a `WATCH` |
+| `BRPOPLPUSH source dest timeout` | Deprecated alias for `BLMOVE source dest RIGHT LEFT timeout`: moves at once when the source has an element, otherwise parks the client until a push makes the source non-empty or `timeout` seconds (a double, last argument; `0` waits forever) pass, answering the moved element as a bulk string, or a nil bulk (not a nil array) on timeout; same-key moves rotate; a wrong-type source, or a wrong-type destination once the source has an element, errors at once and leaves the source untouched, while a key that turns wrong-type while parked is skipped on re-check; a real move is AOF-logged and replicated rewritten as the plain `RPOPLPUSH` it performed, never as `BRPOPLPUSH`, so replay and replicas never park; inside `MULTI` it tries once at `EXEC` instead of blocking |
 | `LMPOP numkeys key [key ...] <LEFT \| RIGHT> [COUNT count]` | Pop `count` (default 1, must be positive) elements from the head (`LEFT`) or tail (`RIGHT`) of the first non-empty list in the key list, answering `[key, [element, ...]]`, or `nil` when every key is missing/empty; a count past the end pops the whole list and popping the last element deletes the key; keys are scanned in order, so a wrong-type key met before any non-empty list is a `WRONGTYPE` error and keys after the one popped from are never looked at. |
 | `BLMPOP timeout numkeys key [key ...] <LEFT \| RIGHT> [COUNT count]` | Blocking `LMPOP`: pops at once when a key can pop, otherwise parks the client until a push makes a key poppable or `timeout` seconds (a double; `0` waits forever) pass, answering a nil array on timeout; `COUNT` pops up to that many of what is there at wake time, it does not wait for the full count; a wrong-type key errors at once, and one that turns wrong-type while parked is skipped so a later key can still release the waiter; inside `MULTI` it tries once at `EXEC` instead of blocking |
 | `BLPOP key [key ...] timeout`, `BRPOP key [key ...] timeout` | Blocking single-element pop from the head (`BLPOP`) or tail (`BRPOP`) of the first non-empty list in the key list, answering flat `[key, element]`; when every key is missing/empty the client parks until a push makes a key poppable or `timeout` seconds (a double, last argument; `0` waits forever) pass, answering a nil array on timeout; a wrong-type key met before any non-empty list errors at once, and one that turns wrong-type while parked is skipped so a later key can still release the waiter; inside `MULTI` it tries once at `EXEC` instead of blocking |
@@ -2778,3 +2780,31 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       deprecated `BRPOPLPUSH` alias is the only list command
       left unimplemented; audit the other families for the next
       gap.
+
+- [x] `RPOPLPUSH` / `BRPOPLPUSH` (0.117.0): the deprecated
+      aliases, the only list commands left after 0.116.0.
+      `RPOPLPUSH source dest` is `LMOVE source dest RIGHT LEFT`
+      and `BRPOPLPUSH source dest timeout` is the blocking form
+      on the same parked-client mechanism as `BLMOVE` (the
+      shared `MpopBlock` grew an `is_rpoplpush` flag fixing the
+      directions), answering the moved element as a bulk string
+      or a nil bulk on timeout, same-key moves rotating, a
+      wrong-type source (or destination, once the source has an
+      element) erroring at once with the source untouched, and
+      a key that turns wrong-type while parked being skipped on
+      re-check so fixing it can still release the waiter.
+      Inside `MULTI` `BRPOPLPUSH` tries once at `EXEC` and
+      answers nil when the source is empty, as in Redis. A real
+      `BRPOPLPUSH` move is AOF-logged and replicated rewritten
+      as the plain `RPOPLPUSH` it performed (verified in the
+      AOF: no `BRPOPLPUSH` record), so replay and replicas move
+      deterministically instead of parking; a real `RPOPLPUSH`
+      logs as the raw command, and a nil/timeout move logs
+      nothing and invalidates no `WATCH`. `COMMAND` lists both.
+      Limitations: the same polling re-check as the other
+      blocking commands (at most one loop iteration / 100 ms
+      epoll timeout of wake latency, waiter order is
+      client-array order, which compaction on disconnect can
+      perturb). That completes the list family; next: audit the
+      other families (hash, set, sorted set, stream, generic)
+      for the next missing ordinary command.

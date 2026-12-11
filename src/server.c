@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.116.0"
+#define CINDER_VERSION "0.117.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -882,7 +882,8 @@ static unsigned long long propagate_command(char **argv, int argc,
 
 
 /* ---------- pop family: LMPOP/ZMPOP, BLMPOP/BZMPOP, the
- * single-element BLPOP/BRPOP/BZPOPMIN/BZPOPMAX, and BLMOVE ------
+ * single-element BLPOP/BRPOP/BZPOPMIN/BZPOPMAX, BLMOVE, and
+ * BRPOPLPUSH ------
  * One parsed request shared by the non-blocking commands and the
  * blocking ones. BLMPOP timeout numkeys key ... <LEFT|RIGHT>
  * [COUNT count] and BZMPOP timeout numkeys key ... <MIN|MAX>
@@ -898,13 +899,17 @@ static unsigned long long propagate_command(char **argv, int argc,
  * multi-key one. BLMOVE source dest <LEFT|RIGHT> <LEFT|RIGHT>
  * timeout is the blocking LMOVE on the same mechanism: one source
  * key, the moved element as a bulk reply, and a nil bulk (not a
- * nil array) on timeout. timeout is in seconds (a double, as in
- * Redis); 0 waits forever, and a timeout answers a nil array
- * (nil bulk for BLMOVE).
+ * nil array) on timeout. BRPOPLPUSH source dest timeout is the
+ * deprecated alias for BLMOVE source dest RIGHT LEFT timeout
+ * (and RPOPLPUSH for LMOVE ... RIGHT LEFT), on the same
+ * mechanism and with the same nil-bulk timeout. timeout is in
+ * seconds (a double, as in Redis); 0 waits forever, and a
+ * timeout answers a nil array (nil bulk for BLMOVE/BRPOPLPUSH).
  * A real pop/move is AOF-logged and replicated rewritten as the
  * plain operation it performed (mpop_rewrite_argv: LMPOP/ZMPOP
  * for the multi-key forms, LPOP/RPOP/ZPOPMIN/ZPOPMAX on the
- * popped key for the single-element ones, LMOVE for BLMOVE),
+ * popped key for the single-element ones, LMOVE for BLMOVE,
+ * RPOPLPUSH for BRPOPLPUSH),
  * never as the blocking form, so replay and replicas act
  * deterministically instead of parking. */
 typedef struct {
@@ -915,6 +920,8 @@ typedef struct {
                             the destination, dir the from side */
     char *dest;          /* BLMOVE only: owned destination key */
     int to_head;         /* BLMOVE only: 1 = LEFT, 0 = RIGHT */
+    int is_rpoplpush;    /* BRPOPLPUSH: is_move with RIGHT->LEFT
+                            fixed, rewritten as RPOPLPUSH */
     char **keys;         /* owned copies, in scan order */
     long long numkeys;
     int dir;             /* list: 1 = LEFT, 0 = RIGHT;
@@ -939,7 +946,8 @@ static void mpop_block_free(MpopBlock *b) {
 
 /* Parse an LMPOP/ZMPOP (blocking=0), BLMPOP/BZMPOP (blocking=1),
    single-element BLPOP/BRPOP/BZPOPMIN/BZPOPMAX (always blocking,
-   timeout last), or BLMOVE (always blocking, timeout last) argv
+   timeout last), BLMOVE (always blocking, timeout last), or
+   BRPOPLPUSH (always blocking, timeout last) argv
    into *b (keys allocated; caller frees with mpop_block_free).
    On error the reply is filled and -1 returned. */
 static int mpop_parse(char **argv, int argc, int blocking,
@@ -949,7 +957,9 @@ static int mpop_parse(char **argv, int argc, int blocking,
     b->popped = -1;
     b->deadline_ms = -1;
     const char *name;
-    if (strcasecmp(argv[0], "BLMOVE") == 0) {
+    if (strcasecmp(argv[0], "BRPOPLPUSH") == 0) {
+        b->is_move = 1; b->is_rpoplpush = 1; name = "brpoplpush";
+    } else if (strcasecmp(argv[0], "BLMOVE") == 0) {
         b->is_move = 1; name = "blmove";
     } else if (strcasecmp(argv[0], "BLPOP") == 0) {
         b->single = 1; b->dir = 1; name = "blpop";
@@ -969,16 +979,22 @@ static int mpop_parse(char **argv, int argc, int blocking,
     int key_first; /* argv index of the first key */
     if (b->is_move) {
         blocking = 1;
-        if (argc != 6)
+        if (argc != (b->is_rpoplpush ? 4 : 6))
             return dbuf_putf(reply,
                 "-ERR wrong number of arguments for '%s' command\r\n", name), -1;
-        if (strcasecmp(argv[3], "LEFT") == 0) b->dir = 1;
-        else if (strcasecmp(argv[3], "RIGHT") == 0) b->dir = 0;
-        else return dbuf_error(reply, "syntax error"), -1;
-        if (strcasecmp(argv[4], "LEFT") == 0) b->to_head = 1;
-        else if (strcasecmp(argv[4], "RIGHT") == 0) b->to_head = 0;
-        else return dbuf_error(reply, "syntax error"), -1;
-        if (!parse_double(argv[5], &timeout) || isinf(timeout))
+        if (b->is_rpoplpush) {
+            /* BRPOPLPUSH is BLMOVE source dest RIGHT LEFT. */
+            b->dir = 0;
+            b->to_head = 1;
+        } else {
+            if (strcasecmp(argv[3], "LEFT") == 0) b->dir = 1;
+            else if (strcasecmp(argv[3], "RIGHT") == 0) b->dir = 0;
+            else return dbuf_error(reply, "syntax error"), -1;
+            if (strcasecmp(argv[4], "LEFT") == 0) b->to_head = 1;
+            else if (strcasecmp(argv[4], "RIGHT") == 0) b->to_head = 0;
+            else return dbuf_error(reply, "syntax error"), -1;
+        }
+        if (!parse_double(argv[argc - 1], &timeout) || isinf(timeout))
             return dbuf_error(reply, "timeout is not a float or out of range"), -1;
         if (timeout < 0)
             return dbuf_error(reply, "timeout is negative"), -1;
@@ -1079,7 +1095,7 @@ static int mpop_parse(char **argv, int argc, int blocking,
    waiter then simply times out if nothing ever pops. */
 static int mpop_try(MpopBlock *b, int skip_wrongtype, Dbuf *reply) {
     if (b->is_move) {
-        /* BLMOVE: one LMOVE attempt. A missing/empty source cannot
+        /* BLMOVE/BRPOPLPUSH: one LMOVE attempt. A missing/empty source cannot
            move yet (0, park/time out), whatever the destination
            holds; a wrong-type source, or a wrong-type destination
            once the source has an element, is -1 at once — but on
@@ -1191,9 +1207,27 @@ static int mpop_try(MpopBlock *b, int skip_wrongtype, Dbuf *reply) {
 /* The plain argv a real (possibly blocking) pop/move is logged
    and replicated as: LMPOP/ZMPOP for the multi-key forms, for
    the single-element ones LPOP/RPOP/ZPOPMIN/ZPOPMAX on the key
-   that actually popped (b->popped, set by mpop_try), and LMOVE
-   for BLMOVE. Owned by the caller; NULL on OOM. */
+   that actually popped (b->popped, set by mpop_try), LMOVE
+   for BLMOVE, and RPOPLPUSH for BRPOPLPUSH. Owned by the
+   caller; NULL on OOM. */
 static char **mpop_rewrite_argv(const MpopBlock *b, int *argc_out) {
+    if (b->is_move && b->is_rpoplpush) {
+        /* The deterministic RPOPLPUSH the BRPOPLPUSH performed,
+           so replay/replicas move without parking. */
+        const char *parts[] = {"RPOPLPUSH", b->keys[0], b->dest};
+        char **argv = calloc(3, sizeof(char *));
+        if (!argv) return NULL;
+        for (int i = 0; i < 3; i++) {
+            argv[i] = strdup(parts[i]);
+            if (!argv[i]) {
+                for (int j = 0; j < i; j++) free(argv[j]);
+                free(argv);
+                return NULL;
+            }
+        }
+        *argc_out = 3;
+        return argv;
+    }
     if (b->is_move) {
         /* The deterministic LMOVE the BLMOVE performed. */
         const char *parts[] = {"LMOVE", b->keys[0], b->dest,
@@ -2224,18 +2258,20 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
     }
     if (strcasecmp(cmd, "LMPOP") == 0 || strcasecmp(cmd, "BLMPOP") == 0 ||
         strcasecmp(cmd, "BLPOP") == 0 || strcasecmp(cmd, "BRPOP") == 0 ||
-        strcasecmp(cmd, "BLMOVE") == 0) {
+        strcasecmp(cmd, "BLMOVE") == 0 ||
+        strcasecmp(cmd, "BRPOPLPUSH") == 0) {
         /* LMPOP numkeys key ... <LEFT|RIGHT> [COUNT count] pops
            from the first non-empty list; BLMPOP timeout numkeys
            ... is its blocking form, and BLPOP/BRPOP key ...
-           timeout the single-element blocking forms, and BLMOVE
+           timeout the single-element blocking forms, BLMOVE
            source dest <LEFT|RIGHT> <LEFT|RIGHT> timeout the
-           blocking LMOVE. Dispatch has no client to park, so a
-           blocking form reaching it (queued in MULTI, AOF replay,
+           blocking LMOVE, and BRPOPLPUSH source dest timeout
+           its deprecated RIGHT-to-LEFT alias. Dispatch has no
+           client to park, so a blocking form reaching it (queued in MULTI, AOF replay,
            or a replication stream) tries once and answers nil
            when nothing can pop/move (nil array, nil bulk for
-           BLMOVE), as Redis does inside MULTI; the live path
-           parks in handle_mpop instead. A real pop/move rewrites
+           BLMOVE/BRPOPLPUSH), as Redis does inside MULTI; the
+           live path parks in handle_mpop instead. A real pop/move rewrites
            itself as the plain operation it performed for the
            AOF/replication, and only a real one is logged: a nil
            result changes nothing and invalidates no WATCH. */
@@ -2255,7 +2291,8 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
         if (rc == -2)
             return dbuf_error(reply, "out of memory"), 0;
-        if (blocking && strcasecmp(cmd, "BLMOVE") != 0)
+        if (blocking && strcasecmp(cmd, "BLMOVE") != 0 &&
+            strcasecmp(cmd, "BRPOPLPUSH") != 0)
             return dbuf_null_array(reply), 0;
         return dbuf_null(reply), 0;
     }
@@ -2449,15 +2486,30 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         dbuf_int(reply, removed);
         return removed > 0 ? 1 : 0;
     }
-    if (strcasecmp(cmd, "LMOVE") == 0) {
-        if (argc != 5) return dbuf_error(reply, "wrong number of arguments for 'lmove' command"), 0;
+    if (strcasecmp(cmd, "LMOVE") == 0 ||
+        strcasecmp(cmd, "RPOPLPUSH") == 0) {
+        /* RPOPLPUSH source dest is the deprecated alias for
+           LMOVE source dest RIGHT LEFT; it is also the form a
+           real BRPOPLPUSH is AOF-logged/replicated as, so replay
+           and replicas move deterministically. A nil move logs
+           nothing and invalidates no WATCH, as for LMOVE. */
+        int rpoplpush = strcasecmp(cmd, "RPOPLPUSH") == 0;
+        if (argc != (rpoplpush ? 3 : 5))
+            return dbuf_error(reply, rpoplpush
+                ? "wrong number of arguments for 'rpoplpush' command"
+                : "wrong number of arguments for 'lmove' command"), 0;
         int from_head, to_head;
-        if (strcasecmp(argv[3], "LEFT") == 0) from_head = 1;
-        else if (strcasecmp(argv[3], "RIGHT") == 0) from_head = 0;
-        else return dbuf_error(reply, "syntax error"), 0;
-        if (strcasecmp(argv[4], "LEFT") == 0) to_head = 1;
-        else if (strcasecmp(argv[4], "RIGHT") == 0) to_head = 0;
-        else return dbuf_error(reply, "syntax error"), 0;
+        if (rpoplpush) {
+            from_head = 0;
+            to_head = 1;
+        } else {
+            if (strcasecmp(argv[3], "LEFT") == 0) from_head = 1;
+            else if (strcasecmp(argv[3], "RIGHT") == 0) from_head = 0;
+            else return dbuf_error(reply, "syntax error"), 0;
+            if (strcasecmp(argv[4], "LEFT") == 0) to_head = 1;
+            else if (strcasecmp(argv[4], "RIGHT") == 0) to_head = 0;
+            else return dbuf_error(reply, "syntax error"), 0;
+        }
         char *el = NULL;
         int rc = store_lmove(g_store, argv[1], argv[2], from_head, to_head, &el);
         if (rc == -1)
@@ -7091,7 +7143,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "DEL", "EXISTS", "TYPE", "RENAME", "RENAMENX", "COPY", "UNLINK", "OBJECT", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "INCR", "DECR",
             "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
             "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM", "LPOS", "LREM",
-            "LMOVE", "BLMOVE", "LMPOP", "BLMPOP", "BLPOP", "BRPOP",
+            "LMOVE", "BLMOVE", "RPOPLPUSH", "BRPOPLPUSH", "LMPOP", "BLMPOP", "BLPOP", "BRPOP",
             "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SPOP", "SCARD", "SDIFF", "SDIFFSTORE", "SINTER", "SINTERSTORE", "SINTERCARD", "SUNION", "SUNIONSTORE", "SMOVE",
             "PFADD", "PFCOUNT", "PFMERGE",
             "GEOADD", "GEODIST", "GEOPOS", "GEOHASH",
@@ -8541,7 +8593,7 @@ static void handle_xreadgroup(Client *c, char **argv, int argc) {
 }
 
 /* Blocking pop/move (BLMPOP/BZMPOP/BLPOP/BRPOP/BZPOPMIN/
-   BZPOPMAX/BLMOVE) on
+   BZPOPMAX/BLMOVE/BRPOPLPUSH) on
    a live client: parse, pop at once when a key can pop (even with
    a timeout, as in Redis), error at once on a wrong-type key, and
    otherwise park the client until a push/ZADD makes a key
@@ -8596,7 +8648,7 @@ static void handle_mpop(Client *c, char **argv, int argc) {
    client order so earlier waiters go first: answer the ones
    that can pop/move now (logging it rewritten as the plain
    operation), and time out the ones past their deadline with a
-   nil array (nil bulk for BLMOVE). Runs once per loop
+   nil array (nil bulk for BLMOVE/BRPOPLPUSH). Runs once per loop
    iteration next to xread_blocked_check, so a wake-up costs at
    most one iteration after the push that releases it. */
 static void mpop_blocked_check(void) {
@@ -9289,7 +9341,8 @@ int main(int argc, char **argv) {
                                    strcasecmp(cargv[0], "BRPOP") == 0 ||
                                    strcasecmp(cargv[0], "BZPOPMIN") == 0 ||
                                    strcasecmp(cargv[0], "BZPOPMAX") == 0 ||
-                                   strcasecmp(cargv[0], "BLMOVE") == 0) {
+                                   strcasecmp(cargv[0], "BLMOVE") == 0 ||
+                                   strcasecmp(cargv[0], "BRPOPLPUSH") == 0) {
                             /* Blocking pop/move needs the
                                client itself to park on; inside
                                MULTI it queued above and dispatch

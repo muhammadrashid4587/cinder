@@ -5192,6 +5192,109 @@ def main():
         check("LPOS LREM cleanup",
               c.cmd("DEL", "poslist", "circlist", "remlist", "remneg",
                     "remttl", "remwatch", "remwkey", "remmulti"), 8)
+        # RPOPLPUSH / BRPOPLPUSH: the deprecated aliases for
+        # LMOVE/BLMOVE RIGHT LEFT, closing the last list gap.
+        # "after" is a string key.
+        check("RPUSH rplsrc", c.cmd("RPUSH", "rplsrc", "a", "b", "c"), 3)
+        check("RPUSH rpldst", c.cmd("RPUSH", "rpldst", "x"), 1)
+        check("RPOPLPUSH tail to head",
+              c.cmd("RPOPLPUSH", "rplsrc", "rpldst"), "c")
+        check("RPOPLPUSH src after", c.cmd("LRANGE", "rplsrc", "0", "-1"),
+              ["a", "b"])
+        check("RPOPLPUSH dst after", c.cmd("LRANGE", "rpldst", "0", "-1"),
+              ["c", "x"])
+        check("RPOPLPUSH same key rotates",
+              c.cmd("RPOPLPUSH", "rplsrc", "rplsrc"), "b")
+        check("RPOPLPUSH rotated", c.cmd("LRANGE", "rplsrc", "0", "-1"),
+              ["b", "a"])
+        check("RPOPLPUSH missing nil",
+              c.cmd("RPOPLPUSH", "rplghost", "rpldst"), None)
+        check("RPOPLPUSH missing created no dst change",
+              c.cmd("LRANGE", "rpldst", "0", "-1"), ["c", "x"])
+        check("RPOPLPUSH wrongtype source",
+              c.cmd("RPOPLPUSH", "after", "rpldst"), wrongtype)
+        check("RPOPLPUSH wrongtype dest",
+              c.cmd("RPOPLPUSH", "rplsrc", "after"), wrongtype)
+        check("RPOPLPUSH wrongtype dest src untouched",
+              c.cmd("LRANGE", "rplsrc", "0", "-1"), ["b", "a"])
+        check("RPOPLPUSH no args", c.cmd("RPOPLPUSH"),
+              ("error", "ERR wrong number of arguments for 'rpoplpush' command"))
+        check("RPOPLPUSH too many args",
+              c.cmd("RPOPLPUSH", "rplsrc", "rpldst", "extra"),
+              ("error", "ERR wrong number of arguments for 'rpoplpush' command"))
+        check("COMMAND lists RPOPLPUSH", "RPOPLPUSH" in c.cmd("COMMAND"), True)
+        check("COMMAND lists BRPOPLPUSH", "BRPOPLPUSH" in c.cmd("COMMAND"), True)
+        # BRPOPLPUSH immediate, timeout (nil bulk), and parked wake.
+        check("BRPOPLPUSH immediate",
+              c.cmd("BRPOPLPUSH", "rplsrc", "rpldst", "5"), "a")
+        check("BRPOPLPUSH src after", c.cmd("LRANGE", "rplsrc", "0", "-1"),
+              ["b"])
+        check("BRPOPLPUSH dst after", c.cmd("LRANGE", "rpldst", "0", "-1"),
+              ["a", "c", "x"])
+        t0 = time.time()
+        check("BRPOPLPUSH timeout nil bulk",
+              c.cmd("BRPOPLPUSH", "rplghost2", "rpldst", "0.3"), None)
+        check("BRPOPLPUSH timeout took ~300ms",
+              0.25 <= time.time() - t0 < 5, True)
+        cb = Client(PORT)
+        wake_rpl = {}
+        def blocked_brpoplpush():
+            wake_rpl["r"] = cb.cmd("BRPOPLPUSH", "rplwait", "rpldst", "0")
+        bt_rpl = threading.Thread(target=blocked_brpoplpush)
+        bt_rpl.start()
+        time.sleep(0.3)
+        check("BRPOPLPUSH wake push", c.cmd("RPUSH", "rplwait", "p", "q"), 2)
+        bt_rpl.join(timeout=6)
+        check("BRPOPLPUSH woken", bt_rpl.is_alive(), False)
+        check("BRPOPLPUSH wake result tail", wake_rpl.get("r"), "q")
+        check("BRPOPLPUSH wake moved one only",
+              c.cmd("LRANGE", "rplwait", "0", "-1"), ["p"])
+        check("BRPOPLPUSH wake dst head",
+              c.cmd("LRANGE", "rpldst", "0", "-1"), ["q", "a", "c", "x"])
+        cb.close()
+        check("BRPOPLPUSH wrongtype source",
+              c.cmd("BRPOPLPUSH", "after", "rpldst", "1"), wrongtype)
+        check("BRPOPLPUSH wrongtype dest",
+              c.cmd("BRPOPLPUSH", "rplwait", "after", "1"), wrongtype)
+        check("BRPOPLPUSH wrongtype dest src untouched",
+              c.cmd("LRANGE", "rplwait", "0", "-1"), ["p"])
+        check("BRPOPLPUSH missing src wrongtype dest times out",
+              c.cmd("BRPOPLPUSH", "rplghost3", "after", "0.3"), None)
+        check("BRPOPLPUSH negative timeout",
+              c.cmd("BRPOPLPUSH", "rplwait", "rpldst", "-1"),
+              ("error", "ERR timeout is negative"))
+        check("BRPOPLPUSH bad timeout",
+              c.cmd("BRPOPLPUSH", "rplwait", "rpldst", "xx"),
+              ("error", "ERR timeout is not a float or out of range"))
+        check("BRPOPLPUSH no args", c.cmd("BRPOPLPUSH"),
+              ("error", "ERR wrong number of arguments for 'brpoplpush' command"))
+        check("BRPOPLPUSH too many args",
+              c.cmd("BRPOPLPUSH", "rplwait", "rpldst", "1", "extra"),
+              ("error", "ERR wrong number of arguments for 'brpoplpush' command"))
+        # In MULTI, BRPOPLPUSH tries once at EXEC; RPOPLPUSH queues.
+        check("MULTI brpoplpush", c.cmd("MULTI"), "OK")
+        check("MULTI brpoplpush queued",
+              c.cmd("BRPOPLPUSH", "rplghost4", "rpldst", "5"), "QUEUED")
+        check("EXEC brpoplpush empty nil", c.cmd("EXEC"), [None])
+        check("MULTI rpoplpush", c.cmd("MULTI"), "OK")
+        check("MULTI rpoplpush queued",
+              c.cmd("RPOPLPUSH", "rplwait", "rpldst"), "QUEUED")
+        check("EXEC rpoplpush moves", c.cmd("EXEC"), ["p"])
+        check("rplwait emptied gone", c.cmd("EXISTS", "rplwait"), 0)
+        # AOF: a real BRPOPLPUSH is logged rewritten as the plain
+        # RPOPLPUSH it performed, never as BRPOPLPUSH, so replay
+        # never parks; nil/timeout moves log nothing, so the ghost
+        # keys never appear.
+        check("RPOPLPUSH aof ping", c.cmd("PING"), "PONG")
+        with open(os.path.join(DATA_DIR, "appendonly.aof"), "rb") as f:
+            aof_bytes = f.read()
+        check("AOF has no BRPOPLPUSH record",
+              b"BRPOPLPUSH" in aof_bytes, False)
+        check("AOF has RPOPLPUSH record",
+              b"$9\r\nRPOPLPUSH\r\n$6\r\nrplsrc\r\n$6\r\nrpldst\r\n"
+              in aof_bytes, True)
+        check("AOF has no rpoplpush ghost", b"rplghost" in aof_bytes, False)
+        check("RPOPLPUSH cleanup", c.cmd("DEL", "rplsrc", "rpldst"), 2)
         # ZRANDMEMBER. randzset holds x=1, y=2, z=3; the single-member
         # form is random, so the checks assert membership, not a
         # particular member, and the count forms sort before comparing.
@@ -6282,7 +6385,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.116.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.117.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
