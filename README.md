@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.106.0.
+Version 0.107.0.
 
 ## Why
 
@@ -110,6 +110,7 @@ OK
 | `SDIFFSTORE destination key [key ...]` | Store the difference of several sets at `destination` and return the number of members stored; only members of the first set that are in none of the others are stored; the destination is overwritten whatever it held and its TTL is cleared, it may be one of the inputs, and an empty result deletes it; a missing key counts as an empty set; a store that reproduces the destination exactly changes nothing, so it is not logged, not replicated, and does not invalidate a `WATCH` |
 | `SINTER key [key ...]` | Members present in every input set, in the first set's insertion order; a missing key counts as an empty set, so one missing input makes the answer empty; a read, so nothing is logged or replicated |
 | `SINTERSTORE destination key [key ...]` | Store the intersection of several sets at `destination` and return the number of members stored; only members present in every input set are stored; the destination is overwritten whatever it held and its TTL is cleared, it may be one of the inputs, and an empty result deletes it; a missing key counts as an empty set; a store that reproduces the destination exactly changes nothing, so it is not logged, not replicated, and does not invalidate a `WATCH` |
+| `SINTERCARD numkeys key [key ...] [LIMIT limit]` | Cardinality of the intersection of several sets, without returning the members; `LIMIT limit` stops counting as soon as the cardinality reaches `limit` (`0`, the default, means no limit, and a negative limit is an error); a missing key counts as an empty set, so one missing input makes the answer `0`; a read, so nothing is logged or replicated |
 | `SUNION key [key ...]` | Members present in any of the input sets, each once, in first-seen order (each input's members in its insertion order, skipping members an earlier input already contributed); a missing key counts as an empty set; a read, so nothing is logged or replicated |
 | `SUNIONSTORE destination key [key ...]` | Store the union of several sets at `destination` and return the number of members stored; the destination is overwritten whatever it held and its TTL is cleared, it may be one of the inputs, and an empty result deletes it; a missing key counts as an empty set; a store that reproduces the destination exactly changes nothing, so it is not logged, not replicated, and does not invalidate a `WATCH` |
 | `PFADD key element [element ...]` | Add elements to the HyperLogLog at `key`, creating it when missing; returns `1` when a register changed, `0` when every element hashed into a register that already held at least that value; a plain string key is an error (`WRONGTYPE Key is not a valid HyperLogLog string value.`), as is any non-string key; preserves the TTL |
@@ -2478,3 +2479,22 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       are unordered) changes nothing, so it is not logged, not
       replicated, and does not invalidate a `WATCH`, as in
       `ZUNIONSTORE`.
+- [x] `SINTERCARD` (0.107.0): cardinality of a set intersection
+      without returning the members, as in Redis 7.0 —
+      `SINTERCARD numkeys key [key ...] [LIMIT limit]`, the
+      counting counterpart to `SINTER` / `SINTERSTORE` (0.105.0).
+      `numkeys` follows the `ZDIFF` / `ZINTER` convention (at
+      least 1, and the keys must actually follow); the optional
+      `LIMIT` stops counting as soon as the cardinality reaches
+      it, `LIMIT 0` means no limit, and a negative limit is an
+      error (`LIMIT can't be negative`), as in Redis. A missing
+      key counts as an empty set, so one missing input makes the
+      answer `0`, and a non-set key is a `WRONGTYPE` error,
+      checked for every input before any set is read. The count
+      iterates the smallest input set (the intersection can be
+      no larger) and tests each member against the others with
+      `store_sismember`, so a missing input answers `0` with no
+      special casing and `LIMIT` can stop the scan early. A
+      read, so nothing is AOF-logged or replicated and no
+      `WATCH` is invalidated; safe to run on a replica. Next:
+      `SMOVE`.

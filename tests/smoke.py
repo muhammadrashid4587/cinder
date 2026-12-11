@@ -1251,6 +1251,52 @@ def main():
         # is computed before the destination is overwritten.
         check("SINTERSTORE dest is input", c.cmd("SINTERSTORE", "iset1", "iset1", "iset2"), 1)
         check("SINTERSTORE dest is input members", c.cmd("SMEMBERS", "iset1"), ["b"])
+        # SINTERCARD. iset1 was overwritten above to just b, so
+        # rebuild the three sets: iset1 a,b,c; iset2 b,d; iset3 b,c.
+        check("SINTERCARD setup del", c.cmd("DEL", "iset1", "iset2", "iset3"), 3)
+        check("SINTERCARD setup 1", c.cmd("SADD", "iset1", "a", "b", "c"), 3)
+        check("SINTERCARD setup 2", c.cmd("SADD", "iset2", "b", "d"), 2)
+        check("SINTERCARD setup 3", c.cmd("SADD", "iset3", "b", "c"), 2)
+        check("SINTERCARD one", c.cmd("SINTERCARD", "1", "iset1"), 3)
+        check("SINTERCARD two", c.cmd("SINTERCARD", "2", "iset1", "iset3"), 2)
+        check("SINTERCARD three", c.cmd("SINTERCARD", "3", "iset1", "iset2", "iset3"), 1)
+        check("SINTERCARD same key twice", c.cmd("SINTERCARD", "2", "iset1", "iset1"), 3)
+        check("SINTERCARD missing other", c.cmd("SINTERCARD", "2", "iset1", "ghostset"), 0)
+        check("SINTERCARD missing first", c.cmd("SINTERCARD", "2", "ghostset", "iset1"), 0)
+        check("SINTERCARD limit below", c.cmd("SINTERCARD", "2", "iset1", "iset3", "LIMIT", "1"), 1)
+        check("SINTERCARD limit exact", c.cmd("SINTERCARD", "2", "iset1", "iset3", "LIMIT", "2"), 2)
+        check("SINTERCARD limit above", c.cmd("SINTERCARD", "2", "iset1", "iset3", "LIMIT", "99"), 2)
+        check("SINTERCARD limit zero unlimited",
+              c.cmd("SINTERCARD", "2", "iset1", "iset3", "LIMIT", "0"), 2)
+        check("SINTERCARD limit lowercase",
+              c.cmd("SINTERCARD", "2", "iset1", "iset3", "limit", "1"), 1)
+        check("SINTERCARD wrongtype", c.cmd("SINTERCARD", "2", "iset1", "after"), wrongtype)
+        check("SINTERCARD wrongtype first", c.cmd("SINTERCARD", "2", "after", "iset1"), wrongtype)
+        check("SINTERCARD no keys", c.cmd("SINTERCARD", "0"),
+              ("error", "ERR wrong number of arguments for 'sintercard' command"))
+        check("SINTERCARD zero numkeys", c.cmd("SINTERCARD", "0", "iset1"),
+              ("error", "ERR at least 1 input key is needed for 'sintercard' command"))
+        check("SINTERCARD bad numkeys", c.cmd("SINTERCARD", "x", "iset1"),
+              ("error", "ERR at least 1 input key is needed for 'sintercard' command"))
+        check("SINTERCARD numkeys too large", c.cmd("SINTERCARD", "3", "iset1", "iset3"),
+              ("error", "ERR wrong number of arguments for 'sintercard' command"))
+        check("SINTERCARD extra arg", c.cmd("SINTERCARD", "1", "iset1", "iset3"),
+              ("error", "ERR syntax error"))
+        check("SINTERCARD limit missing value", c.cmd("SINTERCARD", "1", "iset1", "LIMIT"),
+              ("error", "ERR syntax error"))
+        check("SINTERCARD limit negative",
+              c.cmd("SINTERCARD", "1", "iset1", "LIMIT", "-1"),
+              ("error", "ERR LIMIT can't be negative"))
+        check("SINTERCARD limit not integer",
+              c.cmd("SINTERCARD", "1", "iset1", "LIMIT", "x"),
+              ("error", "ERR value is not an integer or out of range"))
+        check("COMMAND lists SINTERCARD", "SINTERCARD" in c.cmd("COMMAND"), True)
+        # A read: it does not invalidate a WATCH on an input.
+        check("WATCH sintercard", c.cmd("WATCH", "iset1"), "OK")
+        check("SINTERCARD under watch", c.cmd("SINTERCARD", "2", "iset1", "iset3"), 2)
+        check("MULTI sintercard watch", c.cmd("MULTI"), "OK")
+        check("MULTI sintercard SET queued", c.cmd("SET", "wtestkey3", "v1"), "QUEUED")
+        check("EXEC sintercard watch runs", c.cmd("EXEC"), ["OK"])
         check("SINTER cleanup", c.cmd("DEL", "iset1", "iset2", "iset3", "idest2", "strdest5",
                                       "wtestkey3"), 6)
         # SUNION. uset1 holds a, b, c; uset2 holds b, d; uset3 holds
@@ -5412,7 +5458,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.106.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.107.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

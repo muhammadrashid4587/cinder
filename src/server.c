@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.106.0"
+#define CINDER_VERSION "0.107.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -2270,6 +2270,85 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         }
         free(keep);
         free(members);
+        /* A read, so it is not logged to the AOF, not replicated,
+           and does not invalidate WATCH. */
+        return 0;
+    }
+    if (strcasecmp(cmd, "SINTERCARD") == 0) {
+        if (argc < 3)
+            return dbuf_error(reply, "wrong number of arguments for 'sintercard' command"), 0;
+        long long numkeys;
+        if (!parse_ll(argv[1], &numkeys) || numkeys < 1)
+            return dbuf_error(reply, "at least 1 input key is needed for 'sintercard' command"), 0;
+        if (argc < 2 + numkeys)
+            return dbuf_error(reply, "wrong number of arguments for 'sintercard' command"), 0;
+        /* Optional LIMIT <limit> after the keys, as in Redis: stop
+           counting as soon as the cardinality reaches the limit.
+           A limit of 0 (the default) means no limit. */
+        long long limit = 0;
+        int oi = 2 + (int)numkeys;
+        if (argc == oi + 2) {
+            if (strcasecmp(argv[oi], "LIMIT") != 0)
+                return dbuf_error(reply, "syntax error"), 0;
+            if (!parse_ll(argv[oi + 1], &limit))
+                return dbuf_error(reply, "value is not an integer or out of range"), 0;
+            if (limit < 0)
+                return dbuf_error(reply, "LIMIT can't be negative"), 0;
+        } else if (argc != oi) {
+            return dbuf_error(reply, "syntax error"), 0;
+        }
+        /* The type of every input key is checked before any set is
+           read: a non-set key is a WRONGTYPE error, and a missing
+           key counts as an empty set, as in Redis. While checking,
+           remember the smallest input: the intersection can be no
+           larger than it, so iterating it and testing membership
+           in the others (as SINTER does from the first set) does
+           the least work, and a missing input answers 0 at once. */
+        long long smallest = 0;
+        long long smallest_card = -1;
+        for (long long k = 0; k < numkeys; k++) {
+            int t = store_type(g_store, argv[2 + k]);
+            if (t != 0 && t != 3)
+                return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+            long long card = store_scard(g_store, argv[2 + k]);
+            if (smallest_card < 0 || card < smallest_card) {
+                smallest_card = card;
+                smallest = k;
+            }
+        }
+        if (smallest_card == 0) {
+            dbuf_int(reply, 0);
+            return 0;
+        }
+        char **members = NULL;
+        size_t n = 0;
+        int rc = store_smembers(g_store, argv[2 + smallest], &members, &n);
+        if (rc == -1)
+            /* Unreachable: the type check above already rejected
+               non-set keys, and the loop is single-threaded. */
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        if (rc == -2)
+            return dbuf_error(reply, "out of memory"), 0;
+        long long kept = 0;
+        for (size_t i = 0; i < n; i++) {
+            int in_all = 1;
+            for (long long k = 0; k < numkeys && in_all; k++) {
+                if (k == smallest) continue;
+                if (store_sismember(g_store, argv[2 + k], members[i]) != 1)
+                    in_all = 0;
+            }
+            if (in_all) {
+                kept++;
+                /* LIMIT: the caller only needs to know the
+                   cardinality reached the limit, so stop there
+                   instead of counting the rest. */
+                if (limit > 0 && kept >= limit)
+                    break;
+            }
+        }
+        for (size_t i = 0; i < n; i++) free(members[i]);
+        free(members);
+        dbuf_int(reply, kept);
         /* A read, so it is not logged to the AOF, not replicated,
            and does not invalidate WATCH. */
         return 0;
@@ -6339,7 +6418,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
             "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM",
             "LMOVE",
-            "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SPOP", "SCARD", "SDIFF", "SDIFFSTORE", "SINTER", "SINTERSTORE", "SUNION", "SUNIONSTORE",
+            "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SPOP", "SCARD", "SDIFF", "SDIFFSTORE", "SINTER", "SINTERSTORE", "SINTERCARD", "SUNION", "SUNIONSTORE",
             "PFADD", "PFCOUNT", "PFMERGE",
             "GEOADD", "GEODIST", "GEOPOS", "GEOHASH",
             "GEOSEARCH", "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER",
