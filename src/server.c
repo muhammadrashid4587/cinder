@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.108.0"
+#define CINDER_VERSION "0.110.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -6318,6 +6318,90 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
            same ones. */
         return n > 0 ? 1 : 0;
     }
+    if (strcasecmp(cmd, "ZMPOP") == 0) {
+        /* ZMPOP numkeys key [key ...] <MIN|MAX> [COUNT count], as in
+           Redis 7.0: pop from the first non-empty sorted set in the
+           list. BZMPOP is not implemented: there is no blocking-pop
+           infrastructure here to park on (only XREAD/XREADGROUP
+           BLOCK parking, which is stream-specific), so it stays an
+           unknown command rather than a fake non-blocking alias. */
+        if (argc < 4)
+            return dbuf_error(reply, "wrong number of arguments for 'zmpop' command"), 0;
+        long long numkeys;
+        if (!parse_ll(argv[1], &numkeys) || numkeys < 1)
+            return dbuf_error(reply, "at least 1 input key is needed for 'zmpop' command"), 0;
+        if (argc < 3 + numkeys)
+            return dbuf_error(reply, "wrong number of arguments for 'zmpop' command"), 0;
+        int where = (int)(2 + numkeys); /* MIN/MAX position */
+        int from_max;
+        if (strcasecmp(argv[where], "MIN") == 0) from_max = 0;
+        else if (strcasecmp(argv[where], "MAX") == 0) from_max = 1;
+        else return dbuf_error(reply, "syntax error"), 0;
+        long long count = 1;
+        if (argc == where + 3) {
+            if (strcasecmp(argv[where + 1], "COUNT") != 0)
+                return dbuf_error(reply, "syntax error"), 0;
+            if (!parse_ll(argv[where + 2], &count))
+                return dbuf_error(reply, "value is not an integer or out of range"), 0;
+            if (count < 1)
+                return dbuf_error(reply, "value is out of range, must be positive"), 0;
+        } else if (argc != where + 1) {
+            return dbuf_error(reply, "syntax error"), 0;
+        }
+        /* Keys are scanned in order, as in Redis: a missing key is
+           skipped, a wrong-type key met before any non-empty sorted
+           set is a WRONGTYPE error, and keys after the one popped
+           from are never looked at. */
+        for (long long k = 0; k < numkeys; k++) {
+            const char *key = argv[2 + k];
+            int t = store_type(g_store, key);
+            if (t != 0 && t != 5)
+                return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+            if (t == 0) continue;
+            char **members = NULL;
+            double *scores = NULL;
+            size_t n = 0;
+            int rc = store_zpop(g_store, key, count, from_max,
+                                &members, &scores, &n);
+            if (rc == -1)
+                /* Unreachable: the type check above already ran. */
+                return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+            if (rc == -2)
+                return dbuf_error(reply, "out of memory"), 0;
+            if (n == 0) {
+                free(members);
+                free(scores);
+                continue;
+            }
+            /* [key, [[member, score], ...]] — nested pairs, unlike
+               ZPOPMIN/ZPOPMAX's flat array, as in Redis. */
+            dbuf_array_header(reply, 2);
+            dbuf_bulk(reply, key, strlen(key));
+            dbuf_array_header(reply, (long long)n);
+            for (size_t i = 0; i < n; i++) {
+                dbuf_array_header(reply, 2);
+                dbuf_bulk(reply, members[i], strlen(members[i]));
+                char buf[32];
+                format_score(buf, sizeof(buf), scores[i]);
+                dbuf_bulk(reply, buf, strlen(buf));
+                free(members[i]);
+            }
+            free(members);
+            free(scores);
+            /* A real pop is logged and replicated as the raw
+               command, which replays identically — the first
+               non-empty key and the popped members are determined
+               by the sorted order, so a replica (and an AOF replay)
+               pops the same members from the same key. No rewrite
+               like SPOP needs. store_zpop touched the key's
+               version, so a WATCH on it is invalidated. */
+            return 1;
+        }
+        /* Every key missing/empty: nil, and nothing changed, so
+           nothing is logged or replicated and no WATCH is
+           invalidated. */
+        return dbuf_null(reply), 0;
+    }
     if (strcasecmp(cmd, "ZRANDMEMBER") == 0) {
         if (argc != 2 && argc != 3 && argc != 4)
             return dbuf_error(reply, "wrong number of arguments for 'zrandmember' command"), 0;
@@ -6532,7 +6616,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "ZADD", "ZSCORE", "ZMSCORE", "ZDIFF", "ZUNION", "ZINTER", "ZINTERCARD", "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE", "ZCARD", "ZRANGE", "ZREVRANGE", "ZRANGEBYSCORE",
             "ZREVRANGEBYSCORE", "ZRANGEBYLEX", "ZLEXCOUNT", "ZREM",
             "ZREMRANGEBYSCORE", "ZREMRANGEBYRANK", "ZREMRANGEBYLEX",
-            "ZRANK", "ZREVRANK", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZRANDMEMBER", "ZSCAN",
+            "ZRANK", "ZREVRANK", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZMPOP", "ZRANDMEMBER", "ZSCAN",
             "KEYS", "SCAN", "FLUSHALL", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
             "LASTSAVE",
             "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH",

@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.109.0.
+Version 0.110.0.
 
 ## Why
 
@@ -188,6 +188,7 @@ OK
 | `ZREVRANK key member` | 0-based rank of a member, highest score first (`nil` when missing) |
 | `ZINCRBY key increment member` | Add to a member's score (creating member and key when missing); returns the new score |
 | `ZPOPMIN key [count]`, `ZPOPMAX key [count]` | Remove and return the lowest- / highest-scoring member(s) with their scores, flat `[member, score, ...]`; `count` defaults to 1 and must be positive, a count past the end pops the whole set, an empty array when missing, and popping the last member deletes the key |
+| `ZMPOP numkeys key [key ...] <MIN \| MAX> [COUNT count]` | Pop `count` (default 1, must be positive) lowest- (`MIN`) or highest-scoring (`MAX`) members from the first non-empty sorted set in the key list, answering `[key, [[member, score], ...]]` with nested pairs (unlike `ZPOPMIN`'s flat array), or `nil` when every key is missing/empty; a count past the end pops the whole set and popping the last member deletes the key; keys are scanned in order, so a wrong-type key met before any non-empty set is a `WRONGTYPE` error and keys after the one popped from are never looked at. `BZMPOP` is not implemented — there is no blocking-pop infrastructure here (only stream `XREAD`/`XREADGROUP` `BLOCK` parking) — so it is an unknown command, not a non-blocking alias |
 | `ZRANDMEMBER key [count [WITHSCORES]]` | A random member (bulk reply, `nil` when missing), or `count` of them as an array; a positive count returns distinct members (at most the whole set), a negative count samples with replacement so members may repeat, `0` returns an empty array, and `WITHSCORES` interleaves each score after its member |
 | `ZSCAN key cursor [MATCH pattern] [COUNT n] [WITHSCORES]` | Cursor-based iteration over a sorted set's members, in (score, member) order: start at cursor `0`, repeat with the returned cursor until it comes back `0`; each call returns the next cursor and an array of matching members; `MATCH` filters member names with the same glob as `KEYS`, `COUNT` (default 10) is a hint for how many matching members to return per call, `WITHSCORES` interleaves each score after its member |
 | `KEYS pattern` | Glob match (`*` and `?`) |
@@ -2547,3 +2548,31 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       a replica. Next: audit the remaining Redis sorted-set
       commands for the next gap (for example `ZMPOP`/`BZMPOP`
       multi-key pop, if not already present).
+- [x] `ZMPOP` (0.110.0): multi-key sorted-set pop, as in Redis
+      7.0 — `ZMPOP numkeys key [key ...] <MIN|MAX> [COUNT count]`
+      pops from the first non-empty sorted set in the list and
+      answers `[key, [[member, score], ...]]` with nested pairs,
+      unlike `ZPOPMIN` / `ZPOPMAX`'s flat array, or `nil` when
+      every key is missing/empty. `COUNT` defaults to 1 and must
+      be positive (the `ZPOPMIN` count convention); a count past
+      the end pops the whole set, and popping the last member
+      deletes the key. Keys are scanned in order, as in Redis: a
+      missing key is skipped, a wrong-type key met before any
+      non-empty set is a `WRONGTYPE` error that pops nothing, and
+      keys after the one popped from are never looked at. The pop
+      is deterministic — the first non-empty key and the popped
+      members are fixed by the sorted order — so the raw command
+      is what is AOF-logged and replicated, no rewrite like
+      `SPOP` needs, and only a real pop is written: a `nil` pop
+      changes nothing, so it is not logged, not replicated, and
+      does not invalidate a `WATCH`, while a real pop touches the
+      popped key's version through `store_zpop`. `BZMPOP` is
+      honestly not implemented: cinder has no blocking-pop
+      infrastructure to park on (no `BLPOP`/`BZPOPMIN`; only the
+      stream-specific `XREAD`/`XREADGROUP` `BLOCK` parking), so
+      it stays an unknown command rather than a fake
+      non-blocking alias, and `COMMAND` does not list it. Next:
+      `BZMPOP` on a real parked-client mechanism (generalizing
+      the `XREAD` parking), or audit the remaining Redis
+      sorted-set/list commands (for example `LMPOP`) for the
+      next gap.

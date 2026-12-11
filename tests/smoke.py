@@ -4505,6 +4505,72 @@ def main():
         check("ZPOPMAX missing", c.cmd("ZPOPMAX", "ghostzset"), [])
         check("ZPOPMAX wrongtype", c.cmd("ZPOPMAX", "after", "1"), wrongtype)
         check("ZPOPMIN wrongtype", c.cmd("ZPOPMIN", "after"), wrongtype)
+        # ZMPOP. mpz1 holds a=1, b=2, c=3; mpz2 holds x=10, y=20.
+        # The reply is [key, [[member, score], ...]], nested pairs
+        # unlike ZPOPMIN's flat array, and nil when nothing pops.
+        check("ZADD mpz1", c.cmd("ZADD", "mpz1", "1", "a", "2", "b", "3", "c"), 3)
+        check("ZADD mpz2", c.cmd("ZADD", "mpz2", "10", "x", "20", "y"), 2)
+        check("ZMPOP min first key", c.cmd("ZMPOP", "2", "mpz1", "mpz2", "MIN"),
+              ["mpz1", [["a", "1"]]])
+        check("ZMPOP max count", c.cmd("ZMPOP", "2", "mpz1", "mpz2", "MAX", "COUNT", "2"),
+              ["mpz1", [["c", "3"], ["b", "2"]]])
+        check("EXISTS emptied by ZMPOP", c.cmd("EXISTS", "mpz1"), 0)
+        check("ZMPOP falls through to next key",
+              c.cmd("ZMPOP", "3", "ghostzset", "mpz1", "mpz2", "min", "count", "1"),
+              ["mpz2", [["x", "10"]]])
+        check("ZMPOP count past end", c.cmd("ZMPOP", "1", "mpz2", "MAX", "COUNT", "99"),
+              ["mpz2", [["y", "20"]]])
+        check("ZMPOP all missing nil", c.cmd("ZMPOP", "2", "mpz1", "mpz2", "MIN"), None)
+        # A wrong-type key before any non-empty set errors and pops
+        # nothing; one after the popped key is never looked at.
+        check("ZADD mpz3", c.cmd("ZADD", "mpz3", "1", "m", "2", "n"), 2)
+        check("ZMPOP wrongtype first", c.cmd("ZMPOP", "2", "after", "mpz3", "MIN"), wrongtype)
+        check("ZCARD after ZMPOP wrongtype", c.cmd("ZCARD", "mpz3"), 2)
+        check("ZMPOP wrongtype after popped key",
+              c.cmd("ZMPOP", "2", "mpz3", "after", "MIN"), ["mpz3", [["m", "1"]]])
+        check("ZMPOP no args", c.cmd("ZMPOP"),
+              ("error", "ERR wrong number of arguments for 'zmpop' command"))
+        check("ZMPOP missing MIN/MAX", c.cmd("ZMPOP", "1", "mpz3"),
+              ("error", "ERR wrong number of arguments for 'zmpop' command"))
+        check("ZMPOP numkeys too large", c.cmd("ZMPOP", "3", "mpz3", "MIN"),
+              ("error", "ERR wrong number of arguments for 'zmpop' command"))
+        check("ZMPOP zero numkeys", c.cmd("ZMPOP", "0", "mpz3", "MIN"),
+              ("error", "ERR at least 1 input key is needed for 'zmpop' command"))
+        check("ZMPOP bad numkeys", c.cmd("ZMPOP", "x", "mpz3", "MIN"),
+              ("error", "ERR at least 1 input key is needed for 'zmpop' command"))
+        check("ZMPOP bad direction", c.cmd("ZMPOP", "1", "mpz3", "MIDDLE"),
+              ("error", "ERR syntax error"))
+        check("ZMPOP count missing value", c.cmd("ZMPOP", "1", "mpz3", "MIN", "COUNT"),
+              ("error", "ERR syntax error"))
+        check("ZMPOP duplicate count",
+              c.cmd("ZMPOP", "1", "mpz3", "MIN", "COUNT", "1", "COUNT", "1"),
+              ("error", "ERR syntax error"))
+        check("ZMPOP bad option", c.cmd("ZMPOP", "1", "mpz3", "MIN", "BOGUS", "1"),
+              ("error", "ERR syntax error"))
+        check("ZMPOP zero count", c.cmd("ZMPOP", "1", "mpz3", "MIN", "COUNT", "0"),
+              ("error", "ERR value is out of range, must be positive"))
+        check("ZMPOP negative count", c.cmd("ZMPOP", "1", "mpz3", "MIN", "COUNT", "-1"),
+              ("error", "ERR value is out of range, must be positive"))
+        check("ZMPOP bad count", c.cmd("ZMPOP", "1", "mpz3", "MIN", "COUNT", "xx"),
+              ("error", "ERR value is not an integer or out of range"))
+        check("ZCARD after ZMPOP errors", c.cmd("ZCARD", "mpz3"), 1)
+        check("COMMAND lists ZMPOP", "ZMPOP" in c.cmd("COMMAND"), True)
+        check("COMMAND does not list BZMPOP", "BZMPOP" in c.cmd("COMMAND"), False)
+        # A nil pop changes nothing and does not invalidate a WATCH;
+        # a real pop (here emptying and deleting mpz3) does.
+        check("WATCH zmpop nil", c.cmd("WATCH", "mpz3"), "OK")
+        check("ZMPOP nil under watch", c.cmd("ZMPOP", "1", "ghostzset", "MIN"), None)
+        check("MULTI zmpop nil watch", c.cmd("MULTI"), "OK")
+        check("MULTI zmpop nil SET queued", c.cmd("SET", "wzmpop", "v1"), "QUEUED")
+        check("EXEC zmpop nil watch runs", c.cmd("EXEC"), ["OK"])
+        check("WATCH zmpop real", c.cmd("WATCH", "mpz3"), "OK")
+        check("ZMPOP real under watch", c.cmd("ZMPOP", "1", "mpz3", "MIN"),
+              ["mpz3", [["n", "2"]]])
+        check("MULTI zmpop real watch", c.cmd("MULTI"), "OK")
+        check("MULTI zmpop real SET queued", c.cmd("SET", "wzmpop", "v2"), "QUEUED")
+        check("EXEC zmpop real watch aborts", c.cmd("EXEC"), None)
+        check("wzmpop unchanged after zmpop abort", c.cmd("GET", "wzmpop"), "v1")
+        check("ZMPOP cleanup", c.cmd("DEL", "wzmpop"), 1)
         # ZRANDMEMBER. randzset holds x=1, y=2, z=3; the single-member
         # form is random, so the checks assert membership, not a
         # particular member, and the count forms sort before comparing.
@@ -5595,7 +5661,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.108.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.110.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
