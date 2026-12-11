@@ -2815,6 +2815,35 @@ long long store_srem(Store *s, const char *key, const char *member) {
     return 1;
 }
 
+int store_smove(Store *s, const char *source, const char *dest,
+                const char *member) {
+    Entry *se = store_find(s, source, NULL);
+    /* A missing source answers 0 before the destination is even
+       looked at, as in Redis, so a wrong-type destination is not
+       an error when there is nothing to move. */
+    if (!se) return 0;
+    if (se->type != ENTRY_SET) return -1;
+    Entry *de = store_find(s, dest, NULL);
+    if (de && de->type != ENTRY_SET) return -1;
+    if (set_find(se->set, member) < 0) return 0;
+    if (strcmp(source, dest) == 0) return 2;
+    /* Add to the destination first, as in store_lmove: creating it
+       (or growing it) is the step that can fail, and a failure
+       leaves the source untouched. The destination may already
+       hold the member; store_sadd then changes nothing there and
+       does not touch its version, which is right, since only the
+       source changed. */
+    long long added = store_sadd(s, dest, member);
+    if (added < 0) return (int)added; /* -1 unreachable, -2 out of memory */
+    long long removed = store_srem(s, source, member);
+    if (removed != 1) {
+        /* Unreachable: the member was in the source above, and the
+           destination add cannot remove it from a different key. */
+        return -2;
+    }
+    return 1;
+}
+
 int store_sismember(Store *s, const char *key, const char *member) {
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;

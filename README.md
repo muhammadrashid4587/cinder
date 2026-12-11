@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.107.0.
+Version 0.108.0.
 
 ## Why
 
@@ -113,6 +113,7 @@ OK
 | `SINTERCARD numkeys key [key ...] [LIMIT limit]` | Cardinality of the intersection of several sets, without returning the members; `LIMIT limit` stops counting as soon as the cardinality reaches `limit` (`0`, the default, means no limit, and a negative limit is an error); a missing key counts as an empty set, so one missing input makes the answer `0`; a read, so nothing is logged or replicated |
 | `SUNION key [key ...]` | Members present in any of the input sets, each once, in first-seen order (each input's members in its insertion order, skipping members an earlier input already contributed); a missing key counts as an empty set; a read, so nothing is logged or replicated |
 | `SUNIONSTORE destination key [key ...]` | Store the union of several sets at `destination` and return the number of members stored; the destination is overwritten whatever it held and its TTL is cleared, it may be one of the inputs, and an empty result deletes it; a missing key counts as an empty set; a store that reproduces the destination exactly changes nothing, so it is not logged, not replicated, and does not invalidate a `WATCH` |
+| `SMOVE source destination member` | Move `member` from the set at `source` to the set at `destination`, creating the destination when missing, and return `1`; `0` when the source is missing or does not hold the member, and then the destination is not created; a member the destination already holds still leaves the source and answers `1`; emptying the source deletes it, and both keys keep their TTLs; a same-key move of a present member answers `1` but changes nothing, so it is not logged, not replicated, and does not invalidate a `WATCH` |
 | `PFADD key element [element ...]` | Add elements to the HyperLogLog at `key`, creating it when missing; returns `1` when a register changed, `0` when every element hashed into a register that already held at least that value; a plain string key is an error (`WRONGTYPE Key is not a valid HyperLogLog string value.`), as is any non-string key; preserves the TTL |
 | `PFCOUNT key [key ...]` | Estimate the cardinality of the union of the HyperLogLogs at `key` (or several keys, merged register-wise); a missing key counts as empty (`0` for no keys at all); a plain string or non-string key is an error, as for `PFADD` |
 | `PFMERGE destkey sourcekey [sourcekey ...]` | Merge the HyperLogLogs at `sourcekey` into `destkey` (registers merged by maximum), creating it when missing and overwriting it when it exists (its TTL is cleared); a missing source counts as empty, so merging only missing sources creates an empty HyperLogLog; sources are never modified, and the destination may itself be a source; a plain string or non-string key at either end is an error, as for `PFADD`; a merge that reproduces the destination exactly changes nothing, so it is not logged, not replicated, and does not invalidate a `WATCH` |
@@ -2496,5 +2497,31 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       `store_sismember`, so a missing input answers `0` with no
       special casing and `LIMIT` can stop the scan early. A
       read, so nothing is AOF-logged or replicated and no
-      `WATCH` is invalidated; safe to run on a replica. Next:
-      `SMOVE`.
+      `WATCH` is invalidated; safe to run on a replica.
+- [x] `SMOVE` (0.108.0): move one member between sets, the
+      set counterpart to `LMOVE` and the last plain-set command
+      Redis has that cinder lacked — `SMOVE source destination
+      member` answers `1` when the member moved, `0` when the
+      source is missing or does not hold it, and in that case
+      the destination is not created. A member the destination
+      already holds still leaves the source and answers `1`;
+      emptying the source deletes it; the destination is
+      created when missing and both keys keep their TTLs. A
+      wrong-type key at either end is a `WRONGTYPE` error and
+      moves nothing: the destination is type-checked before
+      membership (so it errors even for a member the source
+      does not hold), while a missing source answers `0` before
+      the destination is looked at, both as in Redis. The move
+      itself is `store_smove`, which adds to the destination
+      first — the step that can fail — so an out-of-memory
+      failure leaves the source untouched, as in `store_lmove`.
+      A real move is deterministic, so the raw command is what
+      is AOF-logged and replicated, no rewrite like `SPOP`
+      needs; only the keys that actually changed have their
+      versions touched, so a `WATCH` on a destination that
+      already held the member survives the move, and a
+      same-key move of a present member answers `1` but
+      changes nothing, so it is not logged, not replicated,
+      and does not invalidate a `WATCH`, like `SADD` of a
+      member already present. Next: `ZINTERCARD`, the
+      sorted-set counterpart to `SINTERCARD` (0.107.0).

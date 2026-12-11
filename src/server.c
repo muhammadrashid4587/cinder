@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.107.0"
+#define CINDER_VERSION "0.108.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -2158,6 +2158,25 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         for (size_t i = 0; i < n; i++) free(members[i]);
         free(members);
         return n > 0 ? 1 : 0;
+    }
+    if (strcasecmp(cmd, "SMOVE") == 0) {
+        if (argc != 4) return dbuf_error(reply, "wrong number of arguments for 'smove' command"), 0;
+        int rc = store_smove(g_store, argv[1], argv[2], argv[3]);
+        if (rc == -1)
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        if (rc == -2)
+            return dbuf_error(reply, "out of memory"), 0;
+        /* rc 2 is a same-key move of a member that is present: the
+           reply is 1, as in Redis, but nothing changed, so it is
+           not logged, not replicated, and does not invalidate a
+           WATCH, like SADD of a member already present. A real
+           move is deterministic, so the raw command is what is
+           AOF-logged and replicated -- no rewrite like SPOP
+           needs. A move that found nothing (rc 0) logs nothing
+           and does not create the destination. */
+        dbuf_int(reply, rc == 0 ? 0 : 1);
+        if (rc == 1 && g_max_entries) store_evict_lru(g_store, g_max_entries);
+        return rc == 1 ? 1 : 0;
     }
     if (strcasecmp(cmd, "SDIFF") == 0) {
         if (argc < 2)
@@ -6418,7 +6437,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
             "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM",
             "LMOVE",
-            "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SPOP", "SCARD", "SDIFF", "SDIFFSTORE", "SINTER", "SINTERSTORE", "SINTERCARD", "SUNION", "SUNIONSTORE",
+            "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SPOP", "SCARD", "SDIFF", "SDIFFSTORE", "SINTER", "SINTERSTORE", "SINTERCARD", "SUNION", "SUNIONSTORE", "SMOVE",
             "PFADD", "PFCOUNT", "PFMERGE",
             "GEOADD", "GEODIST", "GEOPOS", "GEOHASH",
             "GEOSEARCH", "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER",

@@ -1378,6 +1378,98 @@ def main():
               ["c", "e", "b", "d"])
         check("SUNION cleanup", c.cmd("DEL", "uset1", "uset2", "uset3", "udest2", "strdest6",
                                       "wtestkey4"), 6)
+        # SMOVE. msrc holds a, b, c; mdst holds c, d.
+        check("SADD msrc", c.cmd("SADD", "msrc", "a", "b", "c"), 3)
+        check("SADD mdst", c.cmd("SADD", "mdst", "c", "d"), 2)
+        check("SMOVE basic", c.cmd("SMOVE", "msrc", "mdst", "a"), 1)
+        check("SMOVE source after", sorted(c.cmd("SMEMBERS", "msrc")), ["b", "c"])
+        check("SMOVE dest after", c.cmd("SMEMBERS", "mdst"), ["c", "d", "a"])
+        # A member the destination already holds still moves: it
+        # leaves the source and the reply is 1.
+        check("SMOVE already in dest", c.cmd("SMOVE", "msrc", "mdst", "c"), 1)
+        check("SMOVE source after dup", c.cmd("SMEMBERS", "msrc"), ["b"])
+        check("SMOVE dest after dup", c.cmd("SMEMBERS", "mdst"), ["c", "d", "a"])
+        # An absent member moves nothing and does not create the
+        # destination; a missing source is the same.
+        check("SMOVE absent member", c.cmd("SMOVE", "msrc", "mdst", "zzz"), 0)
+        check("SMOVE absent to new dest", c.cmd("SMOVE", "msrc", "mnew", "zzz"), 0)
+        check("SMOVE absent dest not created", c.cmd("EXISTS", "mnew"), 0)
+        check("SMOVE missing source", c.cmd("SMOVE", "ghostset", "mnew", "a"), 0)
+        check("SMOVE missing source dest not created", c.cmd("EXISTS", "mnew"), 0)
+        # Same key: a present member answers 1 and stays put, an
+        # absent one answers 0.
+        check("smove same key lowercase", c.cmd("smove", "msrc", "msrc", "b"), 1)
+        check("SMOVE same key members", c.cmd("SMEMBERS", "msrc"), ["b"])
+        check("SMOVE same key absent", c.cmd("SMOVE", "msrc", "msrc", "zzz"), 0)
+        # Moving the last member deletes the source and creates
+        # the destination.
+        check("SMOVE last member", c.cmd("SMOVE", "msrc", "mnew", "b"), 1)
+        check("SMOVE emptied source gone", c.cmd("EXISTS", "msrc"), 0)
+        check("SMOVE created dest members", c.cmd("SMEMBERS", "mnew"), ["b"])
+        # Wrong type on either end is an error and moves nothing.
+        # The destination is checked before membership, so it
+        # errors even for a member the source does not hold; a
+        # missing source answers 0 before the destination is
+        # looked at, as in Redis.
+        check("SMOVE wrongtype source", c.cmd("SMOVE", "after", "mdst", "x"), wrongtype)
+        check("SMOVE wrongtype dest", c.cmd("SMOVE", "mdst", "after", "c"), wrongtype)
+        check("SMOVE wrongtype dest absent member",
+              c.cmd("SMOVE", "mdst", "after", "zzz"), wrongtype)
+        check("SMOVE missing source wrongtype dest",
+              c.cmd("SMOVE", "ghostset", "after", "a"), 0)
+        check("SMOVE dest unchanged after errors",
+              c.cmd("SMEMBERS", "mdst"), ["c", "d", "a"])
+        check("SMOVE wrong args few", c.cmd("SMOVE", "mdst", "mnew"),
+              ("error", "ERR wrong number of arguments for 'smove' command"))
+        check("SMOVE wrong args many", c.cmd("SMOVE", "mdst", "mnew", "c", "extra"),
+              ("error", "ERR wrong number of arguments for 'smove' command"))
+        check("COMMAND lists SMOVE", "SMOVE" in c.cmd("COMMAND"), True)
+        # Both TTLs survive a move; a created destination has none
+        # (mnew above), an existing one keeps its own.
+        check("SADD msrc ttl", c.cmd("SADD", "msrc", "x", "y"), 2)
+        check("EXPIRE msrc", c.cmd("EXPIRE", "msrc", "100"), 1)
+        check("EXPIRE mdst", c.cmd("EXPIRE", "mdst", "100"), 1)
+        check("SMOVE ttl", c.cmd("SMOVE", "msrc", "mdst", "x"), 1)
+        check("SMOVE source TTL kept", 99 <= c.cmd("TTL", "msrc") <= 100, True)
+        check("SMOVE dest TTL kept", 99 <= c.cmd("TTL", "mdst") <= 100, True)
+        # A move that finds nothing, and a same-key move, change
+        # nothing and do not invalidate a WATCH.
+        check("WATCH smove noop", c.cmd("WATCH", "msrc", "mdst"), "OK")
+        check("SMOVE noop under watch", c.cmd("SMOVE", "msrc", "mdst", "zzz"), 0)
+        check("MULTI smove noop watch", c.cmd("MULTI"), "OK")
+        check("MULTI smove noop SET queued", c.cmd("SET", "wsmove", "v1"), "QUEUED")
+        check("EXEC smove noop watch runs", c.cmd("EXEC"), ["OK"])
+        check("WATCH smove same key", c.cmd("WATCH", "mdst"), "OK")
+        check("SMOVE same key under watch", c.cmd("SMOVE", "mdst", "mdst", "c"), 1)
+        check("MULTI smove same key watch", c.cmd("MULTI"), "OK")
+        check("MULTI smove same key SET queued", c.cmd("SET", "wsmove", "v2"), "QUEUED")
+        check("EXEC smove same key watch runs", c.cmd("EXEC"), ["OK"])
+        # A real move into the destination invalidates a WATCH on
+        # it (and empties mnew, deleting it).
+        check("WATCH smove dest change", c.cmd("WATCH", "mdst"), "OK")
+        check("SMOVE into watched dest", c.cmd("SMOVE", "mnew", "mdst", "b"), 1)
+        check("MULTI smove dest change watch", c.cmd("MULTI"), "OK")
+        check("MULTI smove dest change SET queued", c.cmd("SET", "wsmove", "v3"), "QUEUED")
+        check("EXEC smove dest change watch aborts", c.cmd("EXEC"), None)
+        check("wsmove unchanged after smove abort", c.cmd("GET", "wsmove"), "v2")
+        # Moving a member the destination already holds leaves the
+        # destination untouched, so a WATCH on it alone survives.
+        check("SADD msrc dup member", c.cmd("SADD", "msrc", "c"), 1)
+        check("WATCH smove dest dup", c.cmd("WATCH", "mdst"), "OK")
+        check("SMOVE dup into watched dest", c.cmd("SMOVE", "msrc", "mdst", "c"), 1)
+        check("MULTI smove dest dup watch", c.cmd("MULTI"), "OK")
+        check("MULTI smove dest dup SET queued", c.cmd("SET", "wsmove", "v3"), "QUEUED")
+        check("EXEC smove dest dup watch runs", c.cmd("EXEC"), ["OK"])
+        # A real move out of the source invalidates a WATCH on it,
+        # including when the move empties and deletes it.
+        check("WATCH smove source change", c.cmd("WATCH", "msrc"), "OK")
+        check("SMOVE out of watched source", c.cmd("SMOVE", "msrc", "mdst", "y"), 1)
+        check("MULTI smove source change watch", c.cmd("MULTI"), "OK")
+        check("MULTI smove source change SET queued",
+              c.cmd("SET", "wsmove", "v4"), "QUEUED")
+        check("EXEC smove source change watch aborts", c.cmd("EXEC"), None)
+        check("wsmove unchanged after source abort", c.cmd("GET", "wsmove"), "v3")
+        check("SMOVE cleanup", c.cmd("DEL", "msrc", "mdst", "mnew", "wsmove"), 2)
         check("SMEMBERS", sorted(c.cmd("SMEMBERS", "myset")), ["a", "b", "c", "d"])
         check("SREM", c.cmd("SREM", "myset", "a", "zzz"), 1)
         check("SCARD after SREM", c.cmd("SCARD", "myset"), 3)
@@ -5458,7 +5550,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.107.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.108.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

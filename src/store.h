@@ -475,6 +475,18 @@ long long store_sadd(Store *s, const char *key, const char *member);
    -1 = key holds a string or list. Removing the last member deletes
    the key, as in Redis. */
 long long store_srem(Store *s, const char *key, const char *member);
+/* Move one member from source to dest, as in Redis SMOVE: the
+   destination is created when missing and keeps its TTL, the source
+   keeps its TTL and is deleted when emptied. Returns 1 when the
+   member really moved (a change: both keys' versions are touched,
+   except that a destination already holding the member is left
+   untouched), 0 when the source is missing or does not hold the
+   member (the destination is not created), 2 when source and
+   destination are the same key and it holds the member (the reply
+   is still 1, but nothing changed), -1 = wrong type on either key,
+   -2 = out of memory (the source is left untouched). */
+int store_smove(Store *s, const char *source, const char *dest,
+                const char *member);
 /* 1 = member present, 0 = absent or key missing, -1 = wrong type. */
 int store_sismember(Store *s, const char *key, const char *member);
 /* Number of members: 0 when missing, -1 when the key holds a string
