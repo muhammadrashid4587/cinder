@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.119.0"
+#define CINDER_VERSION "0.120.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -6691,19 +6691,27 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         free(scores);
         return 0;
     }
-    if (strcasecmp(cmd, "ZRANGEBYLEX") == 0) {
+    if (strcasecmp(cmd, "ZRANGEBYLEX") == 0 ||
+        strcasecmp(cmd, "ZREVRANGEBYLEX") == 0) {
+        /* ZREVRANGEBYLEX is the deprecated max-first spelling of
+           ZRANGEBYLEX ... REV, as in Redis: it always returns
+           reverse member order and takes no REV token of its own.
+           Bounds are otherwise the same. */
+        int reverse_cmd = strcasecmp(cmd, "ZREVRANGEBYLEX") == 0;
         if (argc < 4)
-            return dbuf_error(reply, "wrong number of arguments for 'zrangebylex' command"), 0;
-        /* Bounds are min first, or max first with REV, as in Redis:
-           "-" is -inf (min only), "+" is +inf (max only), "[x" is
-           inclusive and "(x" exclusive. A bare member or the wrong
-           infinity is a syntax error. REV may come before or after
-           LIMIT, so scan for it first — a LIMIT argument that
-           happens to read "REV" still fails LIMIT parsing below,
-           so the reply stays a syntax error either way. */
-        int rev = 0;
-        for (int i = 4; i < argc; i++)
-            if (strcasecmp(argv[i], "REV") == 0) rev = 1;
+            return dbuf_error(reply, reverse_cmd ? "wrong number of arguments for 'zrevrangebylex' command" : "wrong number of arguments for 'zrangebylex' command"), 0;
+        /* Bounds are min first, or max first with REV (and always
+           max first for ZREVRANGEBYLEX), as in Redis: "-" is -inf
+           (min only), "+" is +inf (max only), "[x" is inclusive
+           and "(x" exclusive. A bare member or the wrong infinity
+           is a syntax error. REV may come before or after LIMIT,
+           so scan for it first — a LIMIT argument that happens to
+           read "REV" still fails LIMIT parsing below, so the reply
+           stays a syntax error either way. */
+        int rev = reverse_cmd;
+        if (!reverse_cmd)
+            for (int i = 4; i < argc; i++)
+                if (strcasecmp(argv[i], "REV") == 0) rev = 1;
         const char *lo = rev ? argv[3] : argv[2];
         const char *hi = rev ? argv[2] : argv[3];
         const char *lo_bound = NULL, *hi_bound = NULL;
@@ -6718,7 +6726,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         long long offset = 0, count = -1;
         for (int i = 4; i < argc; i++) {
             if (strcasecmp(argv[i], "REV") == 0) {
-                if (seen_rev)
+                if (reverse_cmd || seen_rev)
                     return dbuf_error(reply, "syntax error"), 0;
                 seen_rev = 1;
             } else if (strcasecmp(argv[i], "LIMIT") == 0) {
@@ -7182,7 +7190,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "XADD", "XTRIM", "XRANGE", "XREVRANGE", "XLEN", "XREAD",
             "XGROUP", "XREADGROUP", "XACK", "XDEL", "XPENDING", "XCLAIM", "XAUTOCLAIM", "XINFO",
             "ZADD", "ZSCORE", "ZMSCORE", "ZDIFF", "ZUNION", "ZINTER", "ZINTERCARD", "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE", "ZCARD", "ZRANGE", "ZREVRANGE", "ZRANGEBYSCORE",
-            "ZREVRANGEBYSCORE", "ZRANGEBYLEX", "ZLEXCOUNT", "ZCOUNT", "ZREM",
+            "ZREVRANGEBYSCORE", "ZRANGEBYLEX", "ZREVRANGEBYLEX", "ZLEXCOUNT", "ZCOUNT", "ZREM",
             "ZREMRANGEBYSCORE", "ZREMRANGEBYRANK", "ZREMRANGEBYLEX",
             "ZRANK", "ZREVRANK", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZMPOP", "BZMPOP", "BZPOPMIN", "BZPOPMAX", "ZRANDMEMBER", "ZSCAN",
             "KEYS", "SCAN", "FLUSHALL", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",

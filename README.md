@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.119.0.
+Version 0.120.0.
 
 ## Why
 
@@ -188,6 +188,7 @@ OK
 | `ZRANGEBYSCORE key min max [WITHSCORES] [LIMIT offset count]` | Members whose scores fall in `[min, max]`; bounds may be `-inf`/`+inf` or exclusive with a leading `(` (e.g. `(5`); `LIMIT` skips `offset` matches and returns at most `count` (negative `count` means all); `WITHSCORES` interleaves each score after its member |
 | `ZREVRANGEBYSCORE key max min [WITHSCORES] [LIMIT offset count]` | Same range, highest score first; bounds are `max` first, as in Redis, with the same exclusive/inf/`WITHSCORES`/`LIMIT` handling |
 | `ZRANGEBYLEX key min max [LIMIT offset count] [REV]` | Members whose names fall in `[min, max]` lexicographically, regardless of score; bounds are `-` (-inf) / `+` (+inf) or inclusive `[x` / exclusive `(x`; `REV` returns them in reverse member order with the bounds given max-first, as in Redis; `LIMIT` skips `offset` matches and returns at most `count` (negative `count` means all) |
+| `ZREVRANGEBYLEX key max min [LIMIT offset count]` | Deprecated max-first spelling of `ZRANGEBYLEX ... REV`: members whose names fall in `[min, max]` lexicographically, in reverse member order, with the same `-`/`+`/`[x`/`(x` bounds and `LIMIT` handling; no `REV` token of its own; a read, so nothing is logged or replicated |
 | `ZLEXCOUNT key min max` | Number of members whose names fall in `[min, max]` lexicographically, with the same bounds as `ZRANGEBYLEX` but no `REV` — the count does not depend on order; `0` when missing or the range is empty, including a finite min above the max |
 | `ZCOUNT key min max` | Number of members whose scores fall in `[min, max]`, with the same bounds as `ZRANGEBYSCORE` (`-inf`/`+inf`, or a leading `(` for an exclusive endpoint); `0` when missing or the range is empty, including a finite min above the max; a read, so nothing is logged or replicated |
 | `ZREM key member [member ...]` | Remove members; returns number removed (the key is deleted when the last member is removed) |
@@ -2846,3 +2847,28 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       other families — `ZREVRANGEBYLEX` (sorted set),
       `HRANDFIELD` and the deprecated `HMSET` (hash), and
       `FLUSHDB` / `RANDOMKEY` (generic) are still missing.
+
+- [x] `ZREVRANGEBYLEX` (0.120.0): the sorted-set audit's next
+      missing ordinary command, and the deprecated max-first
+      spelling of `ZRANGEBYLEX ... REV`.
+      `ZREVRANGEBYLEX key max min [LIMIT offset count]` answers
+      the members whose names fall in `[min, max]`
+      lexicographically, in reverse member order regardless of
+      score, with the same bounds as `ZRANGEBYLEX` — `+` (+inf,
+      max only), `-` (-inf, min only), inclusive `[x`, exclusive
+      `(x` — and the same `LIMIT` handling (skip `offset` of the
+      reversed matches, return at most `count`, negative `count`
+      means all); an empty array for a missing key, an empty
+      slice, or a finite max below the min, and `WRONGTYPE` on a
+      non-sorted-set key, as in Redis. It takes no `REV` token of
+      its own (one is a syntax error, as is `WITHSCORES`), and a
+      bare member or the wrong infinity is a syntax error before
+      the key is looked at. It shares the `ZRANGEBYLEX` handler
+      and `store_zrangebylex` with the reverse flag forced on, so
+      there is no second range implementation to drift. A read,
+      so nothing is AOF-logged or replicated, and it is safe to
+      run on a replica; inside `MULTI` it queues and runs at
+      `EXEC`, as in Redis. `COMMAND` lists it. Next: keep
+      auditing the other families — `HRANDFIELD` and the
+      deprecated `HMSET` (hash), and `FLUSHDB` / `RANDOMKEY`
+      (generic) are still missing.

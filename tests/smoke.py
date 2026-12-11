@@ -3359,6 +3359,71 @@ def main():
               ("error", "ERR syntax error"))
         check("ZRANGEBYLEX wrongtype", c.cmd("ZRANGEBYLEX", "after", "-", "+"),
               wrongtype)
+        # ZREVRANGEBYLEX: deprecated max-first spelling of
+        # ZRANGEBYLEX ... REV, same myzset (a, b, c, d by member).
+        check("ZREVRANGEBYLEX all", c.cmd("ZREVRANGEBYLEX", "myzset", "+", "-"),
+              ["d", "c", "b", "a"])
+        check("ZREVRANGEBYLEX slice",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "[c", "[a"), ["c", "b", "a"])
+        check("ZREVRANGEBYLEX excl max",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "(c", "[a"), ["b", "a"])
+        check("ZREVRANGEBYLEX excl min",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "[d", "(a"), ["d", "c", "b"])
+        check("ZREVRANGEBYLEX excl both",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "(d", "(a"), ["c", "b"])
+        check("ZREVRANGEBYLEX from end",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "+", "[c"), ["d", "c"])
+        check("ZREVRANGEBYLEX to start",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "[b", "-"), ["b", "a"])
+        check("ZREVRANGEBYLEX limit",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "+", "-", "LIMIT", "1", "2"),
+              ["c", "b"])
+        check("ZREVRANGEBYLEX limit all",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "+", "-", "LIMIT", "0", "-1"),
+              ["d", "c", "b", "a"])
+        check("ZREVRANGEBYLEX limit past end",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "+", "-", "LIMIT", "10", "5"), [])
+        check("ZREVRANGEBYLEX max below min",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "[a", "[d"), [])
+        check("ZREVRANGEBYLEX empty slice",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "[z", "[x"), [])
+        check("ZREVRANGEBYLEX missing",
+              c.cmd("ZREVRANGEBYLEX", "ghostzset", "+", "-"), [])
+        check("ZREVRANGEBYLEX wrong args",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "[c"),
+              ("error", "ERR wrong number of arguments for 'zrevrangebylex' command"))
+        check("ZREVRANGEBYLEX bare bound",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "c", "[a"),
+              ("error", "ERR syntax error"))
+        check("ZREVRANGEBYLEX minus as max",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "-", "[a"),
+              ("error", "ERR syntax error"))
+        check("ZREVRANGEBYLEX plus as min",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "[c", "+"),
+              ("error", "ERR syntax error"))
+        check("ZREVRANGEBYLEX empty bracket",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "[", "-"),
+              ("error", "ERR syntax error"))
+        check("ZREVRANGEBYLEX rev token rejected",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "+", "-", "REV"),
+              ("error", "ERR syntax error"))
+        check("ZREVRANGEBYLEX bad option",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "+", "-", "WITHSCORES"),
+              ("error", "ERR syntax error"))
+        check("ZREVRANGEBYLEX limit missing count",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "+", "-", "LIMIT", "1"),
+              ("error", "ERR syntax error"))
+        check("ZREVRANGEBYLEX limit negative offset",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "+", "-", "LIMIT", "-1", "5"),
+              ("error", "ERR syntax error"))
+        check("ZREVRANGEBYLEX duplicate limit",
+              c.cmd("ZREVRANGEBYLEX", "myzset", "+", "-", "LIMIT", "0", "1",
+                    "LIMIT", "0", "1"),
+              ("error", "ERR syntax error"))
+        check("ZREVRANGEBYLEX wrongtype",
+              c.cmd("ZREVRANGEBYLEX", "after", "+", "-"), wrongtype)
+        check("COMMAND lists ZREVRANGEBYLEX",
+              "ZREVRANGEBYLEX" in c.cmd("COMMAND"), True)
         # Lexicographic counts. Same myzset (a, b, c, d), same
         # bounds as ZRANGEBYLEX, but a count instead of the members.
         check("ZLEXCOUNT all", c.cmd("ZLEXCOUNT", "myzset", "-", "+"), 4)
@@ -6421,7 +6486,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.119.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.120.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
