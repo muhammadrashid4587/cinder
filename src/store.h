@@ -723,6 +723,15 @@ int store_zrangebyscore(Store *s, const char *key, double min, int min_excl,
                         long long count, int reverse,
                         char ***members_out, double **scores_out,
                         size_t *n_out);
+/* Count the members whose scores fall in [min, max], with an
+   endpoint excluded when its flag is set, as in
+   store_zrangebyscore. Returns the count (0 for a missing key or
+   an empty range, including min > max), -1 = wrong type. The skip
+   list finds the first match in O(log n) and only the matching
+   slice is walked at level 0; nothing is allocated, so it cannot
+   run out of memory. */
+long long store_zcount(Store *s, const char *key, double min, int min_excl,
+                       double max, int max_excl);
 /* Members whose names fall in [min, max] lexicographically, in
    member order, or reverse member order when reverse is set. A NULL
    min means -inf, a NULL max means +inf; an endpoint is excluded

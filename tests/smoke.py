@@ -3387,6 +3387,30 @@ def main():
         check("ZLEXCOUNT wrongtype", c.cmd("ZLEXCOUNT", "after", "-", "+"),
               wrongtype)
         check("COMMAND lists ZLEXCOUNT", "ZLEXCOUNT" in c.cmd("COMMAND"), True)
+        # Counts by score. Same myzset (c=0.5, d=1.5, a=5, b=5),
+        # same bounds as ZRANGEBYSCORE, but a count instead of
+        # the members.
+        check("ZCOUNT all", c.cmd("ZCOUNT", "myzset", "-inf", "+inf"), 4)
+        check("ZCOUNT slice", c.cmd("ZCOUNT", "myzset", "1", "5"), 3)
+        check("ZCOUNT excl min", c.cmd("ZCOUNT", "myzset", "(1.5", "5"), 2)
+        check("ZCOUNT excl max", c.cmd("ZCOUNT", "myzset", "0", "(5"), 2)
+        check("ZCOUNT excl both", c.cmd("ZCOUNT", "myzset", "(0.5", "(5"), 1)
+        check("ZCOUNT equal bounds", c.cmd("ZCOUNT", "myzset", "5", "5"), 2)
+        check("ZCOUNT equal excl min", c.cmd("ZCOUNT", "myzset", "(5", "5"), 0)
+        check("ZCOUNT equal excl max", c.cmd("ZCOUNT", "myzset", "5", "(5"), 0)
+        check("ZCOUNT min above max", c.cmd("ZCOUNT", "myzset", "10", "0"), 0)
+        check("ZCOUNT empty slice", c.cmd("ZCOUNT", "myzset", "2", "3"), 0)
+        check("ZCOUNT missing", c.cmd("ZCOUNT", "ghostzset", "-inf", "+inf"), 0)
+        check("ZCOUNT wrong args", c.cmd("ZCOUNT", "myzset", "0"),
+              ("error", "ERR wrong number of arguments for 'zcount' command"))
+        check("ZCOUNT bad bound", c.cmd("ZCOUNT", "myzset", "xx", "10"),
+              ("error", "ERR value is not a valid float"))
+        check("ZCOUNT bad bound paren", c.cmd("ZCOUNT", "myzset", "(", "10"),
+              ("error", "ERR value is not a valid float"))
+        check("ZCOUNT nan bound", c.cmd("ZCOUNT", "myzset", "nan", "10"),
+              ("error", "ERR value is not a valid float"))
+        check("ZCOUNT wrongtype", c.cmd("ZCOUNT", "after", "0", "10"), wrongtype)
+        check("COMMAND lists ZCOUNT", "ZCOUNT" in c.cmd("COMMAND"), True)
         check("COMMAND lists ZRANGEBYLEX", "ZRANGEBYLEX" in c.cmd("COMMAND"), True)
         # ZREMRANGEBYSCORE. rrzset holds a=1, b=2, c=3, d=4, e=5.
         check("ZADD rrzset", c.cmd("ZADD", "rrzset", "1", "a", "2", "b", "3", "c", "4", "d", "5", "e"), 5)
@@ -6397,7 +6421,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.118.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.119.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

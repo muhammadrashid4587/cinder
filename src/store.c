@@ -3876,6 +3876,30 @@ int store_zrangebyscore(Store *s, const char *key, double min, int min_excl,
     return 0;
 }
 
+/* Count the members whose scores fall in [min, max], with an
+   endpoint excluded when its flag is set. The skip list finds the
+   first match in O(log n) and the matching slice is walked once
+   at level 0, so members outside the range are never visited and
+   nothing is allocated. Equal bounds with either endpoint
+   exclusive match nothing: zsl_first_in_range either skips past
+   the bound or rejects the first node at it. */
+long long store_zcount(Store *s, const char *key, double min, int min_excl,
+                       double max, int max_excl) {
+    Entry *e = store_find(s, key, NULL);
+    if (!e) return 0;
+    if (e->type != ENTRY_ZSET) return -1;
+    entry_access(s, e);
+    if (min > max) return 0;
+    zslNode *node = zsl_first_in_range(e->zset->sl, min, min_excl,
+                                       max, max_excl);
+    long long n = 0;
+    for (; node; node = node->level[0].forward) {
+        if (max_excl ? node->score >= max : node->score > max) break;
+        n++;
+    }
+    return n;
+}
+
 /* qsort comparator for member-name strings. */
 static int cmp_str(const void *a, const void *b) {
     return strcmp(*(char *const *)a, *(char *const *)b);
