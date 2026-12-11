@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.103.0.
+Version 0.104.0.
 
 ## Why
 
@@ -106,6 +106,8 @@ OK
 | `SRANDMEMBER key [count]` | A random member (bulk reply, `nil` when missing), or `count` of them as an array; a positive count returns distinct members (at most the whole set), a negative count samples with replacement so members may repeat, `0` returns an empty array; a read, so nothing is logged or replicated, and it is safe to run on a replica |
 | `SPOP key [count]` | Remove and return a random member (bulk reply, `nil` when missing or empty), or `count` of them as an array; a positive count pops distinct members (at most the whole set), `0` returns an empty array and removes nothing, a negative count is an error (`value is out of range`); popping the last member deletes the key. A real pop is AOF-logged and replicated as `SREM` with the members it actually popped, as in real Redis, so a replay or a replica removes exactly those members instead of re-rolling the random choice, and it invalidates a `WATCH` on the key; a pop that removes nothing logs nothing |
 | `SCARD key` | Set size (`0` when missing) |
+| `SDIFF key [key ...]` | Members of the first set that are in none of the other sets, in the first set's insertion order; a missing key counts as an empty set; a read, so nothing is logged or replicated |
+| `SDIFFSTORE destination key [key ...]` | Store the difference of several sets at `destination` and return the number of members stored; only members of the first set that are in none of the others are stored; the destination is overwritten whatever it held and its TTL is cleared, it may be one of the inputs, and an empty result deletes it; a missing key counts as an empty set; a store that reproduces the destination exactly changes nothing, so it is not logged, not replicated, and does not invalidate a `WATCH` |
 | `PFADD key element [element ...]` | Add elements to the HyperLogLog at `key`, creating it when missing; returns `1` when a register changed, `0` when every element hashed into a register that already held at least that value; a plain string key is an error (`WRONGTYPE Key is not a valid HyperLogLog string value.`), as is any non-string key; preserves the TTL |
 | `PFCOUNT key [key ...]` | Estimate the cardinality of the union of the HyperLogLogs at `key` (or several keys, merged register-wise); a missing key counts as empty (`0` for no keys at all); a plain string or non-string key is an error, as for `PFADD` |
 | `PFMERGE destkey sourcekey [sourcekey ...]` | Merge the HyperLogLogs at `sourcekey` into `destkey` (registers merged by maximum), creating it when missing and overwriting it when it exists (its TTL is cleared); a missing source counts as empty, so merging only missing sources creates an empty HyperLogLog; sources are never modified, and the destination may itself be a source; a plain string or non-string key at either end is an error, as for `PFADD`; a merge that reproduces the destination exactly changes nothing, so it is not logged, not replicated, and does not invalidate a `WATCH` |
@@ -2399,3 +2401,26 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       argv, so a queued `SPOP` flows through the same path), and a
       pop that removes nothing logs nothing and does not invalidate a
       `WATCH`.
+- [x] `SDIFF` / `SDIFFSTORE` (0.104.0): the set difference family,
+      the plain-set counterpart to `ZDIFF` / `ZDIFFSTORE` (0.49.0 /
+      0.54.0) — the set family had no multi-set operation while the
+      sorted-set family did. `SDIFF key [key ...]` answers the
+      members of the first set that are in none of the other sets, in
+      the first set's insertion order; a missing key counts as an
+      empty set, and a non-set key is a `WRONGTYPE` error, checked
+      for every input before any set is read so a bad key errors
+      before any reply bytes are written. Each member is tested with
+      `store_sismember`, which answers `0` for a missing key, so the
+      missing-key case needs no special casing. `SDIFFSTORE
+      destination key [key ...]` stores that difference and answers
+      the number of members stored: the destination is overwritten
+      whatever it held and its TTL is cleared, it may be one of the
+      inputs since the difference is computed before the destination
+      is touched, and an empty result deletes it instead of leaving
+      an empty set. The difference itself is deterministic, so the
+      raw command is what is AOF-logged and replicated — no rewrite
+      like `SPOP` needs. Only a real change is written: a store
+      that reproduces the destination exactly (same members, order
+      aside, since sets are unordered) changes nothing, so it is not
+      logged, not replicated, and does not invalidate a `WATCH`, as
+      in `ZDIFFSTORE`.

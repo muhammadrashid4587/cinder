@@ -1120,6 +1120,73 @@ def main():
         check("SCARD after EXEC SPOP", c.cmd("SCARD", "popset3"), 1)
         cp.close()
         check("DEL popset keys", c.cmd("DEL", "popset2", "popset3", "wkey2"), 3)
+        # SDIFF. dset1 holds a, b, c; dset2 holds b, d; dset3 holds c.
+        check("SADD dset1", c.cmd("SADD", "dset1", "a", "b", "c"), 3)
+        check("SADD dset2", c.cmd("SADD", "dset2", "b", "d"), 2)
+        check("SADD dset3", c.cmd("SADD", "dset3", "c"), 1)
+        check("SDIFF one", c.cmd("SDIFF", "dset1"), ["a", "b", "c"])
+        check("SDIFF two", c.cmd("SDIFF", "dset1", "dset2"), ["a", "c"])
+        check("SDIFF three", c.cmd("SDIFF", "dset1", "dset2", "dset3"), ["a"])
+        check("SDIFF missing other", c.cmd("SDIFF", "dset1", "ghostset"), ["a", "b", "c"])
+        check("SDIFF missing first", c.cmd("SDIFF", "ghostset"), [])
+        check("SDIFF missing first two", c.cmd("SDIFF", "ghostset", "dset1"), [])
+        check("SDIFF wrongtype", c.cmd("SDIFF", "dset1", "after"), wrongtype)
+        check("SDIFF wrongtype first", c.cmd("SDIFF", "after", "dset1"), wrongtype)
+        check("SDIFF no keys", c.cmd("SDIFF"),
+              ("error", "ERR wrong number of arguments for 'sdiff' command"))
+        check("COMMAND lists SDIFF", "SDIFF" in c.cmd("COMMAND"), True)
+        # SDIFFSTORE. The difference of dset1 minus dset2 is a, c.
+        check("SDIFFSTORE one", c.cmd("SDIFFSTORE", "dfdest2", "dset1"), 3)
+        check("SDIFFSTORE one members", c.cmd("SMEMBERS", "dfdest2"), ["a", "b", "c"])
+        check("SDIFFSTORE two", c.cmd("SDIFFSTORE", "dfdest2", "dset1", "dset2"), 2)
+        check("SDIFFSTORE two members", c.cmd("SMEMBERS", "dfdest2"), ["a", "c"])
+        check("SDIFFSTORE missing other", c.cmd("SDIFFSTORE", "dfdest2", "dset1", "ghostset"), 3)
+        check("SDIFFSTORE missing other members", c.cmd("SMEMBERS", "dfdest2"),
+              ["a", "b", "c"])
+        check("SDIFFSTORE missing first", c.cmd("SDIFFSTORE", "dfdest2", "ghostset", "dset2"), 0)
+        check("SDIFFSTORE missing first dest gone", c.cmd("EXISTS", "dfdest2"), 0)
+        # Overwriting a string destination replaces it, and the
+        # destination's TTL is cleared by the overwrite.
+        check("SDIFFSTORE string dest setup", c.cmd("SET", "strdest4", "old"), "OK")
+        check("SDIFFSTORE overwrites string", c.cmd("SDIFFSTORE", "strdest4", "dset1", "dset2"), 2)
+        check("SDIFFSTORE string dest is set", c.cmd("TYPE", "strdest4"), "set")
+        check("SDIFFSTORE string dest GET wrongtype", c.cmd("GET", "strdest4"), wrongtype)
+        check("SDIFFSTORE restore diff", c.cmd("SDIFFSTORE", "dfdest2", "dset1", "dset2"), 2)
+        check("SDIFFSTORE TTL setup", c.cmd("EXPIRE", "dfdest2", "100"), 1)
+        check("SDIFFSTORE overwrites TTL", c.cmd("SDIFFSTORE", "dfdest2", "dset1"), 3)
+        check("SDIFFSTORE TTL cleared", c.cmd("TTL", "dfdest2"), -1)
+        # An empty result deletes the destination instead of leaving
+        # an empty set, and a missing destination stays missing.
+        check("SDIFFSTORE empty deletes", c.cmd("SDIFFSTORE", "dfdest2", "dset1", "dset1"), 0)
+        check("SDIFFSTORE empty dest gone", c.cmd("EXISTS", "dfdest2"), 0)
+        check("SDIFFSTORE empty missing dest", c.cmd("SDIFFSTORE", "newdest3", "ghostset"), 0)
+        check("SDIFFSTORE empty missing dest gone", c.cmd("EXISTS", "newdest3"), 0)
+        check("SDIFFSTORE wrongtype", c.cmd("SDIFFSTORE", "dfdest2", "dset1", "after"), wrongtype)
+        check("SDIFFSTORE wrong args", c.cmd("SDIFFSTORE", "dfdest2"),
+              ("error", "ERR wrong number of arguments for 'sdiffstore' command"))
+        check("COMMAND lists SDIFFSTORE", "SDIFFSTORE" in c.cmd("COMMAND"), True)
+        # A SDIFFSTORE that reproduces the destination exactly is a
+        # no-op and does not invalidate a WATCH; one that changes it
+        # does. Restore the plain difference into dfdest2 first.
+        check("SDIFFSTORE restore difference", c.cmd("SDIFFSTORE", "dfdest2", "dset1", "dset2"), 2)
+        check("WATCH sdiffstore noop", c.cmd("WATCH", "dfdest2"), "OK")
+        check("SDIFFSTORE noop", c.cmd("SDIFFSTORE", "dfdest2", "dset1", "dset2"), 2)
+        check("MULTI sdiffstore noop watch", c.cmd("MULTI"), "OK")
+        check("MULTI sdiffstore noop SET queued", c.cmd("SET", "wtestkey2", "v1"), "QUEUED")
+        check("EXEC sdiffstore noop watch runs", c.cmd("EXEC"), ["OK"])
+        check("wtestkey2 after sdiffstore noop EXEC", c.cmd("GET", "wtestkey2"), "v1")
+        check("WATCH sdiffstore change", c.cmd("WATCH", "dfdest2"), "OK")
+        check("SDIFFSTORE change", c.cmd("SDIFFSTORE", "dfdest2", "dset1"), 3)
+        check("MULTI sdiffstore change watch", c.cmd("MULTI"), "OK")
+        check("MULTI sdiffstore change SET queued", c.cmd("SET", "wtestkey2", "v2"), "QUEUED")
+        check("EXEC sdiffstore change watch aborts", c.cmd("EXEC"), None)
+        check("wtestkey2 unchanged after sdiffstore abort", c.cmd("GET", "wtestkey2"), "v1")
+        # The destination may be one of the inputs: the difference
+        # is computed before the destination is overwritten.
+        check("SDIFFSTORE dest is input", c.cmd("SDIFFSTORE", "dset1", "dset1", "dset2"), 2)
+        check("SDIFFSTORE dest is input members", c.cmd("SMEMBERS", "dset1"), ["a", "c"])
+        check("SDIFF cleanup", c.cmd("DEL", "dset1", "dset2", "dset3", "dfdest2", "strdest4",
+                                     "wtestkey2"), 6)
         check("SMEMBERS", sorted(c.cmd("SMEMBERS", "myset")), ["a", "b", "c", "d"])
         check("SREM", c.cmd("SREM", "myset", "a", "zzz"), 1)
         check("SCARD after SREM", c.cmd("SCARD", "myset"), 3)
@@ -5200,7 +5267,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.103.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.104.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
