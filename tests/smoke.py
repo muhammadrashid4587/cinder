@@ -4555,7 +4555,7 @@ def main():
               ("error", "ERR value is not an integer or out of range"))
         check("ZCARD after ZMPOP errors", c.cmd("ZCARD", "mpz3"), 1)
         check("COMMAND lists ZMPOP", "ZMPOP" in c.cmd("COMMAND"), True)
-        check("COMMAND does not list BZMPOP", "BZMPOP" in c.cmd("COMMAND"), False)
+        check("COMMAND lists BZMPOP", "BZMPOP" in c.cmd("COMMAND"), True)
         # A nil pop changes nothing and does not invalidate a WATCH;
         # a real pop (here emptying and deleting mpz3) does.
         check("WATCH zmpop nil", c.cmd("WATCH", "mpz3"), "OK")
@@ -4617,7 +4617,7 @@ def main():
               ("error", "ERR value is not an integer or out of range"))
         check("LLEN after LMPOP errors", c.cmd("LLEN", "mpl3"), 1)
         check("COMMAND lists LMPOP", "LMPOP" in c.cmd("COMMAND"), True)
-        check("COMMAND does not list BLMPOP", "BLMPOP" in c.cmd("COMMAND"), False)
+        check("COMMAND lists BLMPOP", "BLMPOP" in c.cmd("COMMAND"), True)
         check("WATCH lmpop nil", c.cmd("WATCH", "mpl3"), "OK")
         check("LMPOP nil under watch", c.cmd("LMPOP", "1", "ghostlist", "LEFT"), None)
         check("MULTI lmpop nil watch", c.cmd("MULTI"), "OK")
@@ -4631,6 +4631,121 @@ def main():
         check("EXEC lmpop real watch aborts", c.cmd("EXEC"), None)
         check("wlmpop unchanged after lmpop abort", c.cmd("GET", "wlmpop"), "v1")
         check("LMPOP cleanup", c.cmd("DEL", "wlmpop"), 1)
+        # BLMPOP/BZMPOP: blocking multi-key pop on the parked-client
+        # mechanism. Data already there answers at once, a timeout
+        # answers nil after ~the timeout, a push/ZADD from another
+        # client wakes a waiter (timeout 0 too, COUNT does not wait
+        # for the full count), earlier waiters pop first, a key
+        # turning wrong-type while parked is skipped for a later
+        # key, disconnecting while parked drops the waiter, and in
+        # MULTI it tries once at EXEC instead of blocking.
+        check("RPUSH bl1", c.cmd("RPUSH", "bl1", "a", "b"), 2)
+        check("BLMPOP immediate", c.cmd("BLMPOP", "5", "2", "ghostlist", "bl1", "LEFT", "COUNT", "2"),
+              ["bl1", ["a", "b"]])
+        t0 = time.time()
+        check("BLMPOP timeout nil", c.cmd("BLMPOP", "0.3", "1", "bl1", "LEFT"), None)
+        check("BLMPOP timeout took ~300ms", 0.25 <= time.time() - t0 < 5, True)
+        cb = Client(PORT)
+        wake = {}
+        def blocked_blmpop():
+            wake["r"] = cb.cmd("BLMPOP", "5", "2", "bl1", "bl2", "RIGHT", "COUNT", "3")
+        bt = threading.Thread(target=blocked_blmpop)
+        bt.start()
+        time.sleep(0.3)
+        check("BLMPOP wake push", c.cmd("RPUSH", "bl2", "x"), 1)
+        bt.join(timeout=6)
+        check("BLMPOP woken", bt.is_alive(), False)
+        check("BLMPOP wake result count not full", wake.get("r"), ["bl2", ["x"]])
+        check("BLMPOP blocked client alive", cb.cmd("PING"), "PONG")
+        # Two waiters on one key pop in the order they parked.
+        wake1, wake2 = {}, {}
+        def waiter(store):
+            store["r"] = Client(PORT).cmd("BLMPOP", "0", "1", "blq", "LEFT")
+        wt1 = threading.Thread(target=waiter, args=(wake1,))
+        wt1.start()
+        time.sleep(0.3)
+        wt2 = threading.Thread(target=waiter, args=(wake2,))
+        wt2.start()
+        time.sleep(0.3)
+        check("BLMPOP fifo push 1", c.cmd("RPUSH", "blq", "first"), 1)
+        wt1.join(timeout=6)
+        check("BLMPOP fifo first waiter", wake1.get("r"), ["blq", ["first"]])
+        check("BLMPOP fifo second still parked", wt2.is_alive(), True)
+        check("BLMPOP fifo push 2", c.cmd("RPUSH", "blq", "second"), 1)
+        wt2.join(timeout=6)
+        check("BLMPOP fifo second waiter", wake2.get("r"), ["blq", ["second"]])
+        # A key that turns wrong-type while parked is skipped, so a
+        # later key in the list can still release the waiter.
+        wake3 = {}
+        def blocked_wrongtype():
+            wake3["r"] = cb.cmd("BLMPOP", "5", "2", "blwt", "bl3", "LEFT")
+        bt3 = threading.Thread(target=blocked_wrongtype)
+        bt3.start()
+        time.sleep(0.3)
+        check("BLMPOP parked key becomes string", c.cmd("SET", "blwt", "s"), "OK")
+        check("BLMPOP parked later key push", c.cmd("RPUSH", "bl3", "y"), 1)
+        bt3.join(timeout=6)
+        check("BLMPOP wrongtype skipped result", wake3.get("r"), ["bl3", ["y"]])
+        check("BLMPOP wrongtype immediate",
+              c.cmd("BLMPOP", "1", "2", "after", "bl3", "LEFT"), wrongtype)
+        check("BLMPOP negative timeout", c.cmd("BLMPOP", "-1", "1", "bl3", "LEFT"),
+              ("error", "ERR timeout is negative"))
+        check("BLMPOP bad timeout", c.cmd("BLMPOP", "xx", "1", "bl3", "LEFT"),
+              ("error", "ERR timeout is not a float or out of range"))
+        check("BLMPOP bad direction", c.cmd("BLMPOP", "1", "1", "bl3", "MIDDLE"),
+              ("error", "ERR syntax error"))
+        check("BLMPOP zero count", c.cmd("BLMPOP", "1", "1", "bl3", "LEFT", "COUNT", "0"),
+              ("error", "ERR value is out of range, must be positive"))
+        check("BLMPOP zero numkeys", c.cmd("BLMPOP", "1", "0", "bl3", "LEFT"),
+              ("error", "ERR at least 1 input key is needed for 'blmpop' command"))
+        check("BLMPOP no args", c.cmd("BLMPOP"),
+              ("error", "ERR wrong number of arguments for 'blmpop' command"))
+        # In MULTI, BLMPOP tries once at EXEC: nil when empty, a pop
+        # when data is there, never a block.
+        check("MULTI blmpop", c.cmd("MULTI"), "OK")
+        check("MULTI blmpop queued", c.cmd("BLMPOP", "5", "1", "blq", "LEFT"), "QUEUED")
+        check("EXEC blmpop empty nil", c.cmd("EXEC"), [None])
+        check("RPUSH blq multi", c.cmd("RPUSH", "blq", "m"), 1)
+        check("MULTI blmpop data", c.cmd("MULTI"), "OK")
+        check("MULTI blmpop data queued", c.cmd("BLMPOP", "5", "1", "blq", "LEFT"), "QUEUED")
+        check("EXEC blmpop data pops", c.cmd("EXEC"), [["blq", ["m"]]])
+        # Disconnect while parked on timeout 0 drops the waiter; the
+        # next push stays in the list for a real pop.
+        raw = socket.create_connection(("127.0.0.1", PORT), timeout=5)
+        raw.sendall(b"*5\r\n$6\r\nBLMPOP\r\n$1\r\n0\r\n$1\r\n1\r\n$3\r\nblq\r\n$4\r\nLEFT\r\n")
+        time.sleep(0.3)
+        raw.close()
+        time.sleep(0.3)
+        check("server alive after BLMPOP disconnect", c.cmd("PING"), "PONG")
+        check("RPUSH after BLMPOP disconnect", c.cmd("RPUSH", "blq", "kept"), 1)
+        check("LMPOP kept element", c.cmd("LMPOP", "1", "blq", "LEFT"), ["blq", ["kept"]])
+        # BZMPOP mirrors BLMPOP over sorted sets.
+        check("ZADD bz1", c.cmd("ZADD", "bz1", "1", "a", "2", "b"), 2)
+        check("BZMPOP immediate", c.cmd("BZMPOP", "5", "1", "bz1", "MAX"),
+              ["bz1", [["b", "2"]]])
+        t0 = time.time()
+        check("BZMPOP timeout nil", c.cmd("BZMPOP", "0.3", "2", "bz1", "ghostzset", "MIN", "COUNT", "5"),
+              ["bz1", [["a", "1"]]])
+        check("BZMPOP timeout nil real", c.cmd("BZMPOP", "0.3", "1", "bz1", "MIN"), None)
+        check("BZMPOP timeout took ~300ms", 0.25 <= time.time() - t0 < 5, True)
+        wake4 = {}
+        def blocked_bzmpop():
+            wake4["r"] = cb.cmd("BZMPOP", "0", "1", "bz2", "MIN", "COUNT", "2")
+        bt4 = threading.Thread(target=blocked_bzmpop)
+        bt4.start()
+        time.sleep(0.3)
+        check("BZMPOP wake zadd", c.cmd("ZADD", "bz2", "7", "z"), 1)
+        bt4.join(timeout=6)
+        check("BZMPOP woken", bt4.is_alive(), False)
+        check("BZMPOP wake result", wake4.get("r"), ["bz2", [["z", "7"]]])
+        check("BZMPOP wrongtype immediate",
+              c.cmd("BZMPOP", "1", "1", "after", "MIN"), wrongtype)
+        check("BZMPOP negative timeout", c.cmd("BZMPOP", "-0.5", "1", "bz2", "MIN"),
+              ("error", "ERR timeout is negative"))
+        check("BZMPOP bad direction", c.cmd("BZMPOP", "1", "1", "bz2", "MIDDLE"),
+              ("error", "ERR syntax error"))
+        cb.close()
+        check("BLMPOP cleanup", c.cmd("DEL", "blwt"), 1)
         # ZRANDMEMBER. randzset holds x=1, y=2, z=3; the single-member
         # form is random, so the checks assert membership, not a
         # particular member, and the count forms sort before comparing.
@@ -5721,7 +5836,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.111.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.112.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

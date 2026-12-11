@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.111.0.
+Version 0.112.0.
 
 ## Why
 
@@ -97,7 +97,8 @@ OK
 | `LPUSHX key e [e ...]`, `RPUSHX key e [e ...]` | Push to head / tail only when the key already holds a list; returns the new length, `0` when the key is missing (creates nothing, logs nothing) |
 | `LTRIM key start stop` | Keep only elements from `start` to `stop` inclusive, negative indexes from the end; an empty range deletes the key; preserves the TTL |
 | `LMOVE source dest LEFT\|RIGHT LEFT\|RIGHT` | Move the head or tail element of `source` to the head or tail of `dest` (creating `dest` when missing); returns the moved element, `nil` when the source is missing or empty; emptying the source deletes it; same-key moves rotate the list; the destination keeps its TTL |
-| `LMPOP numkeys key [key ...] <LEFT \| RIGHT> [COUNT count]` | Pop `count` (default 1, must be positive) elements from the head (`LEFT`) or tail (`RIGHT`) of the first non-empty list in the key list, answering `[key, [element, ...]]`, or `nil` when every key is missing/empty; a count past the end pops the whole list and popping the last element deletes the key; keys are scanned in order, so a wrong-type key met before any non-empty list is a `WRONGTYPE` error and keys after the one popped from are never looked at. `BLMPOP` is not implemented — there is no blocking-pop infrastructure here (only stream `XREAD`/`XREADGROUP` `BLOCK` parking) — so it is an unknown command, not a non-blocking alias |
+| `LMPOP numkeys key [key ...] <LEFT \| RIGHT> [COUNT count]` | Pop `count` (default 1, must be positive) elements from the head (`LEFT`) or tail (`RIGHT`) of the first non-empty list in the key list, answering `[key, [element, ...]]`, or `nil` when every key is missing/empty; a count past the end pops the whole list and popping the last element deletes the key; keys are scanned in order, so a wrong-type key met before any non-empty list is a `WRONGTYPE` error and keys after the one popped from are never looked at. |
+| `BLMPOP timeout numkeys key [key ...] <LEFT \| RIGHT> [COUNT count]` | Blocking `LMPOP`: pops at once when a key can pop, otherwise parks the client until a push makes a key poppable or `timeout` seconds (a double; `0` waits forever) pass, answering a nil array on timeout; `COUNT` pops up to that many of what is there at wake time, it does not wait for the full count; a wrong-type key errors at once, and one that turns wrong-type while parked is skipped so a later key can still release the waiter; inside `MULTI` it tries once at `EXEC` instead of blocking |
 | `SADD key member [member ...]` | Add to set; returns number added (duplicates ignored); creates the set |
 | `SREM key member [member ...]` | Remove from set; returns number removed; emptying the set deletes the key |
 | `SMEMBERS key` | All members (insertion order) |
@@ -189,7 +190,8 @@ OK
 | `ZREVRANK key member` | 0-based rank of a member, highest score first (`nil` when missing) |
 | `ZINCRBY key increment member` | Add to a member's score (creating member and key when missing); returns the new score |
 | `ZPOPMIN key [count]`, `ZPOPMAX key [count]` | Remove and return the lowest- / highest-scoring member(s) with their scores, flat `[member, score, ...]`; `count` defaults to 1 and must be positive, a count past the end pops the whole set, an empty array when missing, and popping the last member deletes the key |
-| `ZMPOP numkeys key [key ...] <MIN \| MAX> [COUNT count]` | Pop `count` (default 1, must be positive) lowest- (`MIN`) or highest-scoring (`MAX`) members from the first non-empty sorted set in the key list, answering `[key, [[member, score], ...]]` with nested pairs (unlike `ZPOPMIN`'s flat array), or `nil` when every key is missing/empty; a count past the end pops the whole set and popping the last member deletes the key; keys are scanned in order, so a wrong-type key met before any non-empty set is a `WRONGTYPE` error and keys after the one popped from are never looked at. `BZMPOP` is not implemented — there is no blocking-pop infrastructure here (only stream `XREAD`/`XREADGROUP` `BLOCK` parking) — so it is an unknown command, not a non-blocking alias |
+| `ZMPOP numkeys key [key ...] <MIN \| MAX> [COUNT count]` | Pop `count` (default 1, must be positive) lowest- (`MIN`) or highest-scoring (`MAX`) members from the first non-empty sorted set in the key list, answering `[key, [[member, score], ...]]` with nested pairs (unlike `ZPOPMIN`'s flat array), or `nil` when every key is missing/empty; a count past the end pops the whole set and popping the last member deletes the key; keys are scanned in order, so a wrong-type key met before any non-empty set is a `WRONGTYPE` error and keys after the one popped from are never looked at. |
+| `BZMPOP timeout numkeys key [key ...] <MIN \| MAX> [COUNT count]` | Blocking `ZMPOP`, with the same parking, timeout, `COUNT`, wrong-type, and `MULTI` behaviour as `BLMPOP` |
 | `ZRANDMEMBER key [count [WITHSCORES]]` | A random member (bulk reply, `nil` when missing), or `count` of them as an array; a positive count returns distinct members (at most the whole set), a negative count samples with replacement so members may repeat, `0` returns an empty array, and `WITHSCORES` interleaves each score after its member |
 | `ZSCAN key cursor [MATCH pattern] [COUNT n] [WITHSCORES]` | Cursor-based iteration over a sorted set's members, in (score, member) order: start at cursor `0`, repeat with the returned cursor until it comes back `0`; each call returns the next cursor and an array of matching members; `MATCH` filters member names with the same glob as `KEYS`, `COUNT` (default 10) is a hint for how many matching members to return per call, `WITHSCORES` interleaves each score after its member |
 | `KEYS pattern` | Glob match (`*` and `?`) |
@@ -2601,3 +2603,35 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       Next: `BLMPOP`/`BZMPOP` on a real parked-client mechanism
       (generalizing the `XREAD` parking), or audit the remaining
       Redis list commands for the next gap.
+- [x] `BLMPOP` / `BZMPOP` (0.112.0): blocking multi-key pop, as
+      in Redis 7.0 — `BLMPOP timeout numkeys key ... <LEFT|RIGHT>
+      [COUNT count]` and `BZMPOP timeout numkeys key ... <MIN|MAX>
+      [COUNT count]`, retiring the 0.110.0/0.111.0 limitation.
+      The `XREAD` `BLOCK` parking generalizes: a parsed
+      `MpopBlock` parks on the client (EPOLLIN dropped,
+      EPOLLRDHUP kept, so a disconnect drops the waiter), and
+      the loop re-checks parked clients every iteration in
+      client order, so earlier waiters pop first and a wake-up
+      costs at most one iteration after the push/ZADD. `timeout`
+      is seconds as a double (`0` waits forever, negative is
+      `timeout is negative`); a timeout answers a nil array and
+      changes nothing. Data already there pops at once, `COUNT`
+      does not wait for the full count, and a wrong-type key
+      errors at once — but one that turns wrong-type while
+      parked is skipped on re-check, so a later key can still
+      release the waiter instead of erroring it. `LMPOP`/`ZMPOP`
+      and the blocking forms now share one parse/try helper
+      (`mpop_parse`/`mpop_try`). A real pop is AOF-logged and
+      replicated rewritten as the plain `LMPOP`/`ZMPOP` it
+      performed (verified in the AOF: no `BLMPOP` record), so
+      replay and replicas never park; inside `MULTI` the
+      blocking form tries once at `EXEC` and answers nil when
+      empty, as in Redis. Limitations: waiters are re-checked
+      by polling each loop iteration rather than signalled per
+      key (at most one iteration / 100 ms epoll timeout of
+      wake latency), waiter order is client-array order, which
+      compaction on disconnect can perturb, and there is still
+      no single-key `BLPOP`/`BRPOP`/`BZPOPMIN`/`BZPOPMAX` — the
+      parked mechanism now exists to build them on. Next: those
+      single-key blocking pops, or audit the remaining Redis
+      list/zset commands for the next gap.

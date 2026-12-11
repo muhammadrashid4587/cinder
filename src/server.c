@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.111.0"
+#define CINDER_VERSION "0.112.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -878,6 +878,231 @@ static unsigned long long propagate_command(char **argv, int argc,
         free(buf.data);
     }
     return seq;
+}
+
+
+/* ---------- multi-key pop: LMPOP/ZMPOP and BLMPOP/BZMPOP ----------
+ * One parsed request shared by the non-blocking commands and the
+ * blocking ones. BLMPOP timeout numkeys key ... <LEFT|RIGHT>
+ * [COUNT count] and BZMPOP timeout numkeys key ... <MIN|MAX>
+ * [COUNT count] park the client (MpopBlock on the Client, below)
+ * when no key can pop yet, generalizing the XREAD BLOCK parking:
+ * the loop re-checks parked clients every iteration, so a push or
+ * ZADD from another client releases the first parked client that
+ * can pop, in client order. timeout is in seconds (a double, as
+ * in Redis); 0 waits forever, and a timeout answers a nil array.
+ * A real pop is AOF-logged and replicated rewritten as the plain
+ * LMPOP/ZMPOP it performed (mpop_rewrite_argv), never as the
+ * blocking form, so replay and replicas pop deterministically
+ * instead of parking. */
+typedef struct {
+    int is_zset;         /* 0 = list (BLMPOP/LMPOP), 1 = zset */
+    char **keys;         /* owned copies, in scan order */
+    long long numkeys;
+    int dir;             /* list: 1 = LEFT, 0 = RIGHT;
+                            zset: 1 = MAX, 0 = MIN */
+    long long count;     /* max elements to pop, >= 1 */
+    long long deadline_ms; /* blocking only: -1 = wait forever */
+} MpopBlock;
+
+static void mpop_block_free(MpopBlock *b) {
+    if (!b) return;
+    if (b->keys) {
+        for (long long i = 0; i < b->numkeys; i++) free(b->keys[i]);
+    }
+    free(b->keys);
+    b->keys = NULL;
+    b->numkeys = 0;
+}
+
+/* Parse an LMPOP/ZMPOP (blocking=0) or BLMPOP/BZMPOP (blocking=1)
+   argv into *b (keys allocated; caller frees with mpop_block_free).
+   On error the reply is filled and -1 returned. */
+static int mpop_parse(char **argv, int argc, int blocking,
+                      MpopBlock *b, Dbuf *reply) {
+    memset(b, 0, sizeof(*b));
+    b->count = 1;
+    b->deadline_ms = -1;
+    b->is_zset = strcasecmp(argv[0], "ZMPOP") == 0 ||
+                 strcasecmp(argv[0], "BZMPOP") == 0;
+    const char *name = b->is_zset ? (blocking ? "bzmpop" : "zmpop")
+                                  : (blocking ? "blmpop" : "lmpop");
+    int i = 1;
+    double timeout = 0;
+    if (blocking) {
+        if (argc < 5)
+            return dbuf_putf(reply,
+                "-ERR wrong number of arguments for '%s' command\r\n", name), -1;
+        if (!parse_double(argv[i], &timeout) || isinf(timeout))
+            return dbuf_error(reply, "timeout is not a float or out of range"), -1;
+        if (timeout < 0)
+            return dbuf_error(reply, "timeout is negative"), -1;
+        i++;
+    } else if (argc < 4) {
+        return dbuf_putf(reply,
+            "-ERR wrong number of arguments for '%s' command\r\n", name), -1;
+    }
+    if (!parse_ll(argv[i], &b->numkeys) || b->numkeys < 1)
+        return dbuf_putf(reply,
+            "-ERR at least 1 input key is needed for '%s' command\r\n", name), -1;
+    i++;
+    /* Keys occupy argv[i .. i+numkeys-1], then the direction. The
+       numkeys bound also keeps the index arithmetic in int range. */
+    if (b->numkeys > argc || argc < i + b->numkeys + 1)
+        return dbuf_putf(reply,
+            "-ERR wrong number of arguments for '%s' command\r\n", name), -1;
+    int where = (int)(i + b->numkeys);
+    if (b->is_zset) {
+        if (strcasecmp(argv[where], "MIN") == 0) b->dir = 0;
+        else if (strcasecmp(argv[where], "MAX") == 0) b->dir = 1;
+        else return dbuf_error(reply, "syntax error"), -1;
+    } else {
+        if (strcasecmp(argv[where], "LEFT") == 0) b->dir = 1;
+        else if (strcasecmp(argv[where], "RIGHT") == 0) b->dir = 0;
+        else return dbuf_error(reply, "syntax error"), -1;
+    }
+    if (argc == where + 3) {
+        if (strcasecmp(argv[where + 1], "COUNT") != 0)
+            return dbuf_error(reply, "syntax error"), -1;
+        if (!parse_ll(argv[where + 2], &b->count))
+            return dbuf_error(reply, "value is not an integer or out of range"), -1;
+        if (b->count < 1)
+            return dbuf_error(reply, "value is out of range, must be positive"), -1;
+    } else if (argc != where + 1) {
+        return dbuf_error(reply, "syntax error"), -1;
+    }
+    b->keys = calloc((size_t)b->numkeys, sizeof(char *));
+    if (!b->keys) return dbuf_error(reply, "out of memory"), -1;
+    for (long long k = 0; k < b->numkeys; k++) {
+        b->keys[k] = strdup(argv[i + k]);
+        if (!b->keys[k]) {
+            mpop_block_free(b);
+            return dbuf_error(reply, "out of memory"), -1;
+        }
+    }
+    if (blocking && timeout > 0) {
+        long long now = now_ms();
+        double ms = timeout * 1000.0;
+        b->deadline_ms = ms > 4.0e18 ? LLONG_MAX
+                                      : now + (long long)(ms + 0.999);
+    }
+    return 0;
+}
+
+/* Try to pop once for a parsed request, scanning keys in order as
+   in Redis: a missing/empty key is skipped, a wrong-type key met
+   before any poppable key is an error that pops nothing, and keys
+   after the one popped from are never looked at. Returns 1 when
+   elements popped (reply holds [key, [...]]), 0 when nothing can
+   pop yet (reply untouched), -1 wrong type, -2 out of memory.
+   With skip_wrongtype (the parked re-check) a key that turned into
+   another type while the client waited is skipped instead of
+   erroring the waiter, so a later key can still release it; the
+   waiter then simply times out if nothing ever pops. */
+static int mpop_try(const MpopBlock *b, int skip_wrongtype, Dbuf *reply) {
+    int want_type = b->is_zset ? 5 : 2;
+    for (long long k = 0; k < b->numkeys; k++) {
+        const char *key = b->keys[k];
+        int t = store_type(g_store, key);
+        if (t != 0 && t != want_type) {
+            if (skip_wrongtype) continue;
+            return -1;
+        }
+        if (t == 0) continue;
+        if (b->is_zset) {
+            char **members = NULL;
+            double *scores = NULL;
+            size_t n = 0;
+            int rc = store_zpop(g_store, key, b->count, b->dir,
+                                &members, &scores, &n);
+            if (rc == -1) return skip_wrongtype ? 0 : -1;
+            if (rc == -2) return -2;
+            if (n == 0) {
+                free(members);
+                free(scores);
+                continue;
+            }
+            dbuf_array_header(reply, 2);
+            dbuf_bulk(reply, key, strlen(key));
+            dbuf_array_header(reply, (long long)n);
+            for (size_t i = 0; i < n; i++) {
+                dbuf_array_header(reply, 2);
+                dbuf_bulk(reply, members[i], strlen(members[i]));
+                char buf[32];
+                format_score(buf, sizeof(buf), scores[i]);
+                dbuf_bulk(reply, buf, strlen(buf));
+                free(members[i]);
+            }
+            free(members);
+            free(scores);
+            return 1;
+        }
+        long long len = store_llen(g_store, key);
+        if (len <= 0) continue;
+        size_t n = (size_t)(b->count < len ? b->count : len);
+        char **elems = malloc(n * sizeof(char *));
+        if (!elems) return -2;
+        size_t got = 0;
+        for (size_t i = 0; i < n; i++) {
+            int wrongtype = 0;
+            char *el = b->dir ? store_lpop(g_store, key, &wrongtype)
+                              : store_rpop(g_store, key, &wrongtype);
+            if (!el) break;
+            elems[got++] = el;
+        }
+        if (got == 0) {
+            free(elems);
+            continue;
+        }
+        dbuf_array_header(reply, 2);
+        dbuf_bulk(reply, key, strlen(key));
+        dbuf_array_header(reply, (long long)got);
+        for (size_t i = 0; i < got; i++) {
+            dbuf_bulk(reply, elems[i], strlen(elems[i]));
+            free(elems[i]);
+        }
+        free(elems);
+        return 1;
+    }
+    return 0;
+}
+
+/* The plain LMPOP/ZMPOP argv a real (possibly blocking) pop is
+   logged and replicated as. Owned by the caller; NULL on OOM. */
+static char **mpop_rewrite_argv(const MpopBlock *b, int *argc_out) {
+    int argc = (int)(b->numkeys + 5); /* cmd numkeys keys dir COUNT n */
+    char **argv = calloc((size_t)argc, sizeof(char *));
+    if (!argv) return NULL;
+    char numbuf[32], countbuf[32];
+    snprintf(numbuf, sizeof(numbuf), "%lld", b->numkeys);
+    snprintf(countbuf, sizeof(countbuf), "%lld", b->count);
+    const char *fixed[] = {b->is_zset ? "ZMPOP" : "LMPOP", numbuf};
+    int at = 0, oom = 0;
+    for (int i = 0; i < 2; i++) {
+        argv[at] = strdup(fixed[i]);
+        if (!argv[at]) oom = 1;
+        at++;
+    }
+    for (long long k = 0; k < b->numkeys; k++) {
+        argv[at] = strdup(b->keys[k]);
+        if (!argv[at]) oom = 1;
+        at++;
+    }
+    const char *tail[] = {b->is_zset ? (b->dir ? "MAX" : "MIN")
+                                     : (b->dir ? "LEFT" : "RIGHT"),
+                          "COUNT", countbuf};
+    for (int i = 0; i < 3; i++) {
+        argv[at] = strdup(tail[i]);
+        if (!argv[at]) oom = 1;
+        at++;
+    }
+    if (oom) {
+        for (int i = 0; i < argc; i++) free(argv[i]);
+        free(argv);
+        return NULL;
+    }
+    *argc_out = argc;
+    return argv;
 }
 
 /* Collect the union of the sets at argv[first..argc-1] into a
@@ -1791,87 +2016,34 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         free(el);
         return 1;
     }
-    if (strcasecmp(cmd, "LMPOP") == 0) {
-        /* LMPOP numkeys key [key ...] <LEFT|RIGHT> [COUNT count], as
-           in Redis 7.0: pop from the first non-empty list in the
-           list, the list counterpart to ZMPOP. BLMPOP is not
-           implemented: there is no blocking-pop infrastructure here
-           to park on (only XREAD/XREADGROUP BLOCK parking, which is
-           stream-specific), so it stays an unknown command rather
-           than a fake non-blocking alias. */
-        if (argc < 4)
-            return dbuf_error(reply, "wrong number of arguments for 'lmpop' command"), 0;
-        long long numkeys;
-        if (!parse_ll(argv[1], &numkeys) || numkeys < 1)
-            return dbuf_error(reply, "at least 1 input key is needed for 'lmpop' command"), 0;
-        if (argc < 3 + numkeys)
-            return dbuf_error(reply, "wrong number of arguments for 'lmpop' command"), 0;
-        int where = (int)(2 + numkeys); /* LEFT/RIGHT position */
-        int from_head;
-        if (strcasecmp(argv[where], "LEFT") == 0) from_head = 1;
-        else if (strcasecmp(argv[where], "RIGHT") == 0) from_head = 0;
-        else return dbuf_error(reply, "syntax error"), 0;
-        long long count = 1;
-        if (argc == where + 3) {
-            if (strcasecmp(argv[where + 1], "COUNT") != 0)
-                return dbuf_error(reply, "syntax error"), 0;
-            if (!parse_ll(argv[where + 2], &count))
-                return dbuf_error(reply, "value is not an integer or out of range"), 0;
-            if (count < 1)
-                return dbuf_error(reply, "value is out of range, must be positive"), 0;
-        } else if (argc != where + 1) {
-            return dbuf_error(reply, "syntax error"), 0;
-        }
-        /* Keys are scanned in order, as in Redis: a missing key is
-           skipped, a wrong-type key met before any non-empty list
-           is a WRONGTYPE error, and keys after the one popped from
-           are never looked at. */
-        for (long long k = 0; k < numkeys; k++) {
-            const char *key = argv[2 + k];
-            int t = store_type(g_store, key);
-            if (t != 0 && t != 2)
-                return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
-            if (t == 0) continue;
-            long long len = store_llen(g_store, key);
-            if (len <= 0) continue;
-            size_t n = (size_t)(count < len ? count : len);
-            char **elems = malloc(n * sizeof(char *));
-            if (!elems)
-                return dbuf_error(reply, "out of memory"), 0;
-            size_t got = 0;
-            for (size_t i = 0; i < n; i++) {
-                int wrongtype = 0;
-                char *el = from_head ? store_lpop(g_store, key, &wrongtype)
-                                     : store_rpop(g_store, key, &wrongtype);
-                if (!el) break;
-                elems[got++] = el;
-            }
-            if (got == 0) {
-                free(elems);
-                continue;
-            }
-            /* [key, [element, ...]], as in Redis. */
-            dbuf_array_header(reply, 2);
-            dbuf_bulk(reply, key, strlen(key));
-            dbuf_array_header(reply, (long long)got);
-            for (size_t i = 0; i < got; i++) {
-                dbuf_bulk(reply, elems[i], strlen(elems[i]));
-                free(elems[i]);
-            }
-            free(elems);
-            /* A real pop is logged and replicated as the raw
-               command, which replays identically — the first
-               non-empty key and the popped elements are determined
-               by list order, so a replica (and an AOF replay) pops
-               the same elements from the same key. No rewrite like
-               SPOP needs. Each store_lpop/store_rpop touched the
-               key's version (or tombstoned it when the last element
-               went), so a WATCH on it is invalidated. */
+    if (strcasecmp(cmd, "LMPOP") == 0 || strcasecmp(cmd, "BLMPOP") == 0) {
+        /* LMPOP numkeys key ... <LEFT|RIGHT> [COUNT count] pops
+           from the first non-empty list; BLMPOP timeout numkeys
+           ... is its blocking form. Dispatch has no client to
+           park, so a BLMPOP reaching it (queued in MULTI, AOF
+           replay, or a replication stream) tries once and answers
+           a nil array when nothing can pop, as Redis does inside
+           MULTI; the live path parks in handle_mpop instead. A
+           real pop rewrites itself as the plain LMPOP for the
+           AOF/replication, and only a real pop is logged: a nil
+           pop changes nothing and invalidates no WATCH. */
+        int blocking = strcasecmp(cmd, "BLMPOP") == 0;
+        MpopBlock b;
+        if (mpop_parse(argv, argc, blocking, &b, reply) != 0) return 0;
+        int rc = mpop_try(&b, 0, reply);
+        if (rc == 1) {
+            int rargc = 0;
+            char **rargv = mpop_rewrite_argv(&b, &rargc);
+            if (rargv) rewrite_set(rargv, rargc);
+            mpop_block_free(&b);
             return 1;
         }
-        /* Every key missing/empty: nil, and nothing changed, so
-           nothing is logged or replicated and no WATCH is
-           invalidated. */
+        mpop_block_free(&b);
+        if (rc == -1)
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        if (rc == -2)
+            return dbuf_error(reply, "out of memory"), 0;
+        if (blocking) return dbuf_null_array(reply), 0;
         return dbuf_null(reply), 0;
     }
     if (strcasecmp(cmd, "LLEN") == 0) {
@@ -6401,88 +6573,30 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
            same ones. */
         return n > 0 ? 1 : 0;
     }
-    if (strcasecmp(cmd, "ZMPOP") == 0) {
-        /* ZMPOP numkeys key [key ...] <MIN|MAX> [COUNT count], as in
-           Redis 7.0: pop from the first non-empty sorted set in the
-           list. BZMPOP is not implemented: there is no blocking-pop
-           infrastructure here to park on (only XREAD/XREADGROUP
-           BLOCK parking, which is stream-specific), so it stays an
-           unknown command rather than a fake non-blocking alias. */
-        if (argc < 4)
-            return dbuf_error(reply, "wrong number of arguments for 'zmpop' command"), 0;
-        long long numkeys;
-        if (!parse_ll(argv[1], &numkeys) || numkeys < 1)
-            return dbuf_error(reply, "at least 1 input key is needed for 'zmpop' command"), 0;
-        if (argc < 3 + numkeys)
-            return dbuf_error(reply, "wrong number of arguments for 'zmpop' command"), 0;
-        int where = (int)(2 + numkeys); /* MIN/MAX position */
-        int from_max;
-        if (strcasecmp(argv[where], "MIN") == 0) from_max = 0;
-        else if (strcasecmp(argv[where], "MAX") == 0) from_max = 1;
-        else return dbuf_error(reply, "syntax error"), 0;
-        long long count = 1;
-        if (argc == where + 3) {
-            if (strcasecmp(argv[where + 1], "COUNT") != 0)
-                return dbuf_error(reply, "syntax error"), 0;
-            if (!parse_ll(argv[where + 2], &count))
-                return dbuf_error(reply, "value is not an integer or out of range"), 0;
-            if (count < 1)
-                return dbuf_error(reply, "value is out of range, must be positive"), 0;
-        } else if (argc != where + 1) {
-            return dbuf_error(reply, "syntax error"), 0;
-        }
-        /* Keys are scanned in order, as in Redis: a missing key is
-           skipped, a wrong-type key met before any non-empty sorted
-           set is a WRONGTYPE error, and keys after the one popped
-           from are never looked at. */
-        for (long long k = 0; k < numkeys; k++) {
-            const char *key = argv[2 + k];
-            int t = store_type(g_store, key);
-            if (t != 0 && t != 5)
-                return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
-            if (t == 0) continue;
-            char **members = NULL;
-            double *scores = NULL;
-            size_t n = 0;
-            int rc = store_zpop(g_store, key, count, from_max,
-                                &members, &scores, &n);
-            if (rc == -1)
-                /* Unreachable: the type check above already ran. */
-                return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
-            if (rc == -2)
-                return dbuf_error(reply, "out of memory"), 0;
-            if (n == 0) {
-                free(members);
-                free(scores);
-                continue;
-            }
-            /* [key, [[member, score], ...]] — nested pairs, unlike
-               ZPOPMIN/ZPOPMAX's flat array, as in Redis. */
-            dbuf_array_header(reply, 2);
-            dbuf_bulk(reply, key, strlen(key));
-            dbuf_array_header(reply, (long long)n);
-            for (size_t i = 0; i < n; i++) {
-                dbuf_array_header(reply, 2);
-                dbuf_bulk(reply, members[i], strlen(members[i]));
-                char buf[32];
-                format_score(buf, sizeof(buf), scores[i]);
-                dbuf_bulk(reply, buf, strlen(buf));
-                free(members[i]);
-            }
-            free(members);
-            free(scores);
-            /* A real pop is logged and replicated as the raw
-               command, which replays identically — the first
-               non-empty key and the popped members are determined
-               by the sorted order, so a replica (and an AOF replay)
-               pops the same members from the same key. No rewrite
-               like SPOP needs. store_zpop touched the key's
-               version, so a WATCH on it is invalidated. */
+    if (strcasecmp(cmd, "ZMPOP") == 0 || strcasecmp(cmd, "BZMPOP") == 0) {
+        /* ZMPOP numkeys key ... <MIN|MAX> [COUNT count] pops from
+           the first non-empty sorted set, answering nested
+           [member, score] pairs; BZMPOP timeout numkeys ... is
+           its blocking form, with the same dispatch contract as
+           BLMPOP above: try once here, park only on the live
+           path, rewrite a real pop as the plain ZMPOP. */
+        int blocking = strcasecmp(cmd, "BZMPOP") == 0;
+        MpopBlock b;
+        if (mpop_parse(argv, argc, blocking, &b, reply) != 0) return 0;
+        int rc = mpop_try(&b, 0, reply);
+        if (rc == 1) {
+            int rargc = 0;
+            char **rargv = mpop_rewrite_argv(&b, &rargc);
+            if (rargv) rewrite_set(rargv, rargc);
+            mpop_block_free(&b);
             return 1;
         }
-        /* Every key missing/empty: nil, and nothing changed, so
-           nothing is logged or replicated and no WATCH is
-           invalidated. */
+        mpop_block_free(&b);
+        if (rc == -1)
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        if (rc == -2)
+            return dbuf_error(reply, "out of memory"), 0;
+        if (blocking) return dbuf_null_array(reply), 0;
         return dbuf_null(reply), 0;
     }
     if (strcasecmp(cmd, "ZRANDMEMBER") == 0) {
@@ -6683,7 +6797,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "DEL", "EXISTS", "TYPE", "RENAME", "RENAMENX", "COPY", "UNLINK", "OBJECT", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "INCR", "DECR",
             "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
             "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM",
-            "LMOVE", "LMPOP",
+            "LMOVE", "LMPOP", "BLMPOP",
             "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SPOP", "SCARD", "SDIFF", "SDIFFSTORE", "SINTER", "SINTERSTORE", "SINTERCARD", "SUNION", "SUNIONSTORE", "SMOVE",
             "PFADD", "PFCOUNT", "PFMERGE",
             "GEOADD", "GEODIST", "GEOPOS", "GEOHASH",
@@ -6699,7 +6813,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "ZADD", "ZSCORE", "ZMSCORE", "ZDIFF", "ZUNION", "ZINTER", "ZINTERCARD", "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE", "ZCARD", "ZRANGE", "ZREVRANGE", "ZRANGEBYSCORE",
             "ZREVRANGEBYSCORE", "ZRANGEBYLEX", "ZLEXCOUNT", "ZREM",
             "ZREMRANGEBYSCORE", "ZREMRANGEBYRANK", "ZREMRANGEBYLEX",
-            "ZRANK", "ZREVRANK", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZMPOP", "ZRANDMEMBER", "ZSCAN",
+            "ZRANK", "ZREVRANK", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZMPOP", "BZMPOP", "ZRANDMEMBER", "ZSCAN",
             "KEYS", "SCAN", "FLUSHALL", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
             "LASTSAVE",
             "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH",
@@ -6829,6 +6943,10 @@ typedef struct Client {
         an XREADGROUP BLOCK: the same deal as xread_block, plus a
         copy of the original command, which is what gets AOF-logged
         and replicated when the read finally delivers. */
+    MpopBlock *mpop_block; /* non-NULL while parked on a BLMPOP or
+        BZMPOP with nothing to pop yet: the parsed request, with an
+        absolute deadline (-1 = timeout 0, wait forever). A real
+        pop at wake time is logged rewritten as LMPOP/ZMPOP. */
     int epoll_registered; /* this fd is registered with epoll (its
         interest may currently be 0 events while blocked) */
     int is_replica;     /* primary side: this client is a replica (SYNC'd);
@@ -6996,7 +7114,8 @@ static void client_sync_interest(Client *c) {
        block would otherwise wake the loop forever. EPOLLRDHUP
        stays, so a peer that goes away while blocked is noticed and
        dropped instead of parked until its deadline. */
-    uint32_t want = (c->xread_block || c->xreadgroup_block) ? EPOLLRDHUP : EPOLLIN;
+    uint32_t want = (c->xread_block || c->xreadgroup_block ||
+                     c->mpop_block) ? EPOLLRDHUP : EPOLLIN;
     if (c->out.len > 0 || c->repl_connecting) want |= EPOLLOUT;
     if (want == c->epoll_events) return;
     struct epoll_event ev;
@@ -7029,6 +7148,11 @@ static void client_remove(size_t idx) {
         xreadgroup_block_free(g_clients[idx].xreadgroup_block);
         free(g_clients[idx].xreadgroup_block);
         g_clients[idx].xreadgroup_block = NULL;
+    }
+    if (g_clients[idx].mpop_block) {
+        mpop_block_free(g_clients[idx].mpop_block);
+        free(g_clients[idx].mpop_block);
+        g_clients[idx].mpop_block = NULL;
     }
     g_clients[idx] = g_clients[--g_nclients];
 }
@@ -8122,6 +8246,103 @@ static void handle_xreadgroup(Client *c, char **argv, int argc) {
        behind the block cannot spin the loop. */
 }
 
+/* BLMPOP/BZMPOP on a live client: parse, pop at once when a key
+   can pop (even with a timeout, as in Redis), error at once on a
+   wrong-type key, and otherwise park the client until a push/ZADD
+   makes a key poppable or the timeout passes. Timeout 0 waits
+   forever. A real pop is logged and replicated rewritten as the
+   plain LMPOP/ZMPOP, at once here and at wake time in
+   mpop_blocked_check. */
+static void handle_mpop(Client *c, char **argv, int argc) {
+    Dbuf reply = {0};
+    MpopBlock b;
+    if (mpop_parse(argv, argc, 1, &b, &reply) != 0) {
+        client_reply(c, &reply, 0);
+        free(reply.data);
+        return;
+    }
+    int rc = mpop_try(&b, 0, &reply);
+    if (rc != 0) {
+        unsigned long long aof_seq = 0;
+        if (rc == 1 && !g_replaying) {
+            int rargc = 0;
+            char **rargv = mpop_rewrite_argv(&b, &rargc);
+            if (rargv) {
+                aof_seq = propagate_command(rargv, rargc, NULL, 0);
+                for (int i = 0; i < rargc; i++) free(rargv[i]);
+                free(rargv);
+            }
+        }
+        mpop_block_free(&b);
+        if (rc == -1)
+            dbuf_error(&reply, "WRONGTYPE Operation against a key holding the wrong kind of value");
+        else if (rc == -2)
+            dbuf_error(&reply, "out of memory");
+        client_reply(c, &reply, aof_seq);
+        free(reply.data);
+        return;
+    }
+    free(reply.data);
+    MpopBlock *parked = malloc(sizeof(*parked));
+    if (!parked) {
+        mpop_block_free(&b);
+        Dbuf err = {0};
+        dbuf_error(&err, "out of memory");
+        client_reply(c, &err, 0);
+        free(err.data);
+        return;
+    }
+    *parked = b;
+    c->mpop_block = parked;
+}
+
+/* Re-check every client parked on BLMPOP/BZMPOP, in client order
+   so earlier waiters pop first: answer the ones that can pop now
+   (logging the pop rewritten as LMPOP/ZMPOP), and time out the
+   ones past their deadline with a nil array. Runs once per loop
+   iteration next to xread_blocked_check, so a wake-up costs at
+   most one iteration after the push that releases it. */
+static void mpop_blocked_check(void) {
+    long long now = now_ms();
+    for (size_t i = 0; i < g_nclients; i++) {
+        Client *c = &g_clients[i];
+        if (!c->mpop_block) continue;
+        MpopBlock *b = c->mpop_block;
+        Dbuf reply = {0};
+        int rc = mpop_try(b, 1, &reply);
+        if (rc == 0 && b->deadline_ms >= 0 && now >= b->deadline_ms) {
+            dbuf_null_array(&reply);
+            client_reply(c, &reply, 0);
+            free(reply.data);
+            mpop_block_free(b);
+            free(b);
+            c->mpop_block = NULL;
+            continue;
+        }
+        if (rc == 0) {
+            free(reply.data);
+            continue;
+        }
+        unsigned long long aof_seq = 0;
+        if (rc == 1 && !g_replaying) {
+            int rargc = 0;
+            char **rargv = mpop_rewrite_argv(b, &rargc);
+            if (rargv) {
+                aof_seq = propagate_command(rargv, rargc, NULL, 0);
+                for (int j = 0; j < rargc; j++) free(rargv[j]);
+                free(rargv);
+            }
+        }
+        if (rc == -2)
+            dbuf_error(&reply, "out of memory");
+        client_reply(c, &reply, aof_seq);
+        free(reply.data);
+        mpop_block_free(b);
+        free(b);
+        c->mpop_block = NULL;
+    }
+}
+
 /* Re-check every client parked on XREAD or XREADGROUP BLOCK:
    answer the ones with new entries, time out the ones past their
    deadline (a nil array, as in Redis), and error the ones whose key
@@ -8414,6 +8635,7 @@ int main(int argc, char **argv) {
            registered for EPOLLIN again in the same iteration and
            can send its next command without waiting out a timeout. */
         xread_blocked_check();
+        mpop_blocked_check();
         for (size_t i = 0; i < g_nclients; i++)
             client_sync_interest(&g_clients[i]);
         struct epoll_event events[128];
@@ -8454,7 +8676,8 @@ int main(int argc, char **argv) {
             if (idx == g_nclients) continue;
             Client *c = &g_clients[idx];
             if (re & (EPOLLERR | EPOLLHUP)) { c->dead = 1; continue; }
-            if ((c->xread_block || c->xreadgroup_block) && (re & EPOLLRDHUP)) {
+            if ((c->xread_block || c->xreadgroup_block || c->mpop_block) &&
+                (re & EPOLLRDHUP)) {
                 /* A client parked on XREAD or XREADGROUP BLOCK went
                    away: drop the parked request with it instead of
                    waiting out its deadline (its EPOLLIN is
@@ -8762,6 +8985,13 @@ int main(int argc, char **argv) {
                                dispatch; the non-blocking form still
                                runs through dispatch at EXEC. */
                             handle_xread(c, cargv, cargc);
+                        } else if (strcasecmp(cargv[0], "BLMPOP") == 0 ||
+                                   strcasecmp(cargv[0], "BZMPOP") == 0) {
+                            /* Blocking multi-key pop needs the
+                               client itself to park on; inside
+                               MULTI it queued above and dispatch
+                               tries once at EXEC. */
+                            handle_mpop(c, cargv, cargc);
                         } else if (strcasecmp(cargv[0], "XREADGROUP") == 0) {
                             /* XREADGROUP needs the client itself for
                                BLOCK, for the same reason; the
