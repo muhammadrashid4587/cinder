@@ -491,6 +491,16 @@ int store_smembers(Store *s, const char *key, char ***out, size_t *n_out);
    a malloc'd array of malloc'd strings; the caller frees both. */
 int store_srandmember(Store *s, const char *key, long long count,
                       char ***members_out, size_t *n_out);
+/* Remove `count` random members and return them: count == 0 removes
+   nothing, count past the end pops the whole set. Returns 0 on
+   success (out may be empty), -1 = wrong type, -2 = out of memory.
+   *out is a malloc'd array of malloc'd strings; the caller frees
+   both. Removing the last member deletes the key, as in SREM, and a
+   real pop touches the entry's version, so a WATCH on the key is
+   invalidated. The members are picked first and removed after, so
+   an out-of-memory failure leaves the set untouched. */
+int store_spop(Store *s, const char *key, long long count,
+               char ***members_out, size_t *n_out);
 /* Cursor-based iteration over a set's members, Redis SSCAN
    semantics: start with cursor 0, repeat with the returned cursor
    until it comes back 0. The cursor is an index into the set's

@@ -2921,6 +2921,64 @@ int store_srandmember(Store *s, const char *key, long long count,
     return 0;
 }
 
+/* Remove `count` random members: count == 0 removes nothing, count
+   past the end pops the whole set. The members are picked by a
+   partial Fisher-Yates shuffle over indexes into the set's member
+   array, the same distinct sampling `store_srandmember` uses, and
+   only then removed by name, so an out-of-memory failure while
+   picking leaves the set untouched. Removing by name is one O(1)
+   dict lookup each, and the swap-last-into-the-hole removal keeps
+   the dict in step, as in `set_remove`. */
+int store_spop(Store *s, const char *key, long long count,
+               char ***members_out, size_t *n_out) {
+    *members_out = NULL;
+    *n_out = 0;
+    Entry **pp = NULL;
+    Entry *e = store_find(s, key, &pp);
+    if (!e) return 0;
+    if (e->type != ENTRY_SET) return -1;
+    Set *st = e->set;
+    if (count <= 0 || st->len == 0) return 0;
+    size_t n = (size_t)count < st->len ? (size_t)count : st->len;
+    size_t *idx = malloc(st->len * sizeof(size_t));
+    if (!idx) return -2;
+    for (size_t i = 0; i < st->len; i++) idx[i] = i;
+    for (size_t i = 0; i < n; i++) {
+        size_t j = i + (size_t)rand() % (st->len - i);
+        size_t tmp = idx[i];
+        idx[i] = idx[j];
+        idx[j] = tmp;
+    }
+    char **members = malloc(n * sizeof(char *));
+    if (!members) {
+        free(idx);
+        return -2;
+    }
+    for (size_t i = 0; i < n; i++) {
+        members[i] = strdup(st->members[idx[i]]);
+        if (!members[i]) {
+            for (size_t k = 0; k < i; k++) free(members[k]);
+            free(members);
+            free(idx);
+            return -2;
+        }
+    }
+    free(idx);
+    for (size_t i = 0; i < n; i++) set_remove(st, members[i]);
+    if (st->len == 0) {
+        /* A set emptied by popping is gone, as in Redis. */
+        *pp = e->next;
+        store_drop_entry(s, e);
+        s->count--;
+    } else {
+        entry_access(s, e);
+        entry_touch(s, e);
+    }
+    *members_out = members;
+    *n_out = n;
+    return 0;
+}
+
 int store_sscan(Store *s, const char *key, unsigned long long cursor,
                 const char *pattern, size_t count, char ***out,
                 size_t *n_out, unsigned long long *next_out) {

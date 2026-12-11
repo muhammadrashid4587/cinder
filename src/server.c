@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.102.0"
+#define CINDER_VERSION "0.103.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -150,6 +150,11 @@ typedef struct {
     size_t len;
     size_t cap;
 } Dbuf;
+
+/* Forward declarations: propagate_command (defined just before
+   dispatch) needs these, which are defined further down. */
+static void forward_to_replicas(const char *raw, size_t rawlen);
+static void emit_resp_cmd(Dbuf *out, char **argv, int argc);
 
 static int dbuf_reserve(Dbuf *b, size_t extra) {
     if (b->len + extra <= b->cap) return 0;
@@ -810,6 +815,69 @@ static void dbuf_stream_entry(Dbuf *reply, const StreamEntry *en) {
         dbuf_bulk(reply, en->fields[f], strlen(en->fields[f]));
         dbuf_bulk(reply, en->values[f], strlen(en->values[f]));
     }
+}
+
+/* A command that rewrites itself for the log: the handler stores a
+   replacement command here (owned: the strings and the array), and
+   the caller that logs the command uses it instead of the client's
+   argv and frees it. Only SPOP does this today: it rewrites itself
+   as SREM with the members it actually popped, as in real Redis, so
+   an AOF replay — and a replica, which gets the rewritten bytes —
+   removes exactly those members instead of popping random ones of
+   its own. An in-place rewrite like XADD's cannot work here: the
+   SREM form needs more argv slots than SPOP arrived with, so the
+   replacement is a fresh array. Dispatch runs on the event loop,
+   single-threaded, so no lock is needed; a rewrite is only ever
+   alive between one dispatch and its caller's log, and every
+   dispatch caller that can see one consumes or drops it. */
+static char **g_rewrite_argv = NULL;
+static int g_rewrite_argc = 0;
+
+static void rewrite_set(char **argv, int argc) {
+    if (g_rewrite_argv) {
+        for (int i = 0; i < g_rewrite_argc; i++) free(g_rewrite_argv[i]);
+        free(g_rewrite_argv);
+    }
+    g_rewrite_argv = argv;
+    g_rewrite_argc = argc;
+}
+
+static void rewrite_clear(void) {
+    if (!g_rewrite_argv) return;
+    for (int i = 0; i < g_rewrite_argc; i++) free(g_rewrite_argv[i]);
+    free(g_rewrite_argv);
+    g_rewrite_argv = NULL;
+    g_rewrite_argc = 0;
+}
+
+/* Log a mutating command to the AOF and forward it to replicas, and
+   answer the AOF sequence its reply must wait for under `always`.
+   When the command rewrote itself (g_rewrite_argv set), the rewritten
+   form is logged and forwarded — encoded fresh, since there are no
+   client bytes for it — and the rewrite is freed; otherwise the
+   caller's raw bytes go out unchanged, as before. `raw` may be NULL
+   (EXEC has no client bytes: it re-encodes from argv), in which case
+   the non-rewritten form is encoded from argv too. */
+static unsigned long long propagate_command(char **argv, int argc,
+                                            const char *raw, size_t rawlen) {
+    char **av = g_rewrite_argv ? g_rewrite_argv : argv;
+    int ac = g_rewrite_argv ? g_rewrite_argc : argc;
+    unsigned long long seq = aof_append(av, ac);
+    if (g_rewrite_argv) {
+        Dbuf buf = {0};
+        emit_resp_cmd(&buf, av, ac);
+        forward_to_replicas(buf.data, buf.len);
+        free(buf.data);
+        rewrite_clear();
+    } else if (raw) {
+        forward_to_replicas(raw, rawlen);
+    } else {
+        Dbuf buf = {0};
+        emit_resp_cmd(&buf, av, ac);
+        forward_to_replicas(buf.data, buf.len);
+        free(buf.data);
+    }
+    return seq;
 }
 
 static int dispatch(char **argv, int argc, Dbuf *reply) {
@@ -1963,6 +2031,75 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         }
         free(members);
         return 0;
+    }
+    if (strcasecmp(cmd, "SPOP") == 0) {
+        if (argc != 2 && argc != 3)
+            return dbuf_error(reply, "wrong number of arguments for 'spop' command"), 0;
+        long long count = 1;
+        int have_count = argc == 3;
+        if (have_count) {
+            if (!parse_ll(argv[2], &count))
+                return dbuf_error(reply, "value is not an integer or out of range"), 0;
+            if (count < 0)
+                return dbuf_error(reply, "value is out of range"), 0;
+        }
+        char **members = NULL;
+        size_t n = 0;
+        /* A bare SPOP is one member, or nil when the key is missing
+           or empty; it reuses the count path with count 1, as in
+           SRANDMEMBER. */
+        int rc = store_spop(g_store, argv[1], count, &members, &n);
+        if (rc == -1)
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        if (rc == -2)
+            return dbuf_error(reply, "out of memory"), 0;
+        if (!have_count) {
+            if (n == 0) {
+                free(members);
+                return dbuf_null(reply), 0;
+            }
+            dbuf_bulk(reply, members[0], strlen(members[0]));
+        } else {
+            dbuf_array_header(reply, (long long)n);
+            for (size_t i = 0; i < n; i++)
+                dbuf_bulk(reply, members[i], strlen(members[i]));
+        }
+        if (n > 0) {
+            /* A real pop is logged and replicated as SREM with the
+               members it actually popped, as in real Redis: the
+               random choice must not be re-rolled on a replay or a
+               replica, or the set would come back with different
+               members missing. The rewrite is stashed for the
+               caller that logs the command (see propagate_command);
+               when building it fails the pop has already happened,
+               so the raw command is logged instead and the replay
+               only re-rolls the random choice. A pop that removed
+               nothing (a missing or empty key, or count 0) logs
+               nothing and does not invalidate a WATCH. */
+            if (n <= (size_t)INT_MAX - 2) {
+                char **av = malloc((2 + n) * sizeof(char *));
+                if (av) {
+                    av[0] = strdup("SREM");
+                    av[1] = strdup(argv[1]);
+                    size_t k = 2;
+                    int oom = !av[0] || !av[1];
+                    for (size_t i = 0; i < n && !oom; i++) {
+                        av[k] = strdup(members[i]);
+                        if (!av[k]) oom = 1;
+                        else k++;
+                    }
+                    if (oom) {
+                        for (size_t i = 0; i < k; i++) free(av[i]);
+                        free(av);
+                    } else {
+                        rewrite_set(av, (int)(2 + n));
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < n; i++) free(members[i]);
+        free(members);
+        return n > 0 ? 1 : 0;
     }
     if (strcasecmp(cmd, "SCARD") == 0) {
         if (argc != 2) return dbuf_error(reply, "wrong number of arguments for 'scard' command"), 0;
@@ -5676,7 +5813,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
             "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM",
             "LMOVE",
-            "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SCARD",
+            "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SPOP", "SCARD",
             "PFADD", "PFCOUNT", "PFMERGE",
             "GEOADD", "GEODIST", "GEOPOS", "GEOHASH",
             "GEOSEARCH", "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER",
@@ -6854,6 +6991,9 @@ static void replay_aof(const char *path) {
         Dbuf reply = {0};
         dispatch(argv, argc, &reply);
         free(reply.data);
+        /* A replayed command logs nothing, so a rewrite it stashed
+           (SPOP -> SREM) is dropped here instead of leaking. */
+        rewrite_clear();
         for (int i = 0; i < argc; i++) free(argv[i]);
         free(argv);
         off += consumed;
@@ -6940,11 +7080,7 @@ static void handle_exec(Client *c, int *shutdown_out) {
         }
         int drc = dispatch(q->argv, q->argc, &sub);
         if (drc == 1 && !g_replaying) {
-            last_seq = aof_append(q->argv, q->argc);
-            Dbuf raw = {0};
-            emit_resp_cmd(&raw, q->argv, q->argc);
-            forward_to_replicas(raw.data, raw.len);
-            free(raw.data);
+            last_seq = propagate_command(q->argv, q->argc, NULL, 0);
         }
         dbuf_put(&reply, sub.data, sub.len);
         free(sub.data);
@@ -7594,8 +7730,12 @@ int main(int argc, char **argv) {
                         if (!c->repl_syncing)
                             g_slave_repl_offset += (long long)rawlen;
                         if (drc == 1) {
-                            aof_append(cargv, cargc);
-                            forward_to_replicas(raw, rawlen);
+                            propagate_command(cargv, cargc, raw, rawlen);
+                        } else {
+                            /* A dispatch that rewrote itself always
+                               returns 1, so nothing is stashed here;
+                               drop any rewrite defensively. */
+                            rewrite_clear();
                         }
                     } else if (c->in_multi &&
                                strcasecmp(cargv[0], "MULTI") != 0 &&
@@ -7762,8 +7902,9 @@ int main(int argc, char **argv) {
                             int drc = dispatch(cargv, cargc, &reply);
                             unsigned long long aof_seq = 0;
                             if (drc == 1 && !g_replaying) {
-                                aof_seq = aof_append(cargv, cargc);
-                                forward_to_replicas(raw, rawlen);
+                                aof_seq = propagate_command(cargv, cargc, raw, rawlen);
+                            } else {
+                                rewrite_clear();
                             }
                             /* Under `always` a mutating reply parks until
                                the flush thread's sync covers its append;
