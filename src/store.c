@@ -3303,6 +3303,16 @@ long long store_hlen(Store *s, const char *key) {
     return (long long)e->hash->len;
 }
 
+long long store_hstrlen(Store *s, const char *key, const char *field) {
+    Entry *e = store_find(s, key, NULL);
+    if (!e) return 0;
+    if (e->type != ENTRY_HASH) return -1;
+    entry_access(s, e);
+    long long idx = hash_find(e->hash, field);
+    if (idx < 0) return 0;
+    return (long long)strlen(e->hash->values[idx]);
+}
+
 int store_hgetall(Store *s, const char *key, char ***out, size_t *n_out) {
     *out = NULL;
     *n_out = 0;

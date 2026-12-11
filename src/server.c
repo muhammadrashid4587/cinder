@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.117.0"
+#define CINDER_VERSION "0.118.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -5117,6 +5117,14 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         dbuf_int(reply, n);
         return 0;
     }
+    if (strcasecmp(cmd, "HSTRLEN") == 0) {
+        if (argc != 3) return dbuf_error(reply, "wrong number of arguments for 'hstrlen' command"), 0;
+        long long n = store_hstrlen(g_store, argv[1], argv[2]);
+        if (n == -1)
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        dbuf_int(reply, n);
+        return 0;
+    }
     if (strcasecmp(cmd, "HGETALL") == 0) {
         if (argc != 2) return dbuf_error(reply, "wrong number of arguments for 'hgetall' command"), 0;
         char **pairs = NULL;
@@ -7149,7 +7157,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "GEOADD", "GEODIST", "GEOPOS", "GEOHASH",
             "GEOSEARCH", "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER",
             "GEORADIUS_RO", "GEORADIUSBYMEMBER_RO",
-            "HSET", "HGET", "HDEL", "HEXISTS", "HLEN", "HGETALL",
+            "HSET", "HGET", "HDEL", "HEXISTS", "HLEN", "HSTRLEN", "HGETALL",
             "HMGET", "HSETNX", "HINCRBY", "HKEYS", "HVALS",
             "HINCRBYFLOAT", "HSCAN",
             "HEXPIRE", "HPEXPIRE", "HEXPIREAT", "HPEXPIREAT",

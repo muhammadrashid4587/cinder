@@ -587,6 +587,9 @@ long long store_hdel(Store *s, const char *key, const char *field);
 int store_hexists(Store *s, const char *key, const char *field);
 /* Number of fields: 0 when missing, -1 = wrong type. */
 long long store_hlen(Store *s, const char *key);
+/* Length of a field's value: 0 when the key or the field is missing
+   (or the value is empty), -1 = wrong type. */
+long long store_hstrlen(Store *s, const char *key, const char *field);
 /* All fields and values as a flat array [field, value, field, value,
    ...] in insertion order. Returns 0 on success (out may be empty),
    -1 = wrong type, -2 = out of memory. *out is a malloc'd array of

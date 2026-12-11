@@ -1527,6 +1527,14 @@ def main():
         check("HEXISTS yes", c.cmd("HEXISTS", "myhash", "f1"), 1)
         check("HEXISTS no", c.cmd("HEXISTS", "myhash", "ghost"), 0)
         check("HEXISTS missing", c.cmd("HEXISTS", "ghosthash", "f1"), 0)
+        check("HSTRLEN", c.cmd("HSTRLEN", "myhash", "f1"), 3)
+        check("HSTRLEN missing field", c.cmd("HSTRLEN", "myhash", "ghost"), 0)
+        check("HSTRLEN missing key", c.cmd("HSTRLEN", "ghosthash", "f1"), 0)
+        check("HSET empty value", c.cmd("HSET", "myhash", "empty", ""), 1)
+        check("HSTRLEN empty value", c.cmd("HSTRLEN", "myhash", "empty"), 0)
+        check("HDEL empty value", c.cmd("HDEL", "myhash", "empty"), 1)
+        check("HSTRLEN wrong args", c.cmd("HSTRLEN", "myhash"),
+              ("error", "ERR wrong number of arguments for 'hstrlen' command"))
         check("HGETALL", c.cmd("HGETALL", "myhash"), ["f1", "v1b", "f2", "v2"])
         check("HGETALL missing", c.cmd("HGETALL", "ghosthash"), [])
         check("HDEL", c.cmd("HDEL", "myhash", "f2", "ghost"), 1)
@@ -1537,6 +1545,7 @@ def main():
         check("HDEL wrongtype", c.cmd("HDEL", "after", "f"), wrongtype)
         check("HLEN wrongtype", c.cmd("HLEN", "after"), wrongtype)
         check("HEXISTS wrongtype", c.cmd("HEXISTS", "after", "f"), wrongtype)
+        check("HSTRLEN wrongtype", c.cmd("HSTRLEN", "after", "f"), wrongtype)
         check("HGETALL wrongtype", c.cmd("HGETALL", "after"), wrongtype)
         check("GET hash wrongtype", c.cmd("GET", "myhash"), wrongtype)
         check("LPUSH hash wrongtype", c.cmd("LPUSH", "myhash", "x"), wrongtype)
@@ -1715,6 +1724,8 @@ def main():
         check("HGETALL after field expiry", c.cmd("HGETALL", "lazyhash"), ["keep", "3"])
         check("HTTL expired field", c.cmd("HTTL", "lazyhash", "FIELDS", "1", "fast"), [-2])
         check("HEXISTS expired field", c.cmd("HEXISTS", "lazyhash", "fast"), 0)
+        check("HSTRLEN expired field", c.cmd("HSTRLEN", "lazyhash", "fast"), 0)
+        check("HSTRLEN live field", c.cmd("HSTRLEN", "lazyhash", "keep"), 1)
         check("HKEYS after field expiry", c.cmd("HKEYS", "lazyhash"), ["keep"])
         check("HPEXPIRE last field", c.cmd("HPEXPIRE", "lazyhash", "120", "FIELDS", "1", "keep"), [1])
         time.sleep(0.2)
@@ -1804,6 +1815,7 @@ def main():
         check("COMMAND lists HVALS", "HVALS" in c.cmd("COMMAND"), True)
         check("COMMAND lists HINCRBYFLOAT", "HINCRBYFLOAT" in c.cmd("COMMAND"), True)
         check("COMMAND lists HSCAN", "HSCAN" in c.cmd("COMMAND"), True)
+        check("COMMAND lists HSTRLEN", "HSTRLEN" in c.cmd("COMMAND"), True)
         # Hash dict: a hash big enough to grow the field table, with
         # deletes in the middle, so lookups after the delete exercise
         # the re-indexing of the fields that moved down a slot.
@@ -6385,7 +6397,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.117.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.118.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

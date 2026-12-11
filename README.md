@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.117.0.
+Version 0.118.0.
 
 ## Why
 
@@ -140,6 +140,7 @@ OK
 | `HDEL key field [field ...]` | Delete fields; returns number removed; emptying the hash deletes the key |
 | `HEXISTS key field` | `1` if the field exists, `0` if not |
 | `HLEN key` | Number of fields (`0` when missing) |
+| `HSTRLEN key field` | Length of a field's value (`0` when the key or the field is missing, or the value is empty); a read, so nothing is logged or replicated |
 | `HGETALL key` | Flat `[field, value, ...]` array in insertion order |
 | `HMGET key field [field ...]` | Field values in order (`nil` for a missing field or key) |
 | `HSETNX key field value` | Set only when the field does not exist; returns `1` when set, `0` when the field already exists |
@@ -2808,3 +2809,19 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       perturb). That completes the list family; next: audit the
       other families (hash, set, sorted set, stream, generic)
       for the next missing ordinary command.
+
+- [x] `HSTRLEN` (0.118.0): the hash-family audit's smallest
+      missing ordinary command. `HSTRLEN key field` answers the
+      length of a field's value, `0` when the key or the field is
+      missing or the value is empty, and `WRONGTYPE` on a non-hash
+      key, as in Redis. The store grew `store_hstrlen`, which
+      looks the field up in place instead of copying the value out
+      the way `store_hget` does; expired fields are purged by the
+      usual lazy-expiry path first, so an expired field answers
+      `0`. A read, so nothing is AOF-logged or replicated, and it
+      is safe to run on a replica; inside `MULTI` it queues and
+      runs at `EXEC`, as in Redis. `COMMAND` lists it. Next: keep
+      auditing the other families — `ZCOUNT` and
+      `ZREVRANGEBYLEX` (sorted set), `HRANDFIELD` and the
+      deprecated `HMSET` (hash), and `FLUSHDB` / `RANDOMKEY`
+      (generic) are still missing.
