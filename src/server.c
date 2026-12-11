@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.101.0"
+#define CINDER_VERSION "0.102.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -1923,6 +1923,45 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         dbuf_int(reply, first);
         for (int i = 3; i < argc; i++)
             dbuf_int(reply, store_sismember(g_store, argv[1], argv[i]));
+        return 0;
+    }
+    if (strcasecmp(cmd, "SRANDMEMBER") == 0) {
+        if (argc != 2 && argc != 3)
+            return dbuf_error(reply, "wrong number of arguments for 'srandmember' command"), 0;
+        long long count = 0;
+        int have_count = argc == 3;
+        if (have_count) {
+            if (!parse_ll(argv[2], &count))
+                return dbuf_error(reply, "value is not an integer or out of range"), 0;
+        }
+        char **members = NULL;
+        size_t n = 0;
+        /* A bare SRANDMEMBER is one member, or nil when the key is
+           missing; it reuses the count path with count 1, as in
+           ZRANDMEMBER. A read, so nothing is logged, nothing is
+           replicated, and no WATCH is invalidated. */
+        int rc = store_srandmember(g_store, argv[1], have_count ? count : 1,
+                                   &members, &n);
+        if (rc == -1)
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        if (rc == -2)
+            return dbuf_error(reply, "out of memory"), 0;
+        if (!have_count) {
+            if (n == 0) {
+                free(members);
+                return dbuf_null(reply), 0;
+            }
+            dbuf_bulk(reply, members[0], strlen(members[0]));
+            free(members[0]);
+            free(members);
+            return 0;
+        }
+        dbuf_array_header(reply, (long long)n);
+        for (size_t i = 0; i < n; i++) {
+            dbuf_bulk(reply, members[i], strlen(members[i]));
+            free(members[i]);
+        }
+        free(members);
         return 0;
     }
     if (strcasecmp(cmd, "SCARD") == 0) {
@@ -5637,7 +5676,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
             "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM",
             "LMOVE",
-            "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SCARD",
+            "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SCARD",
             "PFADD", "PFCOUNT", "PFMERGE",
             "GEOADD", "GEODIST", "GEOPOS", "GEOHASH",
             "GEOSEARCH", "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER",

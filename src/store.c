@@ -2855,6 +2855,72 @@ int store_smembers(Store *s, const char *key, char ***out, size_t *n_out) {
     return 0;
 }
 
+/* `count` random members: count > 0 returns distinct members (at most
+   the whole set), count < 0 returns -count members sampled with
+   replacement, count == 0 returns none. Distinct sampling is a
+   partial Fisher-Yates shuffle over an array of indexes into the
+   set's member array, so no member comes back twice and no retry
+   loop is needed; the member array is directly indexable, unlike a
+   skip list, so no rank lookup is involved. */
+int store_srandmember(Store *s, const char *key, long long count,
+                      char ***members_out, size_t *n_out) {
+    *members_out = NULL;
+    *n_out = 0;
+    Entry *e = store_find(s, key, NULL);
+    if (!e) return 0;
+    if (e->type != ENTRY_SET) return -1;
+    entry_access(s, e);
+    Set *st = e->set;
+    if (count == 0 || st->len == 0) return 0;
+    size_t n;
+    int with_replacement = count < 0;
+    if (with_replacement) {
+        /* -count, computed in unsigned arithmetic so LLONG_MIN does
+           not overflow; a huge count just fails the allocation
+           below and answers out of memory. */
+        unsigned long long want = (unsigned long long)(-(count + 1)) + 1;
+        n = want > (unsigned long long)SIZE_MAX ? SIZE_MAX : (size_t)want;
+    } else {
+        n = (size_t)count < st->len ? (size_t)count : st->len;
+    }
+    char **members = malloc(n * sizeof(char *));
+    if (!members) return -2;
+    if (with_replacement) {
+        for (size_t i = 0; i < n; i++) {
+            members[i] = strdup(st->members[(size_t)rand() % st->len]);
+            if (!members[i]) {
+                for (size_t j = 0; j < i; j++) free(members[j]);
+                free(members);
+                return -2;
+            }
+        }
+    } else {
+        size_t *idx = malloc(st->len * sizeof(size_t));
+        if (!idx) {
+            free(members);
+            return -2;
+        }
+        for (size_t i = 0; i < st->len; i++) idx[i] = i;
+        for (size_t i = 0; i < n; i++) {
+            size_t j = i + (size_t)rand() % (st->len - i);
+            size_t tmp = idx[i];
+            idx[i] = idx[j];
+            idx[j] = tmp;
+            members[i] = strdup(st->members[idx[i]]);
+            if (!members[i]) {
+                for (size_t k = 0; k < i; k++) free(members[k]);
+                free(members);
+                free(idx);
+                return -2;
+            }
+        }
+        free(idx);
+    }
+    *members_out = members;
+    *n_out = n;
+    return 0;
+}
+
 int store_sscan(Store *s, const char *key, unsigned long long cursor,
                 const char *pattern, size_t count, char ***out,
                 size_t *n_out, unsigned long long *next_out) {

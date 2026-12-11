@@ -1054,6 +1054,22 @@ def main():
               ("error", "ERR wrong number of arguments for 'smismember' command"))
         check("SMISMEMBER wrongtype", c.cmd("SMISMEMBER", "after", "x"), wrongtype)
         check("COMMAND lists SMISMEMBER", "SMISMEMBER" in cmds, True)
+        # SRANDMEMBER. myset holds a, b, c, d.
+        check("SRANDMEMBER one in set", c.cmd("SRANDMEMBER", "myset") in ["a", "b", "c", "d"], True)
+        check("SRANDMEMBER missing", c.cmd("SRANDMEMBER", "ghostset"), None)
+        check("SRANDMEMBER all", sorted(c.cmd("SRANDMEMBER", "myset", "4")), ["a", "b", "c", "d"])
+        check("SRANDMEMBER over count", sorted(c.cmd("SRANDMEMBER", "myset", "10")),
+              ["a", "b", "c", "d"])
+        check("SRANDMEMBER zero", c.cmd("SRANDMEMBER", "myset", "0"), [])
+        got = c.cmd("SRANDMEMBER", "myset", "-5")
+        check("SRANDMEMBER negative count len", len(got), 5)
+        check("SRANDMEMBER negative count members",
+              all(m in ["a", "b", "c", "d"] for m in got), True)
+        check("SRANDMEMBER bad count", c.cmd("SRANDMEMBER", "myset", "xx"),
+              ("error", "ERR value is not an integer or out of range"))
+        check("SRANDMEMBER wrongtype", c.cmd("SRANDMEMBER", "after"), wrongtype)
+        check("SRANDMEMBER wrongtype count", c.cmd("SRANDMEMBER", "after", "2"), wrongtype)
+        check("COMMAND lists SRANDMEMBER", "SRANDMEMBER" in cmds, True)
         check("SMEMBERS", sorted(c.cmd("SMEMBERS", "myset")), ["a", "b", "c", "d"])
         check("SREM", c.cmd("SREM", "myset", "a", "zzz"), 1)
         check("SCARD after SREM", c.cmd("SCARD", "myset"), 3)
@@ -5134,7 +5150,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.101.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.102.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

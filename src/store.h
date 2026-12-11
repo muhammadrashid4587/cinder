@@ -484,6 +484,13 @@ long long store_scard(Store *s, const char *key);
    empty), -1 = wrong type, -2 = out of memory. *out is a malloc'd
    array of malloc'd strings; the caller frees both. */
 int store_smembers(Store *s, const char *key, char ***out, size_t *n_out);
+/* `count` random members: count > 0 returns distinct members (at
+   most the whole set), count < 0 returns -count members sampled
+   with replacement, count == 0 returns none. Returns 0 on success
+   (out may be empty), -1 = wrong type, -2 = out of memory. *out is
+   a malloc'd array of malloc'd strings; the caller frees both. */
+int store_srandmember(Store *s, const char *key, long long count,
+                      char ***members_out, size_t *n_out);
 /* Cursor-based iteration over a set's members, Redis SSCAN
    semantics: start with cursor 0, repeat with the returned cursor
    until it comes back 0. The cursor is an index into the set's

@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.101.0.
+Version 0.102.0.
 
 ## Why
 
@@ -103,6 +103,7 @@ OK
 | `SSCAN key cursor [MATCH pattern] [COUNT n]` | Cursor-based iteration over a set's members: start at cursor `0`, repeat with the returned cursor until it comes back `0`; each call returns the next cursor and an array of matching members; `MATCH` filters member names with the same glob as `KEYS`, `COUNT` (default 10) is a hint for how many matching members to return per call |
 | `SISMEMBER key member` | `1` if member, `0` if not |
 | `SMISMEMBER key member [member ...]` | `1` / `0` per member, in order, as an array (`0` for every member when the key is missing); each member is one O(1) lookup, as in `SISMEMBER`, and it is a read, so nothing is logged or replicated |
+| `SRANDMEMBER key [count]` | A random member (bulk reply, `nil` when missing), or `count` of them as an array; a positive count returns distinct members (at most the whole set), a negative count samples with replacement so members may repeat, `0` returns an empty array; a read, so nothing is logged or replicated, and it is safe to run on a replica |
 | `SCARD key` | Set size (`0` when missing) |
 | `PFADD key element [element ...]` | Add elements to the HyperLogLog at `key`, creating it when missing; returns `1` when a register changed, `0` when every element hashed into a register that already held at least that value; a plain string key is an error (`WRONGTYPE Key is not a valid HyperLogLog string value.`), as is any non-string key; preserves the TTL |
 | `PFCOUNT key [key ...]` | Estimate the cardinality of the union of the HyperLogLogs at `key` (or several keys, merged register-wise); a missing key counts as empty (`0` for no keys at all); a plain string or non-string key is an error, as for `PFADD` |
@@ -2356,3 +2357,20 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       once up front so a wrong-type key errors before any reply bytes
       are written. A read: nothing is AOF-logged or replicated, no
       `WATCH` is invalidated, and it is safe to run on a replica.
+- [x] `SRANDMEMBER` (0.102.0): random member(s) from a set, the set
+      counterpart to `ZRANDMEMBER` (0.34.0) — the set command family
+      had no random sampling while the sorted-set family did.
+      `SRANDMEMBER key [count]` answers one random member as a bulk
+      string, or `count` of them as an array: a positive count returns
+      distinct members (at most the whole set), a negative count
+      samples with replacement so members may repeat, `0` returns an
+      empty array, and a missing key answers `nil` (bare) or an empty
+      array (with a count). Distinct sampling is a partial
+      Fisher-Yates shuffle over indexes into the set's member array,
+      as in `ZRANDMEMBER`, except the member array is directly
+      indexable so no skip-list rank lookup is involved. A read:
+      nothing is AOF-logged or replicated, no `WATCH` is invalidated,
+      and it is safe to run on a replica. There is no `WITHSCORES`
+      option — sets have no scores — and a non-integer count is the
+      same `value is not an integer or out of range` error
+      `ZRANDMEMBER` gives.
