@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.104.0"
+#define CINDER_VERSION "0.105.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -2158,6 +2158,64 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
            and does not invalidate WATCH. */
         return 0;
     }
+    if (strcasecmp(cmd, "SINTER") == 0) {
+        if (argc < 2)
+            return dbuf_error(reply, "wrong number of arguments for 'sinter' command"), 0;
+        /* The type of every input key is checked before any set is
+           read: a non-set key is a WRONGTYPE error, and a missing
+           key counts as an empty set, as in Redis. */
+        for (int k = 1; k < argc; k++) {
+            int t = store_type(g_store, argv[k]);
+            if (t != 0 && t != 3)
+                return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        }
+        /* Fetch the first set whole, in insertion order, then keep
+           the members every other input set also holds. A member is
+           tested with store_sismember, which answers 0 for a missing
+           key, so a missing input makes the answer empty with no
+           special casing. */
+        char **members = NULL;
+        size_t n = 0;
+        int rc = store_smembers(g_store, argv[1], &members, &n);
+        if (rc == -1)
+            /* Unreachable: the type check above already rejected
+               non-set keys, and the loop is single-threaded. */
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        if (rc == -2)
+            return dbuf_error(reply, "out of memory"), 0;
+        char *keep = calloc(n ? n : 1, 1);
+        if (!keep) {
+            for (size_t i = 0; i < n; i++) free(members[i]);
+            free(members);
+            return dbuf_error(reply, "out of memory"), 0;
+        }
+        long long kept = 0;
+        for (size_t i = 0; i < n; i++) {
+            int in_all = 1;
+            for (int k = 2; k < argc && in_all; k++) {
+                if (store_sismember(g_store, argv[k], members[i]) != 1)
+                    in_all = 0;
+            }
+            if (in_all) {
+                keep[i] = 1;
+                kept++;
+            }
+        }
+        dbuf_array_header(reply, kept);
+        for (size_t i = 0; i < n; i++) {
+            if (!keep[i]) {
+                free(members[i]);
+                continue;
+            }
+            dbuf_bulk(reply, members[i], strlen(members[i]));
+            free(members[i]);
+        }
+        free(keep);
+        free(members);
+        /* A read, so it is not logged to the AOF, not replicated,
+           and does not invalidate WATCH. */
+        return 0;
+    }
     if (strcasecmp(cmd, "SDIFFSTORE") == 0) {
         if (argc < 3)
             return dbuf_error(reply, "wrong number of arguments for 'sdiffstore' command"), 0;
@@ -2199,6 +2257,126 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
                 }
             }
             if (in_other) {
+                free(members[i]);
+                members[i] = NULL;
+                continue;
+            }
+            if (kn == kcap) {
+                size_t ncap = kcap ? kcap * 2 : 16;
+                char **grown = realloc(kept, ncap * sizeof(*grown));
+                if (!grown) {
+                    failed = 1;
+                    break;
+                }
+                kept = grown;
+                kcap = ncap;
+            }
+            kept[kn++] = members[i];
+            members[i] = NULL;
+        }
+        for (size_t i = 0; i < n; i++) free(members[i]);
+        free(members);
+        if (failed) {
+            for (size_t i = 0; i < kn; i++) free(kept[i]);
+            free(kept);
+            return dbuf_error(reply, "out of memory"), 0;
+        }
+        /* Only a real change is written: when the destination
+           already holds exactly this set — same members, order
+           aside, since sets are unordered — the command changes
+           nothing, so it is not logged, not replicated, and does
+           not invalidate a WATCH, like a no-op SADD. A non-set
+           destination is always a change: it is overwritten. */
+        int changed = 1;
+        char **dmembers = NULL;
+        size_t dn = 0;
+        int drc = store_smembers(g_store, dest, &dmembers, &dn);
+        if (drc == 0 && dn == kn) {
+            changed = 0;
+            for (size_t i = 0; i < kn; i++) {
+                if (store_sismember(g_store, dest, kept[i]) != 1) {
+                    changed = 1;
+                    break;
+                }
+            }
+        }
+        for (size_t i = 0; i < dn; i++) free(dmembers[i]);
+        free(dmembers);
+        if (drc == -2) {
+            for (size_t i = 0; i < kn; i++) free(kept[i]);
+            free(kept);
+            return dbuf_error(reply, "out of memory"), 0;
+        }
+        if (changed) {
+            /* The destination is overwritten whatever it held, and
+               its TTL is cleared with it, as in Redis; an empty
+               result deletes it instead of leaving an empty set. */
+            store_del(g_store, dest);
+            for (size_t i = 0; i < kn; i++) {
+                long long src = store_sadd(g_store, dest, kept[i]);
+                if (src == -2) {
+                    /* The members already added were freed in the
+                       loop above, so only this one and the ones not
+                       yet written are still owned here. */
+                    for (size_t j = i; j < kn; j++) free(kept[j]);
+                    free(kept);
+                    return dbuf_error(reply, "out of memory"), 0;
+                }
+                free(kept[i]);
+            }
+            free(kept);
+            if (g_max_entries) store_evict_lru(g_store, g_max_entries);
+            dbuf_int(reply, (long long)kn);
+            /* A real write, so it is logged to the AOF, replicated,
+               and invalidates a WATCH on the destination. */
+            return 1;
+        }
+        for (size_t i = 0; i < kn; i++) free(kept[i]);
+        free(kept);
+        dbuf_int(reply, (long long)kn);
+        return 0;
+    }
+    if (strcasecmp(cmd, "SINTERSTORE") == 0) {
+        if (argc < 3)
+            return dbuf_error(reply, "wrong number of arguments for 'sinterstore' command"), 0;
+        const char *dest = argv[1];
+        /* The type of every input key is checked before any set is
+           read: a non-set key is a WRONGTYPE error, and a missing
+           key counts as an empty set, as in Redis. The destination
+           is not type-checked here, so it may hold any type — it is
+           overwritten — and it may be one of the inputs, since the
+           intersection is computed before the destination is
+           touched. */
+        for (int k = 2; k < argc; k++) {
+            int t = store_type(g_store, argv[k]);
+            if (t != 0 && t != 3)
+                return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        }
+        /* Fetch the first set whole, in insertion order, then keep
+           only the members every other input set also holds, as in
+           SINTER. The kept members stay in insertion order, so the
+           result needs no resort. */
+        char **members = NULL;
+        size_t n = 0;
+        int rc = store_smembers(g_store, argv[2], &members, &n);
+        if (rc == -1)
+            /* Unreachable: the type check above already rejected
+               non-set keys, and the loop is single-threaded. */
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        if (rc == -2)
+            return dbuf_error(reply, "out of memory"), 0;
+        char **kept = NULL;
+        size_t kn = 0, kcap = 0;
+        int failed = 0;
+        for (size_t i = 0; i < n && !failed; i++) {
+            int in_all = 1;
+            for (int k = 3; k < argc; k++) {
+                if (store_sismember(g_store, argv[k], members[i]) != 1) {
+                    in_all = 0;
+                    break;
+                }
+            }
+            if (!in_all) {
                 free(members[i]);
                 members[i] = NULL;
                 continue;
@@ -5990,7 +6168,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
             "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM",
             "LMOVE",
-            "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SPOP", "SCARD", "SDIFF", "SDIFFSTORE",
+            "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SPOP", "SCARD", "SDIFF", "SDIFFSTORE", "SINTER", "SINTERSTORE",
             "PFADD", "PFCOUNT", "PFMERGE",
             "GEOADD", "GEODIST", "GEOPOS", "GEOHASH",
             "GEOSEARCH", "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER",

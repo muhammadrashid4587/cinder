@@ -1187,6 +1187,72 @@ def main():
         check("SDIFFSTORE dest is input members", c.cmd("SMEMBERS", "dset1"), ["a", "c"])
         check("SDIFF cleanup", c.cmd("DEL", "dset1", "dset2", "dset3", "dfdest2", "strdest4",
                                      "wtestkey2"), 6)
+        # SINTER. iset1 holds a, b, c; iset2 holds b, d; iset3 holds b, c.
+        check("SADD iset1", c.cmd("SADD", "iset1", "a", "b", "c"), 3)
+        check("SADD iset2", c.cmd("SADD", "iset2", "b", "d"), 2)
+        check("SADD iset3", c.cmd("SADD", "iset3", "b", "c"), 2)
+        check("SINTER one", c.cmd("SINTER", "iset1"), ["a", "b", "c"])
+        check("SINTER two", c.cmd("SINTER", "iset1", "iset2"), ["b"])
+        check("SINTER three", c.cmd("SINTER", "iset1", "iset2", "iset3"), ["b"])
+        check("SINTER missing other", c.cmd("SINTER", "iset1", "ghostset"), [])
+        check("SINTER missing first", c.cmd("SINTER", "ghostset"), [])
+        check("SINTER missing first two", c.cmd("SINTER", "ghostset", "iset1"), [])
+        check("SINTER wrongtype", c.cmd("SINTER", "iset1", "after"), wrongtype)
+        check("SINTER wrongtype first", c.cmd("SINTER", "after", "iset1"), wrongtype)
+        check("SINTER no keys", c.cmd("SINTER"),
+              ("error", "ERR wrong number of arguments for 'sinter' command"))
+        check("COMMAND lists SINTER", "SINTER" in c.cmd("COMMAND"), True)
+        # SINTERSTORE. The intersection of iset1 and iset2 is b.
+        check("SINTERSTORE one", c.cmd("SINTERSTORE", "idest2", "iset1"), 3)
+        check("SINTERSTORE one members", c.cmd("SMEMBERS", "idest2"), ["a", "b", "c"])
+        check("SINTERSTORE two", c.cmd("SINTERSTORE", "idest2", "iset1", "iset2"), 1)
+        check("SINTERSTORE two members", c.cmd("SMEMBERS", "idest2"), ["b"])
+        check("SINTERSTORE missing other", c.cmd("SINTERSTORE", "idest2", "iset1", "ghostset"), 0)
+        check("SINTERSTORE missing other dest gone", c.cmd("EXISTS", "idest2"), 0)
+        check("SINTERSTORE missing first", c.cmd("SINTERSTORE", "idest2", "ghostset", "iset2"), 0)
+        check("SINTERSTORE missing first dest gone", c.cmd("EXISTS", "idest2"), 0)
+        # Overwriting a string destination replaces it, and the
+        # destination's TTL is cleared by the overwrite.
+        check("SINTERSTORE string dest setup", c.cmd("SET", "strdest5", "old"), "OK")
+        check("SINTERSTORE overwrites string", c.cmd("SINTERSTORE", "strdest5", "iset1", "iset2"), 1)
+        check("SINTERSTORE string dest is set", c.cmd("TYPE", "strdest5"), "set")
+        check("SINTERSTORE string dest GET wrongtype", c.cmd("GET", "strdest5"), wrongtype)
+        check("SINTERSTORE restore intersection", c.cmd("SINTERSTORE", "idest2", "iset1", "iset2"), 1)
+        check("SINTERSTORE TTL setup", c.cmd("EXPIRE", "idest2", "100"), 1)
+        check("SINTERSTORE overwrites TTL", c.cmd("SINTERSTORE", "idest2", "iset1"), 3)
+        check("SINTERSTORE TTL cleared", c.cmd("TTL", "idest2"), -1)
+        # An empty result deletes the destination instead of leaving
+        # an empty set, and a missing destination stays missing.
+        check("SINTERSTORE empty deletes", c.cmd("SINTERSTORE", "idest2", "iset1", "ghostset"), 0)
+        check("SINTERSTORE empty dest gone", c.cmd("EXISTS", "idest2"), 0)
+        check("SINTERSTORE empty missing dest", c.cmd("SINTERSTORE", "newdest4", "ghostset"), 0)
+        check("SINTERSTORE empty missing dest gone", c.cmd("EXISTS", "newdest4"), 0)
+        check("SINTERSTORE wrongtype", c.cmd("SINTERSTORE", "idest2", "iset1", "after"), wrongtype)
+        check("SINTERSTORE wrong args", c.cmd("SINTERSTORE", "idest2"),
+              ("error", "ERR wrong number of arguments for 'sinterstore' command"))
+        check("COMMAND lists SINTERSTORE", "SINTERSTORE" in c.cmd("COMMAND"), True)
+        # A SINTERSTORE that reproduces the destination exactly is a
+        # no-op and does not invalidate a WATCH; one that changes it
+        # does. Restore the plain intersection into idest2 first.
+        check("SINTERSTORE restore intersection 2", c.cmd("SINTERSTORE", "idest2", "iset1", "iset2"), 1)
+        check("WATCH sinterstore noop", c.cmd("WATCH", "idest2"), "OK")
+        check("SINTERSTORE noop", c.cmd("SINTERSTORE", "idest2", "iset1", "iset2"), 1)
+        check("MULTI sinterstore noop watch", c.cmd("MULTI"), "OK")
+        check("MULTI sinterstore noop SET queued", c.cmd("SET", "wtestkey3", "v1"), "QUEUED")
+        check("EXEC sinterstore noop watch runs", c.cmd("EXEC"), ["OK"])
+        check("wtestkey3 after sinterstore noop EXEC", c.cmd("GET", "wtestkey3"), "v1")
+        check("WATCH sinterstore change", c.cmd("WATCH", "idest2"), "OK")
+        check("SINTERSTORE change", c.cmd("SINTERSTORE", "idest2", "iset1"), 3)
+        check("MULTI sinterstore change watch", c.cmd("MULTI"), "OK")
+        check("MULTI sinterstore change SET queued", c.cmd("SET", "wtestkey3", "v2"), "QUEUED")
+        check("EXEC sinterstore change watch aborts", c.cmd("EXEC"), None)
+        check("wtestkey3 unchanged after sinterstore abort", c.cmd("GET", "wtestkey3"), "v1")
+        # The destination may be one of the inputs: the intersection
+        # is computed before the destination is overwritten.
+        check("SINTERSTORE dest is input", c.cmd("SINTERSTORE", "iset1", "iset1", "iset2"), 1)
+        check("SINTERSTORE dest is input members", c.cmd("SMEMBERS", "iset1"), ["b"])
+        check("SINTER cleanup", c.cmd("DEL", "iset1", "iset2", "iset3", "idest2", "strdest5",
+                                      "wtestkey3"), 6)
         check("SMEMBERS", sorted(c.cmd("SMEMBERS", "myset")), ["a", "b", "c", "d"])
         check("SREM", c.cmd("SREM", "myset", "a", "zzz"), 1)
         check("SCARD after SREM", c.cmd("SCARD", "myset"), 3)
@@ -5267,7 +5333,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.104.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.105.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
