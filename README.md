@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.114.0.
+Version 0.115.0.
 
 ## Why
 
@@ -88,7 +88,7 @@ OK
 | `TTL key`, `PTTL key` | Remaining TTL (`-2` missing, `-1` no expiry) |
 | `INCR`, `DECR`, `INCRBY`, `DECRBY` | Integer counters; preserves TTL |
 | `LPUSH key e [e ...]`, `RPUSH key e [e ...]` | Push to head / tail; creates the list; returns new length |
-| `LPOP key`, `RPOP key` | Pop from head / tail; popping the last element deletes the key |
+| `LPOP key [count]`, `RPOP key [count]` | Pop from head / tail; popping the last element deletes the key. The bare form answers one element as a bulk string (`nil` bulk when missing); with `count` (Redis 6.2) it pops up to `count` elements and answers them as an array in pop order (head-first for `LPOP`, tail-first for `RPOP`), a count past the end pops the whole list, and a partial pop preserves the TTL. A missing key with a count, and `count` 0 against an existing list, answer a nil array (not an empty array); `count` 0 against a wrong-type key is still `WRONGTYPE`, and a negative count is `value is out of range, must be positive`. Only a pop that removed something is AOF-logged and replicated (as the raw command, which replays deterministically) and invalidates a `WATCH`; a nil pop logs nothing |
 | `LLEN key` | List length (`0` when missing) |
 | `LRANGE key start stop` | Elements, inclusive, negative indexes from the end |
 | `LINDEX key index` | Element at index, negative indexes count from the end (`nil` when missing or out of range) |
@@ -2708,3 +2708,34 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       `BRPOPLPUSH` alias. Next: audit the remaining Redis
       list/zset commands for the next gap (for example the
       `LPOP`/`RPOP` count argument).
+- [x] `LPOP`/`RPOP` count argument (0.115.0): the Redis 6.2
+      `LPOP key [count]` / `RPOP key [count]` form, closing the
+      gap the 0.114.0 audit flagged (the count form used to be a
+      wrong-arguments error, and that error even named `lpop`
+      for `RPOP`). The bare form is unchanged (one element as a
+      bulk string, nil bulk when missing); with a count the
+      reply is an array of up to `count` elements in pop order
+      (head-first for `LPOP`, tail-first for `RPOP`), a count
+      past the end pops the whole list, popping the last
+      element deletes the key, and a partial pop preserves the
+      TTL. A missing key with a count and `count` 0 against an
+      existing list both answer a nil array (`*-1`, checked on
+      the wire in the smoke test), not an empty array and not a
+      nil bulk, as in Redis; `count` 0 against a wrong-type key
+      is still `WRONGTYPE`, a negative count is `value is out
+      of range, must be positive`, and a non-integer count
+      errors before the key is looked at. The store grew
+      `store_lpop_count`/`store_rpop_count` (the reply array is
+      allocated, capped at the list length, before any element
+      moves, so an OOM pops nothing; a partial pop touches the
+      entry version once, an emptied key leaves a tombstone).
+      Only a pop that removed something is AOF-logged and
+      replicated, as the raw command — the popped elements are
+      fixed by the list order, so replay and replicas pop
+      exactly the same ones with no rewrite — and only a real
+      pop invalidates a `WATCH`; count-0 and missing-key pops
+      log nothing (verified in the AOF) and leave a watch
+      intact. Inside `MULTI` the count form queues and pops at
+      `EXEC`, as in Redis. Next: audit the remaining list
+      commands — `LPOS` and `LREM` are still missing entirely,
+      as is the deprecated `BRPOPLPUSH` alias.

@@ -418,6 +418,23 @@ long long store_rpush(Store *s, const char *key, const char *elem);
    when the key holds a string. Popping the last element deletes the key. */
 char *store_lpop(Store *s, const char *key, int *wrongtype);
 char *store_rpop(Store *s, const char *key, int *wrongtype);
+/* Pop up to `count` elements (count >= 0; the caller rejects a
+   negative count) from the head / tail, in pop order: head-first
+   for LPOP, tail-first for RPOP, as in Redis. A count past the end
+   pops the whole list. Returns 0 on success (*out is a malloc'd
+   array of malloc'd elements, *n_out their number; both empty when
+   the key is missing or count is 0), -1 = wrong type (reported
+   even for count 0, as in Redis), -2 = out of memory (nothing
+   popped: the array is allocated before any element moves).
+   Popping the last element deletes the key (leaving a tombstone,
+   so a WATCH sees it); a partial pop preserves the TTL and touches
+   the entry's version once, so a WATCH is invalidated; popping
+   nothing touches nothing. The caller frees the elements and the
+   array. */
+int store_lpop_count(Store *s, const char *key, long long count,
+                     char ***out, size_t *n_out);
+int store_rpop_count(Store *s, const char *key, long long count,
+                     char ***out, size_t *n_out);
 /* Length of the list: 0 when missing, -1 when the key holds a string. */
 long long store_llen(Store *s, const char *key);
 /* Elements from start to stop inclusive; negative indexes count from the

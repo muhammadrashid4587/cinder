@@ -2527,6 +2527,50 @@ char *store_rpop(Store *s, const char *key, int *wrongtype) {
     return store_list_pop(s, key, wrongtype, 0);
 }
 
+static int store_list_pop_count(Store *s, const char *key,
+                                long long count, int from_head,
+                                char ***out, size_t *n_out) {
+    *out = NULL;
+    *n_out = 0;
+    Entry **pp = NULL;
+    Entry *e = store_find(s, key, &pp);
+    if (!e) return 0;
+    if (e->type != ENTRY_LIST) return -1;
+    /* count >= 0 (the caller rejects a negative one); cap it at
+       the list length so a huge count allocates only what pops. */
+    size_t n = (unsigned long long)count < (unsigned long long)e->list->len
+                   ? (size_t)count
+                   : e->list->len;
+    if (n == 0) return 0;
+    char **elems = malloc(n * sizeof(char *));
+    if (!elems) return -2;
+    for (size_t i = 0; i < n; i++)
+        elems[i] = from_head ? list_pop_head(e->list)
+                             : list_pop_tail(e->list);
+    if (e->list->len == 0) {
+        /* A list emptied by popping is gone, as in Redis. */
+        *pp = e->next;
+        store_drop_entry(s, e);
+        s->count--;
+    } else {
+        entry_access(s, e);
+        entry_touch(s, e);
+    }
+    *out = elems;
+    *n_out = n;
+    return 0;
+}
+
+int store_lpop_count(Store *s, const char *key, long long count,
+                     char ***out, size_t *n_out) {
+    return store_list_pop_count(s, key, count, 1, out, n_out);
+}
+
+int store_rpop_count(Store *s, const char *key, long long count,
+                     char ***out, size_t *n_out) {
+    return store_list_pop_count(s, key, count, 0, out, n_out);
+}
+
 long long store_llen(Store *s, const char *key) {
     Entry *e = store_find(s, key, NULL);
     if (!e) return 0;

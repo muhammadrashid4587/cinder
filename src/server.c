@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.114.0"
+#define CINDER_VERSION "0.115.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -2163,16 +2163,63 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         return 1;
     }
     if (strcasecmp(cmd, "LPOP") == 0 || strcasecmp(cmd, "RPOP") == 0) {
-        if (argc != 2) return dbuf_error(reply, "wrong number of arguments for 'lpop' command"), 0;
-        int wrongtype = 0;
-        char *el = strcasecmp(cmd, "LPOP") == 0
-                       ? store_lpop(g_store, argv[1], &wrongtype)
-                       : store_rpop(g_store, argv[1], &wrongtype);
-        if (wrongtype)
+        /* LPOP/RPOP key [count] (Redis 6.2): the bare form pops
+           one element as a bulk reply (nil bulk when missing);
+           with count it pops up to count elements as an array,
+           head-first for LPOP and tail-first for RPOP, a count
+           past the end pops the whole list, and popping the last
+           element deletes the key. A missing key with a count —
+           and count 0 against an existing list — answer a nil
+           array, not an empty array and not a nil bulk, as in
+           Redis; count 0 against a wrong-type key is still
+           WRONGTYPE, and a negative or non-integer count errors
+           before the key is even looked at. Only a pop that
+           removed something is logged/replicated (return 1): the
+           raw command replays deterministically, since the
+           popped elements are fixed by the list order, so no
+           rewrite is needed; a nil pop changes nothing and
+           invalidates no WATCH. */
+        int from_head = strcasecmp(cmd, "LPOP") == 0;
+        if (argc != 2 && argc != 3)
+            return dbuf_error(reply, from_head
+                ? "wrong number of arguments for 'lpop' command"
+                : "wrong number of arguments for 'rpop' command"), 0;
+        if (argc == 2) {
+            int wrongtype = 0;
+            char *el = from_head
+                           ? store_lpop(g_store, argv[1], &wrongtype)
+                           : store_rpop(g_store, argv[1], &wrongtype);
+            if (wrongtype)
+                return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+            if (!el) return dbuf_null(reply), 0;
+            dbuf_bulk(reply, el, strlen(el));
+            free(el);
+            return 1;
+        }
+        long long count;
+        if (!parse_ll(argv[2], &count))
+            return dbuf_error(reply, "value is not an integer or out of range"), 0;
+        if (count < 0)
+            return dbuf_error(reply, "value is out of range, must be positive"), 0;
+        char **elems = NULL;
+        size_t n = 0;
+        int rc = from_head
+                     ? store_lpop_count(g_store, argv[1], count, &elems, &n)
+                     : store_rpop_count(g_store, argv[1], count, &elems, &n);
+        if (rc == -1)
             return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
-        if (!el) return dbuf_null(reply), 0;
-        dbuf_bulk(reply, el, strlen(el));
-        free(el);
+        if (rc == -2)
+            return dbuf_error(reply, "out of memory"), 0;
+        if (n == 0) {
+            free(elems);
+            return dbuf_null_array(reply), 0;
+        }
+        dbuf_array_header(reply, (long long)n);
+        for (size_t i = 0; i < n; i++) {
+            dbuf_bulk(reply, elems[i], strlen(elems[i]));
+            free(elems[i]);
+        }
+        free(elems);
         return 1;
     }
     if (strcasecmp(cmd, "LMPOP") == 0 || strcasecmp(cmd, "BLMPOP") == 0 ||

@@ -4978,6 +4978,97 @@ def main():
               "QUEUED")
         check("EXEC blmove data moves", c.cmd("EXEC"), ["y"])
         check("BLMOVE cleanup", c.cmd("DEL", "blmdst", "blmdst2", "blmdst3"), 3)
+        # LPOP/RPOP count (Redis 6.2): the count form answers an
+        # array in pop order, count 0 and a missing key answer a
+        # nil array (not an empty array, not a nil bulk), a
+        # negative count errors, and only a real pop is logged or
+        # invalidates a WATCH. "after" is a string key.
+        check("RPUSH cntl1", c.cmd("RPUSH", "cntl1", "a", "b", "c", "d"), 4)
+        check("LPOP count 2", c.cmd("LPOP", "cntl1", "2"), ["a", "b"])
+        check("LPOP count left", c.cmd("LRANGE", "cntl1", "0", "-1"), ["c", "d"])
+        check("RPOP count 1 is array", c.cmd("RPOP", "cntl1", "1"), ["d"])
+        check("LPOP count zero", c.cmd("LPOP", "cntl1", "0"), None)
+        check("LPOP count zero popped nothing", c.cmd("LLEN", "cntl1"), 1)
+        check("LPOP over count", c.cmd("LPOP", "cntl1", "10"), ["c"])
+        check("EXISTS emptied by LPOP count", c.cmd("EXISTS", "cntl1"), 0)
+        check("RPUSH cntl2", c.cmd("RPUSH", "cntl2", "a", "b", "c"), 3)
+        check("RPOP count tail first", c.cmd("RPOP", "cntl2", "2"), ["c", "b"])
+        check("RPOP over count", c.cmd("RPOP", "cntl2", "99"), ["a"])
+        check("EXISTS emptied by RPOP count", c.cmd("EXISTS", "cntl2"), 0)
+        check("LPOP missing count", c.cmd("LPOP", "cntghost", "3"), None)
+        check("RPOP missing count zero", c.cmd("RPOP", "cntghost", "0"), None)
+        # The nil-array vs nil-bulk distinction is on the wire:
+        # count form missing/count-0 is *-1, bare missing is $-1.
+        c.s.sendall(b"*3\r\n$4\r\nLPOP\r\n$8\r\ncntghost\r\n$1\r\n3\r\n")
+        check("LPOP missing count wire nil array", c._read_line(), b"*-1")
+        check("RPUSH cntzero", c.cmd("RPUSH", "cntzero", "x"), 1)
+        c.s.sendall(b"*3\r\n$4\r\nRPOP\r\n$7\r\ncntzero\r\n$1\r\n0\r\n")
+        check("RPOP count zero wire nil array", c._read_line(), b"*-1")
+        c.s.sendall(b"*2\r\n$4\r\nLPOP\r\n$8\r\ncntghost\r\n")
+        check("LPOP missing bare wire nil bulk", c._read_line(), b"$-1")
+        check("LPOP negative count", c.cmd("LPOP", "cntzero", "-1"),
+              ("error", "ERR value is out of range, must be positive"))
+        check("RPOP negative count missing key",
+              c.cmd("RPOP", "cntghost", "-2"),
+              ("error", "ERR value is out of range, must be positive"))
+        check("LPOP bad count", c.cmd("LPOP", "cntzero", "xx"),
+              ("error", "ERR value is not an integer or out of range"))
+        check("LPOP count wrongtype", c.cmd("LPOP", "after", "2"), wrongtype)
+        check("RPOP count zero wrongtype", c.cmd("RPOP", "after", "0"),
+              wrongtype)
+        check("LPOP too many args", c.cmd("LPOP", "cntzero", "1", "2"),
+              ("error", "ERR wrong number of arguments for 'lpop' command"))
+        check("RPOP too many args", c.cmd("RPOP", "cntzero", "1", "2"),
+              ("error", "ERR wrong number of arguments for 'rpop' command"))
+        check("RPOP no args", c.cmd("RPOP"),
+              ("error", "ERR wrong number of arguments for 'rpop' command"))
+        check("cntzero untouched by errors", c.cmd("LRANGE", "cntzero", "0", "-1"),
+              ["x"])
+        # A partial count pop preserves the TTL.
+        check("RPUSH cntttl", c.cmd("RPUSH", "cntttl", "a", "b", "c"), 3)
+        check("PEXPIRE cntttl", c.cmd("PEXPIRE", "cntttl", "60000"), 1)
+        check("LPOP count ttl", c.cmd("LPOP", "cntttl", "2"), ["a", "b"])
+        check("PTTL kept after LPOP count", c.cmd("PTTL", "cntttl") > 0, True)
+        # WATCH: a real count pop invalidates, count 0 / missing
+        # count pops do not. MULTI queues the count form for EXEC.
+        cw = Client(PORT)
+        check("WATCH cntzero", c.cmd("WATCH", "cntzero"), "OK")
+        check("MULTI cntzero watch", c.cmd("MULTI"), "OK")
+        check("queued cntzero watch", c.cmd("SET", "cntwkey", "v"), "QUEUED")
+        check("LPOP count zero under watch", cw.cmd("LPOP", "cntzero", "0"),
+              None)
+        check("EXEC cntzero watch runs", c.cmd("EXEC"), ["OK"])
+        check("WATCH cntghost", c.cmd("WATCH", "cntghost"), "OK")
+        check("MULTI cntghost watch", c.cmd("MULTI"), "OK")
+        check("queued cntghost watch", c.cmd("SET", "cntwkey2", "v"), "QUEUED")
+        check("LPOP missing count under watch", cw.cmd("LPOP", "cntghost", "3"),
+              None)
+        check("EXEC cntghost watch runs", c.cmd("EXEC"), ["OK"])
+        check("WATCH cntttl", c.cmd("WATCH", "cntttl"), "OK")
+        check("MULTI cntttl watch", c.cmd("MULTI"), "OK")
+        check("queued cntttl watch", c.cmd("SET", "cntwkey3", "v"), "QUEUED")
+        check("RPOP count under watch", cw.cmd("RPOP", "cntttl", "1"), ["c"])
+        check("EXEC cntttl watch aborts", c.cmd("EXEC"), None)
+        check("cntwkey3 not set", c.cmd("EXISTS", "cntwkey3"), 0)
+        cw.close()
+        check("RPUSH cntmulti", c.cmd("RPUSH", "cntmulti", "a", "b", "c"), 3)
+        check("MULTI lpop count", c.cmd("MULTI"), "OK")
+        check("MULTI lpop count queued", c.cmd("LPOP", "cntmulti", "2"),
+              "QUEUED")
+        check("EXEC lpop count", c.cmd("EXEC"), [["a", "b"]])
+        # AOF: a real count pop is logged as the raw command (it
+        # replays deterministically); the count-0 and missing-key
+        # pops above logged nothing, so their unique key names
+        # never appear. cntzero was pushed, so only check the
+        # never-pushed ghost key and the exact cntl1 count record.
+        check("LPOP count aof ping", c.cmd("PING"), "PONG")
+        with open(os.path.join(DATA_DIR, "appendonly.aof"), "rb") as f:
+            aof_bytes = f.read()
+        check("AOF has LPOP count record",
+              b"$4\r\nLPOP\r\n$5\r\ncntl1\r\n$1\r\n2\r\n" in aof_bytes, True)
+        check("AOF has no missing count pop", b"cntghost" in aof_bytes, False)
+        check("LPOP count cleanup",
+              c.cmd("DEL", "cntzero", "cntmulti", "cntwkey", "cntwkey2"), 4)
         # ZRANDMEMBER. randzset holds x=1, y=2, z=3; the single-member
         # form is random, so the checks assert membership, not a
         # particular member, and the count forms sort before comparing.
@@ -6068,7 +6159,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.114.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.115.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
