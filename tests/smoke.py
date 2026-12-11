@@ -4840,6 +4840,144 @@ def main():
         check("EXEC bzpopmin empty nil", c.cmd("EXEC"), [None])
         cb.close()
         check("BLPOP cleanup", c.cmd("DEL", "blswt"), 1)
+        # BLMOVE: the blocking LMOVE on the same parked-client
+        # mechanism. One source, one destination, timeout last (a
+        # double, 0 waits forever); the reply is the moved element
+        # as a bulk string, and a timeout answers a nil bulk, not
+        # the nil array of the blocking pops. MULTI tries once.
+        cmds = c.cmd("COMMAND")
+        check("COMMAND lists BLMOVE", "BLMOVE" in cmds, True)
+        check("RPUSH blmsrc", c.cmd("RPUSH", "blmsrc", "a", "b", "c"), 3)
+        check("BLMOVE immediate left right",
+              c.cmd("BLMOVE", "blmsrc", "blmdst", "LEFT", "RIGHT", "5"), "a")
+        check("BLMOVE src after", c.cmd("LRANGE", "blmsrc", "0", "-1"), ["b", "c"])
+        check("BLMOVE dst after", c.cmd("LRANGE", "blmdst", "0", "-1"), ["a"])
+        check("BLMOVE immediate right left",
+              c.cmd("BLMOVE", "blmsrc", "blmdst", "RIGHT", "LEFT", "5"), "c")
+        check("BLMOVE dst head insert", c.cmd("LRANGE", "blmdst", "0", "-1"),
+              ["c", "a"])
+        check("BLMOVE same key rotates",
+              c.cmd("BLMOVE", "blmdst", "blmdst", "LEFT", "RIGHT", "0"), "c")
+        check("BLMOVE dst after rotate", c.cmd("LRANGE", "blmdst", "0", "-1"),
+              ["a", "c"])
+        check("BLMOVE last element",
+              c.cmd("BLMOVE", "blmsrc", "blmdst", "LEFT", "LEFT", "0"), "b")
+        check("BLMOVE emptied source gone", c.cmd("EXISTS", "blmsrc"), 0)
+        t0 = time.time()
+        check("BLMOVE timeout nil bulk",
+              c.cmd("BLMOVE", "blmsrc", "blmdst", "LEFT", "RIGHT", "0.3"), None)
+        check("BLMOVE timeout took ~300ms", 0.25 <= time.time() - t0 < 5, True)
+        check("BLMOVE timeout changed nothing",
+              c.cmd("LRANGE", "blmdst", "0", "-1"), ["b", "a", "c"])
+        # A real move is AOF-logged rewritten as the plain LMOVE it
+        # performed, never as BLMOVE, so replay never parks. The
+        # PING round trip lets the staged AOF batch flush first.
+        check("BLMOVE aof ping", c.cmd("PING"), "PONG")
+        with open(os.path.join(DATA_DIR, "appendonly.aof"), "rb") as f:
+            aof_bytes = f.read()
+        check("AOF has no BLMOVE record", b"BLMOVE" in aof_bytes, False)
+        check("AOF has LMOVE record", b"LMOVE" in aof_bytes, True)
+        # Parked waiter wakes on a push and moves exactly one.
+        cb = Client(PORT)
+        wake8 = {}
+        def blocked_blmove():
+            wake8["r"] = cb.cmd("BLMOVE", "blmsrc", "blmdst", "LEFT", "RIGHT", "0")
+        bt8 = threading.Thread(target=blocked_blmove)
+        bt8.start()
+        time.sleep(0.3)
+        check("BLMOVE wake push", c.cmd("RPUSH", "blmsrc", "x", "y"), 2)
+        bt8.join(timeout=6)
+        check("BLMOVE woken", bt8.is_alive(), False)
+        check("BLMOVE wake result", wake8.get("r"), "x")
+        check("BLMOVE wake moved one only",
+              c.cmd("LRANGE", "blmsrc", "0", "-1"), ["y"])
+        check("BLMOVE wake dst", c.cmd("LRANGE", "blmdst", "0", "-1"),
+              ["b", "a", "c", "x"])
+        # Wrong type errors at once when the move can be attempted:
+        # a wrong-type source, and a wrong-type destination while
+        # the source has an element (source left untouched). A
+        # missing source with a wrong-type destination parks and
+        # times out nil instead, as the destination is only
+        # checked once there is an element to move.
+        check("BLMOVE wrongtype source",
+              c.cmd("BLMOVE", "after", "blmdst", "LEFT", "RIGHT", "1"), wrongtype)
+        check("BLMOVE wrongtype dest",
+              c.cmd("BLMOVE", "blmsrc", "after", "LEFT", "RIGHT", "1"), wrongtype)
+        check("BLMOVE wrongtype dest src untouched",
+              c.cmd("LRANGE", "blmsrc", "0", "-1"), ["y"])
+        check("BLMOVE missing src wrongtype dest times out",
+              c.cmd("BLMOVE", "ghostlist", "after", "LEFT", "RIGHT", "0.3"), None)
+        # A destination that turns wrong-type while parked does not
+        # error or consume the element: the waiter stays parked,
+        # and deleting the destination lets the move land.
+        wake9 = {}
+        def blocked_blmove_dest_wrongtype():
+            wake9["r"] = cb.cmd("BLMOVE", "blmsrc2", "blmdst2",
+                                "LEFT", "RIGHT", "5")
+        bt9 = threading.Thread(target=blocked_blmove_dest_wrongtype)
+        bt9.start()
+        time.sleep(0.3)
+        check("BLMOVE parked dest becomes string", c.cmd("SET", "blmdst2", "s"), "OK")
+        check("BLMOVE parked src push", c.cmd("RPUSH", "blmsrc2", "z"), 1)
+        time.sleep(0.3)
+        check("BLMOVE dest wrongtype still parked", bt9.is_alive(), True)
+        check("BLMOVE dest wrongtype src untouched",
+              c.cmd("LRANGE", "blmsrc2", "0", "-1"), ["z"])
+        check("BLMOVE parked dest deleted", c.cmd("DEL", "blmdst2"), 1)
+        bt9.join(timeout=6)
+        check("BLMOVE dest fixed woken", bt9.is_alive(), False)
+        check("BLMOVE dest fixed result", wake9.get("r"), "z")
+        check("BLMOVE dest fixed dst", c.cmd("LRANGE", "blmdst2", "0", "-1"), ["z"])
+        check("BLMOVE dest fixed src gone", c.cmd("EXISTS", "blmsrc2"), 0)
+        # A source that turns wrong-type while parked is skipped
+        # the same way; once it is a list again the move lands.
+        wake10 = {}
+        def blocked_blmove_src_wrongtype():
+            wake10["r"] = cb.cmd("BLMOVE", "blmsrc3", "blmdst3",
+                                 "LEFT", "RIGHT", "5")
+        bt10 = threading.Thread(target=blocked_blmove_src_wrongtype)
+        bt10.start()
+        time.sleep(0.3)
+        check("BLMOVE parked src becomes string", c.cmd("SET", "blmsrc3", "s"), "OK")
+        time.sleep(0.3)
+        check("BLMOVE src wrongtype still parked", bt10.is_alive(), True)
+        check("BLMOVE parked src deleted", c.cmd("DEL", "blmsrc3"), 1)
+        check("BLMOVE parked src push", c.cmd("RPUSH", "blmsrc3", "w"), 1)
+        bt10.join(timeout=6)
+        check("BLMOVE src fixed woken", bt10.is_alive(), False)
+        check("BLMOVE src fixed result", wake10.get("r"), "w")
+        check("BLMOVE src fixed dst", c.cmd("LRANGE", "blmdst3", "0", "-1"), ["w"])
+        cb.close()
+        check("BLMOVE negative timeout",
+              c.cmd("BLMOVE", "blmsrc", "blmdst", "LEFT", "RIGHT", "-1"),
+              ("error", "ERR timeout is negative"))
+        check("BLMOVE bad timeout",
+              c.cmd("BLMOVE", "blmsrc", "blmdst", "LEFT", "RIGHT", "xx"),
+              ("error", "ERR timeout is not a float or out of range"))
+        check("BLMOVE bad from direction",
+              c.cmd("BLMOVE", "blmsrc", "blmdst", "UP", "RIGHT", "1"),
+              ("error", "ERR syntax error"))
+        check("BLMOVE bad to direction",
+              c.cmd("BLMOVE", "blmsrc", "blmdst", "LEFT", "DOWN", "1"),
+              ("error", "ERR syntax error"))
+        check("BLMOVE no args", c.cmd("BLMOVE"),
+              ("error", "ERR wrong number of arguments for 'blmove' command"))
+        check("BLMOVE too many args",
+              c.cmd("BLMOVE", "blmsrc", "blmdst", "LEFT", "RIGHT", "1", "extra"),
+              ("error", "ERR wrong number of arguments for 'blmove' command"))
+        # In MULTI, BLMOVE tries once at EXEC: nil when the source
+        # is empty, a move when data is there, never a block.
+        check("MULTI blmove", c.cmd("MULTI"), "OK")
+        check("MULTI blmove queued",
+              c.cmd("BLMOVE", "ghostlist", "blmdst", "LEFT", "RIGHT", "5"),
+              "QUEUED")
+        check("EXEC blmove empty nil", c.cmd("EXEC"), [None])
+        check("MULTI blmove data", c.cmd("MULTI"), "OK")
+        check("MULTI blmove data queued",
+              c.cmd("BLMOVE", "blmsrc", "blmdst", "LEFT", "RIGHT", "5"),
+              "QUEUED")
+        check("EXEC blmove data moves", c.cmd("EXEC"), ["y"])
+        check("BLMOVE cleanup", c.cmd("DEL", "blmdst", "blmdst2", "blmdst3"), 3)
         # ZRANDMEMBER. randzset holds x=1, y=2, z=3; the single-member
         # form is random, so the checks assert membership, not a
         # particular member, and the count forms sort before comparing.
@@ -5930,7 +6068,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.113.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.114.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

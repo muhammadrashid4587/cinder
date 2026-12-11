@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.113.0.
+Version 0.114.0.
 
 ## Why
 
@@ -97,6 +97,7 @@ OK
 | `LPUSHX key e [e ...]`, `RPUSHX key e [e ...]` | Push to head / tail only when the key already holds a list; returns the new length, `0` when the key is missing (creates nothing, logs nothing) |
 | `LTRIM key start stop` | Keep only elements from `start` to `stop` inclusive, negative indexes from the end; an empty range deletes the key; preserves the TTL |
 | `LMOVE source dest LEFT\|RIGHT LEFT\|RIGHT` | Move the head or tail element of `source` to the head or tail of `dest` (creating `dest` when missing); returns the moved element, `nil` when the source is missing or empty; emptying the source deletes it; same-key moves rotate the list; the destination keeps its TTL |
+| `BLMOVE source dest LEFT\|RIGHT LEFT\|RIGHT timeout` | Blocking `LMOVE`: moves at once when the source has an element, otherwise parks the client until a push makes the source non-empty or `timeout` seconds (a double, last argument; `0` waits forever) pass, answering the moved element as a bulk string, or a nil bulk (not a nil array) on timeout; same-key moves rotate; a wrong-type source, or a wrong-type destination once the source has an element, errors at once and leaves the source untouched, while a key that turns wrong-type while parked is skipped on re-check, so fixing it while the element is still there can still release the waiter; inside `MULTI` it tries once at `EXEC` instead of blocking |
 | `LMPOP numkeys key [key ...] <LEFT \| RIGHT> [COUNT count]` | Pop `count` (default 1, must be positive) elements from the head (`LEFT`) or tail (`RIGHT`) of the first non-empty list in the key list, answering `[key, [element, ...]]`, or `nil` when every key is missing/empty; a count past the end pops the whole list and popping the last element deletes the key; keys are scanned in order, so a wrong-type key met before any non-empty list is a `WRONGTYPE` error and keys after the one popped from are never looked at. |
 | `BLMPOP timeout numkeys key [key ...] <LEFT \| RIGHT> [COUNT count]` | Blocking `LMPOP`: pops at once when a key can pop, otherwise parks the client until a push makes a key poppable or `timeout` seconds (a double; `0` waits forever) pass, answering a nil array on timeout; `COUNT` pops up to that many of what is there at wake time, it does not wait for the full count; a wrong-type key errors at once, and one that turns wrong-type while parked is skipped so a later key can still release the waiter; inside `MULTI` it tries once at `EXEC` instead of blocking |
 | `BLPOP key [key ...] timeout`, `BRPOP key [key ...] timeout` | Blocking single-element pop from the head (`BLPOP`) or tail (`BRPOP`) of the first non-empty list in the key list, answering flat `[key, element]`; when every key is missing/empty the client parks until a push makes a key poppable or `timeout` seconds (a double, last argument; `0` waits forever) pass, answering a nil array on timeout; a wrong-type key met before any non-empty list errors at once, and one that turns wrong-type while parked is skipped so a later key can still release the waiter; inside `MULTI` it tries once at `EXEC` instead of blocking |
@@ -2667,3 +2668,43 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       the remaining blocking-command gap. Next: `BLMOVE` on the
       parked mechanism, or audit the remaining Redis
       list/zset commands for the next gap.
+- [x] `BLMOVE` (0.114.0): the blocking form of `LMOVE`, as in
+      Redis 6.2 — `BLMOVE source dest <LEFT|RIGHT> <LEFT|RIGHT>
+      timeout`, retiring the last blocking-command gap of
+      0.113.0, on the same parked-client mechanism as
+      `BLMPOP`/`BLPOP` (`MpopBlock` grew a move mode: source in
+      `keys[0]`, an owned destination, and the to-side). It moves
+      at once when the source has an element (creating the
+      destination, emptying deletes the source, same-key moves
+      rotate, destination keeps its TTL — all `store_lmove`
+      semantics), otherwise parks until a push makes the source
+      non-empty. `timeout` is last, seconds as a double (`0`
+      waits forever, negative is `timeout is negative`,
+      non-numeric is `timeout is not a float or out of range`);
+      a timeout answers a nil bulk, not the nil array of the
+      blocking pops, and changes nothing. A wrong-type source,
+      or a wrong-type destination once the source has an
+      element, errors at once and leaves the source untouched;
+      a missing source with a wrong-type destination parks and
+      times out nil, because the destination is only checked
+      once there is an element to move. A source or destination
+      that turns wrong-type while parked is skipped on re-check
+      instead of erroring the waiter, so fixing it (deleting
+      the destination, the source becoming a list again) while
+      the element is still there can still release the waiter,
+      and otherwise it simply times out — the same choice as
+      `BLMPOP`/`BLPOP`. A real move is AOF-logged and replicated
+      rewritten as the plain `LMOVE` it performed (verified in
+      the AOF: no `BLMOVE` record), so replay and replicas never
+      park; a nil move logs nothing and invalidates no `WATCH`.
+      Inside `MULTI` it tries once at `EXEC` and answers nil
+      when the source is empty, as in Redis. That completes the
+      blocking list/zset family (`BLPOP`/`BRPOP`/`BLMPOP`/
+      `BZMPOP`/`BZPOPMIN`/`BZPOPMAX`/`BLMOVE`). Limitations: the
+      same polling re-check as the other blocking commands (at
+      most one loop iteration / 100 ms epoll timeout of wake
+      latency, waiter order is client-array order, which
+      compaction on disconnect can perturb), and no deprecated
+      `BRPOPLPUSH` alias. Next: audit the remaining Redis
+      list/zset commands for the next gap (for example the
+      `LPOP`/`RPOP` count argument).
