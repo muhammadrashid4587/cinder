@@ -4746,6 +4746,100 @@ def main():
               ("error", "ERR syntax error"))
         cb.close()
         check("BLMPOP cleanup", c.cmd("DEL", "blwt"), 1)
+        # BLPOP/BRPOP/BZPOPMIN/BZPOPMAX: the single-element blocking
+        # pops on the same parked-client mechanism. Keys scan in
+        # order, the timeout is last (a double, 0 waits forever),
+        # exactly one element pops, and the reply is flat:
+        # [key, element] / [key, member, score]. Timeout answers a
+        # nil array; MULTI tries once at EXEC.
+        cmds = c.cmd("COMMAND")
+        check("COMMAND lists BLPOP/BRPOP/BZPOPMIN/BZPOPMAX",
+              all(n in cmds for n in ("BLPOP", "BRPOP", "BZPOPMIN", "BZPOPMAX")), True)
+        check("RPUSH bls1", c.cmd("RPUSH", "bls1", "a", "b", "c"), 3)
+        check("BLPOP immediate scans keys", c.cmd("BLPOP", "ghostlist", "bls1", "5"),
+              ["bls1", "a"])
+        check("BRPOP immediate tail", c.cmd("BRPOP", "bls1", "5"), ["bls1", "c"])
+        check("BLPOP last element", c.cmd("BLPOP", "bls1", "0"), ["bls1", "b"])
+        check("BLPOP emptied key gone", c.cmd("EXISTS", "bls1"), 0)
+        t0 = time.time()
+        check("BLPOP timeout nil", c.cmd("BLPOP", "bls1", "0.3"), None)
+        check("BLPOP timeout took ~300ms", 0.25 <= time.time() - t0 < 5, True)
+        cb = Client(PORT)
+        wake5 = {}
+        def blocked_blpop():
+            wake5["r"] = cb.cmd("BRPOP", "bls1", "bls2", "0")
+        bt5 = threading.Thread(target=blocked_blpop)
+        bt5.start()
+        time.sleep(0.3)
+        check("BRPOP wake push", c.cmd("LPUSH", "bls2", "x", "y"), 2)
+        bt5.join(timeout=6)
+        check("BRPOP woken", bt5.is_alive(), False)
+        check("BRPOP wake result tail of later key", wake5.get("r"), ["bls2", "x"])
+        check("BLPOP leftover", c.cmd("BLPOP", "bls2", "1"), ["bls2", "y"])
+        # A key turning wrong-type while parked is skipped, as with
+        # BLMPOP, so a later key can still release the waiter.
+        wake6 = {}
+        def blocked_blpop_wrongtype():
+            wake6["r"] = cb.cmd("BLPOP", "blswt", "bls3", "5")
+        bt6 = threading.Thread(target=blocked_blpop_wrongtype)
+        bt6.start()
+        time.sleep(0.3)
+        check("BLPOP parked key becomes string", c.cmd("SET", "blswt", "s"), "OK")
+        check("BLPOP parked later key push", c.cmd("RPUSH", "bls3", "z"), 1)
+        bt6.join(timeout=6)
+        check("BLPOP wrongtype skipped result", wake6.get("r"), ["bls3", "z"])
+        check("BLPOP wrongtype immediate", c.cmd("BLPOP", "after", "bls3", "1"), wrongtype)
+        check("BRPOP wrongtype immediate", c.cmd("BRPOP", "after", "1"), wrongtype)
+        check("BLPOP negative timeout", c.cmd("BLPOP", "bls3", "-1"),
+              ("error", "ERR timeout is negative"))
+        check("BLPOP bad timeout", c.cmd("BLPOP", "bls3", "xx"),
+              ("error", "ERR timeout is not a float or out of range"))
+        check("BLPOP no args", c.cmd("BLPOP"),
+              ("error", "ERR wrong number of arguments for 'blpop' command"))
+        check("BRPOP key only", c.cmd("BRPOP", "bls3"),
+              ("error", "ERR wrong number of arguments for 'brpop' command"))
+        # In MULTI, BLPOP tries once at EXEC: nil when empty, a pop
+        # when data is there, never a block.
+        check("MULTI blpop", c.cmd("MULTI"), "OK")
+        check("MULTI blpop queued", c.cmd("BLPOP", "bls3", "5"), "QUEUED")
+        check("EXEC blpop empty nil", c.cmd("EXEC"), [None])
+        check("RPUSH bls3 multi", c.cmd("RPUSH", "bls3", "m"), 1)
+        check("MULTI brpop data", c.cmd("MULTI"), "OK")
+        check("MULTI brpop queued", c.cmd("BRPOP", "bls3", "5"), "QUEUED")
+        check("EXEC brpop data pops", c.cmd("EXEC"), [["bls3", "m"]])
+        # BZPOPMIN/BZPOPMAX mirror BLPOP/BRPOP over sorted sets.
+        check("ZADD bzs1", c.cmd("ZADD", "bzs1", "1", "a", "2", "b", "3", "c"), 3)
+        check("BZPOPMIN immediate scans keys", c.cmd("BZPOPMIN", "ghostzset", "bzs1", "5"),
+              ["bzs1", "a", "1"])
+        check("BZPOPMAX immediate", c.cmd("BZPOPMAX", "bzs1", "5"), ["bzs1", "c", "3"])
+        check("BZPOPMIN last member", c.cmd("BZPOPMIN", "bzs1", "0"), ["bzs1", "b", "2"])
+        check("BZPOPMIN emptied key gone", c.cmd("EXISTS", "bzs1"), 0)
+        t0 = time.time()
+        check("BZPOPMAX timeout nil", c.cmd("BZPOPMAX", "bzs1", "0.3"), None)
+        check("BZPOPMAX timeout took ~300ms", 0.25 <= time.time() - t0 < 5, True)
+        wake7 = {}
+        def blocked_bzpopmin():
+            wake7["r"] = cb.cmd("BZPOPMIN", "bzs2", "0")
+        bt7 = threading.Thread(target=blocked_bzpopmin)
+        bt7.start()
+        time.sleep(0.3)
+        check("BZPOPMIN wake zadd", c.cmd("ZADD", "bzs2", "7", "z", "9", "w"), 2)
+        bt7.join(timeout=6)
+        check("BZPOPMIN woken", bt7.is_alive(), False)
+        check("BZPOPMIN wake result one member", wake7.get("r"), ["bzs2", "z", "7"])
+        check("BZPOPMAX leftover", c.cmd("BZPOPMAX", "bzs2", "1"), ["bzs2", "w", "9"])
+        check("BZPOPMIN wrongtype immediate", c.cmd("BZPOPMIN", "after", "1"), wrongtype)
+        check("BZPOPMAX negative timeout", c.cmd("BZPOPMAX", "bzs2", "-0.5"),
+              ("error", "ERR timeout is negative"))
+        check("BZPOPMIN bad timeout", c.cmd("BZPOPMIN", "bzs2", "xx"),
+              ("error", "ERR timeout is not a float or out of range"))
+        check("BZPOPMAX no args", c.cmd("BZPOPMAX"),
+              ("error", "ERR wrong number of arguments for 'bzpopmax' command"))
+        check("MULTI bzpopmin", c.cmd("MULTI"), "OK")
+        check("MULTI bzpopmin queued", c.cmd("BZPOPMIN", "bzs2", "5"), "QUEUED")
+        check("EXEC bzpopmin empty nil", c.cmd("EXEC"), [None])
+        cb.close()
+        check("BLPOP cleanup", c.cmd("DEL", "blswt"), 1)
         # ZRANDMEMBER. randzset holds x=1, y=2, z=3; the single-member
         # form is random, so the checks assert membership, not a
         # particular member, and the count forms sort before comparing.
@@ -5836,7 +5930,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.112.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.113.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

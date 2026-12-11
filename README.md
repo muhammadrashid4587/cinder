@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.112.0.
+Version 0.113.0.
 
 ## Why
 
@@ -99,6 +99,7 @@ OK
 | `LMOVE source dest LEFT\|RIGHT LEFT\|RIGHT` | Move the head or tail element of `source` to the head or tail of `dest` (creating `dest` when missing); returns the moved element, `nil` when the source is missing or empty; emptying the source deletes it; same-key moves rotate the list; the destination keeps its TTL |
 | `LMPOP numkeys key [key ...] <LEFT \| RIGHT> [COUNT count]` | Pop `count` (default 1, must be positive) elements from the head (`LEFT`) or tail (`RIGHT`) of the first non-empty list in the key list, answering `[key, [element, ...]]`, or `nil` when every key is missing/empty; a count past the end pops the whole list and popping the last element deletes the key; keys are scanned in order, so a wrong-type key met before any non-empty list is a `WRONGTYPE` error and keys after the one popped from are never looked at. |
 | `BLMPOP timeout numkeys key [key ...] <LEFT \| RIGHT> [COUNT count]` | Blocking `LMPOP`: pops at once when a key can pop, otherwise parks the client until a push makes a key poppable or `timeout` seconds (a double; `0` waits forever) pass, answering a nil array on timeout; `COUNT` pops up to that many of what is there at wake time, it does not wait for the full count; a wrong-type key errors at once, and one that turns wrong-type while parked is skipped so a later key can still release the waiter; inside `MULTI` it tries once at `EXEC` instead of blocking |
+| `BLPOP key [key ...] timeout`, `BRPOP key [key ...] timeout` | Blocking single-element pop from the head (`BLPOP`) or tail (`BRPOP`) of the first non-empty list in the key list, answering flat `[key, element]`; when every key is missing/empty the client parks until a push makes a key poppable or `timeout` seconds (a double, last argument; `0` waits forever) pass, answering a nil array on timeout; a wrong-type key met before any non-empty list errors at once, and one that turns wrong-type while parked is skipped so a later key can still release the waiter; inside `MULTI` it tries once at `EXEC` instead of blocking |
 | `SADD key member [member ...]` | Add to set; returns number added (duplicates ignored); creates the set |
 | `SREM key member [member ...]` | Remove from set; returns number removed; emptying the set deletes the key |
 | `SMEMBERS key` | All members (insertion order) |
@@ -192,6 +193,7 @@ OK
 | `ZPOPMIN key [count]`, `ZPOPMAX key [count]` | Remove and return the lowest- / highest-scoring member(s) with their scores, flat `[member, score, ...]`; `count` defaults to 1 and must be positive, a count past the end pops the whole set, an empty array when missing, and popping the last member deletes the key |
 | `ZMPOP numkeys key [key ...] <MIN \| MAX> [COUNT count]` | Pop `count` (default 1, must be positive) lowest- (`MIN`) or highest-scoring (`MAX`) members from the first non-empty sorted set in the key list, answering `[key, [[member, score], ...]]` with nested pairs (unlike `ZPOPMIN`'s flat array), or `nil` when every key is missing/empty; a count past the end pops the whole set and popping the last member deletes the key; keys are scanned in order, so a wrong-type key met before any non-empty set is a `WRONGTYPE` error and keys after the one popped from are never looked at. |
 | `BZMPOP timeout numkeys key [key ...] <MIN \| MAX> [COUNT count]` | Blocking `ZMPOP`, with the same parking, timeout, `COUNT`, wrong-type, and `MULTI` behaviour as `BLMPOP` |
+| `BZPOPMIN key [key ...] timeout`, `BZPOPMAX key [key ...] timeout` | Blocking single-element pop of the lowest- (`BZPOPMIN`) or highest-scoring (`BZPOPMAX`) member of the first non-empty sorted set in the key list, answering flat `[key, member, score]`, with the same parking, timeout, wrong-type, and `MULTI` behaviour as `BLPOP` |
 | `ZRANDMEMBER key [count [WITHSCORES]]` | A random member (bulk reply, `nil` when missing), or `count` of them as an array; a positive count returns distinct members (at most the whole set), a negative count samples with replacement so members may repeat, `0` returns an empty array, and `WITHSCORES` interleaves each score after its member |
 | `ZSCAN key cursor [MATCH pattern] [COUNT n] [WITHSCORES]` | Cursor-based iteration over a sorted set's members, in (score, member) order: start at cursor `0`, repeat with the returned cursor until it comes back `0`; each call returns the next cursor and an array of matching members; `MATCH` filters member names with the same glob as `KEYS`, `COUNT` (default 10) is a hint for how many matching members to return per call, `WITHSCORES` interleaves each score after its member |
 | `KEYS pattern` | Glob match (`*` and `?`) |
@@ -2634,4 +2636,34 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       no single-key `BLPOP`/`BRPOP`/`BZPOPMIN`/`BZPOPMAX` — the
       parked mechanism now exists to build them on. Next: those
       single-key blocking pops, or audit the remaining Redis
+      list/zset commands for the next gap.
+- [x] `BLPOP` / `BRPOP` / `BZPOPMIN` / `BZPOPMAX` (0.113.0): the
+      single-element blocking pops, retiring the last limitation
+      of 0.112.0, on the same parked-client mechanism as
+      `BLMPOP`/`BZMPOP` — `BLPOP key [key ...] timeout` (and
+      `BRPOP`, `BZPOPMIN`, `BZPOPMAX`) scans the keys in order,
+      pops exactly one element/member from the first non-empty
+      list/sorted set, and answers flat (`[key, element]` /
+      `[key, member, score]`, not the nested multi-key reply).
+      `timeout` is last, seconds as a double (`0` waits forever,
+      negative is `timeout is negative`, non-numeric is
+      `timeout is not a float or out of range`); a timeout
+      answers a nil array and changes nothing. Data already
+      there pops at once, a wrong-type key met before any
+      poppable key errors at once, and one that turns wrong-type
+      while parked is skipped on re-check so a later key can
+      still release the waiter — the same choices as `BLMPOP`.
+      `mpop_parse`/`mpop_try` grew a `single` mode (count fixed
+      at 1, flat reply) and record which key popped, so a real
+      pop is AOF-logged and replicated rewritten as the plain
+      `LPOP`/`RPOP`/`ZPOPMIN`/`ZPOPMAX` on that key — replay and
+      replicas never park, and a nil pop logs nothing and
+      invalidates no `WATCH`. Inside `MULTI` the command tries
+      once at `EXEC` and answers nil when empty, as in Redis.
+      Limitations: the same polling re-check as `BLMPOP` (at
+      most one loop iteration / 100 ms epoll timeout of wake
+      latency, waiter order is client-array order), and there
+      is still no `BLMOVE` — the blocking form of `LMOVE` is
+      the remaining blocking-command gap. Next: `BLMOVE` on the
+      parked mechanism, or audit the remaining Redis
       list/zset commands for the next gap.
