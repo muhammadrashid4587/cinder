@@ -2757,6 +2757,119 @@ int store_ltrim(Store *s, const char *key, long long start, long long stop) {
     return 0;
 }
 
+int store_lpos(Store *s, const char *key, const char *elem,
+               long long rank, long long count, long long maxlen,
+               long long **out, size_t *n_out) {
+    *out = NULL;
+    *n_out = 0;
+    Entry *e = store_find(s, key, NULL);
+    if (!e) return 0;
+    if (e->type != ENTRY_LIST) return -1;
+    entry_access(s, e);
+    List *l = e->list;
+    if (l->len == 0) return 0;
+    /* count -1 (no COUNT) collects one index, 0 collects them
+       all, a positive count caps the collection; never allocate
+       for more indexes than the list has elements. */
+    size_t cap = l->len;
+    if (count == -1) cap = 1;
+    else if (count > 0 && (unsigned long long)count < (unsigned long long)cap)
+        cap = (size_t)count;
+    long long *res = malloc(cap * sizeof(long long));
+    if (!res) return -2;
+    /* Examine at most maxlen elements from the search end (the
+       head for a positive rank, the tail for a negative one);
+       maxlen 0, or one past the end, examines the whole list. */
+    size_t examine = l->len;
+    if (maxlen > 0 && (unsigned long long)maxlen < (unsigned long long)examine)
+        examine = (size_t)maxlen;
+    /* Matches to skip before the rank-th one. The magnitude is
+       taken unsigned so rank LLONG_MIN cannot overflow. */
+    unsigned long long skip = rank > 0
+        ? (unsigned long long)rank - 1
+        : (unsigned long long)(-(rank + 1));
+    size_t n = 0;
+    for (size_t i = 0; i < examine && n < cap; i++) {
+        size_t idx = rank > 0 ? i : l->len - 1 - i;
+        if (strcmp(l->items[(l->head + idx) % l->cap], elem) != 0)
+            continue;
+        if (skip > 0) {
+            skip--;
+            continue;
+        }
+        res[n++] = (long long)idx;
+    }
+    if (n == 0) {
+        free(res);
+        return 0;
+    }
+    *out = res;
+    *n_out = n;
+    return 0;
+}
+
+long long store_lrem(Store *s, const char *key, long long count,
+                     const char *elem) {
+    Entry **pp = NULL;
+    Entry *e = store_find(s, key, &pp);
+    if (!e) return 0;
+    if (e->type != ENTRY_LIST) return -1;
+    List *l = e->list;
+    /* How many matches to remove, and (for a negative count) how
+       many head-side matches to keep so the removals come off the
+       tail. The magnitude is taken unsigned so count LLONG_MIN
+       cannot overflow; a magnitude past the match count removes
+       every match. */
+    unsigned long long want;
+    unsigned long long keep_matches = 0;
+    if (count == 0) {
+        want = (unsigned long long)l->len;
+    } else if (count > 0) {
+        want = (unsigned long long)count;
+    } else {
+        want = (unsigned long long)(-(count + 1)) + 1;
+        unsigned long long matches = 0;
+        for (size_t i = 0; i < l->len; i++)
+            if (strcmp(l->items[(l->head + i) % l->cap], elem) == 0)
+                matches++;
+        if (want < matches) keep_matches = matches - want;
+    }
+    /* Compact in place in logical order: the write slot never
+       passes the read slot, so a survivor is only ever moved into
+       a slot that has already been read, and the circular layout
+       (head offset included) survives untouched. No allocation,
+       so there is no out-of-memory path. */
+    size_t write = 0;
+    unsigned long long removed = 0;
+    for (size_t i = 0; i < l->len; i++) {
+        char *item = l->items[(l->head + i) % l->cap];
+        if (strcmp(item, elem) == 0 && removed < want) {
+            if (keep_matches > 0) {
+                keep_matches--;
+            } else {
+                free(item);
+                removed++;
+                continue;
+            }
+        }
+        if (write != i)
+            l->items[(l->head + write) % l->cap] = item;
+        write++;
+    }
+    if (removed == 0) return 0; /* no change: touch nothing */
+    l->len = write;
+    if (l->len == 0) {
+        /* A list emptied by removal is gone, as in Redis. */
+        *pp = e->next;
+        store_drop_entry(s, e);
+        s->count--;
+    } else {
+        entry_access(s, e);
+        entry_touch(s, e);
+    }
+    return (long long)removed;
+}
+
 /* Move one element from source to dest, as in Redis: from_head picks
    the head (LEFT) or the tail (RIGHT) of the source, to_head the
    head or tail of the destination. The source is deleted when

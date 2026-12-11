@@ -474,6 +474,31 @@ long long store_rpushx(Store *s, const char *key, const char *elem);
    (trimmed, or deleted by an empty range), 1 when the key is
    missing, -1 = wrong type, -2 = out of memory. */
 int store_ltrim(Store *s, const char *key, long long start, long long stop);
+/* Indexes of the elements equal to elem, as in Redis LPOS. rank
+   picks the match to start from: 1 is the first match from the
+   head, 2 the second, -1 the first from the tail, and so on (the
+   caller rejects rank 0). count is -1 when no COUNT was given
+   (collect just the rank-th match), 0 for every match from the
+   rank-th on, or a positive cap on how many to collect. maxlen
+   limits how many elements are examined from the search end
+   (0 = the whole list). Indexes come back in search order, so a
+   negative rank yields descending indexes. Returns 0 on success
+   (*out is a malloc'd array of *n_out indexes, both empty when
+   the key is missing or nothing matches), -1 = wrong type,
+   -2 = out of memory. Read-only: it does not create the key. */
+int store_lpos(Store *s, const char *key, const char *elem,
+               long long rank, long long count, long long maxlen,
+               long long **out, size_t *n_out);
+/* Remove elements equal to elem, as in Redis LREM: a positive
+   count removes up to count of them from the head, a negative
+   count up to -count from the tail, and 0 removes every one.
+   Removing the last element deletes the key (leaving a tombstone,
+   so a WATCH sees it); a partial removal preserves the TTL and
+   touches the entry's version once; removing nothing touches
+   nothing. Returns how many were removed (0 when the key is
+   missing), or -1 = wrong type. */
+long long store_lrem(Store *s, const char *key, long long count,
+                     const char *elem);
 /* Move one element from source to dest: from_head picks the head
    (LEFT) or the tail (RIGHT) of the source, to_head the head or
    tail of the destination. The source is deleted when emptied; the

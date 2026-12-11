@@ -5069,6 +5069,129 @@ def main():
         check("AOF has no missing count pop", b"cntghost" in aof_bytes, False)
         check("LPOP count cleanup",
               c.cmd("DEL", "cntzero", "cntmulti", "cntwkey", "cntwkey2"), 4)
+        # LPOS / LREM: the last two ordinary list commands.
+        # poslist is a b a c a b, so a sits at 0/2/4 and b at 1/5.
+        # "after" is a string key.
+        check("RPUSH poslist", c.cmd("RPUSH", "poslist", "a", "b", "a", "c", "a", "b"), 6)
+        check("LPOS first", c.cmd("LPOS", "poslist", "a"), 0)
+        check("LPOS rank 2", c.cmd("LPOS", "poslist", "a", "RANK", "2"), 2)
+        check("LPOS rank 3", c.cmd("LPOS", "poslist", "a", "RANK", "3"), 4)
+        check("LPOS rank -1", c.cmd("LPOS", "poslist", "a", "RANK", "-1"), 4)
+        check("LPOS rank -2", c.cmd("LPOS", "poslist", "a", "RANK", "-2"), 2)
+        check("LPOS rank past matches", c.cmd("LPOS", "poslist", "a", "RANK", "4"), None)
+        check("LPOS count 0 all", c.cmd("LPOS", "poslist", "a", "COUNT", "0"), [0, 2, 4])
+        check("LPOS count 2", c.cmd("LPOS", "poslist", "a", "COUNT", "2"), [0, 2])
+        check("LPOS rank 2 count 0",
+              c.cmd("LPOS", "poslist", "a", "RANK", "2", "COUNT", "0"), [2, 4])
+        check("LPOS rank -1 count 0 descends",
+              c.cmd("LPOS", "poslist", "a", "RANK", "-1", "COUNT", "0"), [4, 2, 0])
+        check("LPOS rank -2 count 2",
+              c.cmd("LPOS", "poslist", "a", "RANK", "-2", "COUNT", "2"), [2, 0])
+        check("LPOS maxlen cuts search", c.cmd("LPOS", "poslist", "c", "MAXLEN", "3"), None)
+        check("LPOS maxlen reaches", c.cmd("LPOS", "poslist", "c", "MAXLEN", "4"), 3)
+        check("LPOS maxlen 0 unlimited", c.cmd("LPOS", "poslist", "b", "MAXLEN", "0"), 1)
+        check("LPOS rank -1 maxlen 1 tail",
+              c.cmd("LPOS", "poslist", "b", "RANK", "-1", "MAXLEN", "1"), 5)
+        check("LPOS rank -1 maxlen 1 misses a",
+              c.cmd("LPOS", "poslist", "a", "RANK", "-1", "MAXLEN", "1"), None)
+        check("LPOS no match", c.cmd("LPOS", "poslist", "zzz"), None)
+        check("LPOS no match count", c.cmd("LPOS", "poslist", "zzz", "COUNT", "0"), [])
+        check("LPOS missing", c.cmd("LPOS", "lposghost", "a"), None)
+        check("LPOS missing count", c.cmd("LPOS", "lposghost", "a", "COUNT", "3"), [])
+        check("LPOS wrongtype", c.cmd("LPOS", "after", "a"), wrongtype)
+        check("LPOS rank zero", c.cmd("LPOS", "poslist", "a", "RANK", "0"),
+              ("error", "ERR RANK can't be zero: use 1 to start from the first match, 2 from the second ..., or use negative ranks to start from the end of the list"))
+        check("LPOS count negative", c.cmd("LPOS", "poslist", "a", "COUNT", "-1"),
+              ("error", "ERR COUNT can't be negative"))
+        check("LPOS maxlen negative", c.cmd("LPOS", "poslist", "a", "MAXLEN", "-1"),
+              ("error", "ERR MAXLEN can't be negative"))
+        check("LPOS bad option", c.cmd("LPOS", "poslist", "a", "BOGUS", "1"),
+              ("error", "ERR syntax error"))
+        check("LPOS option missing value", c.cmd("LPOS", "poslist", "a", "RANK"),
+              ("error", "ERR syntax error"))
+        check("LPOS bad rank", c.cmd("LPOS", "poslist", "a", "RANK", "xx"),
+              ("error", "ERR value is not an integer or out of range"))
+        check("LPOS no args", c.cmd("LPOS"),
+              ("error", "ERR wrong number of arguments for 'lpos' command"))
+        # LREM: positive count from the head, negative from the
+        # tail, 0 removes every match.
+        check("RPUSH remlist", c.cmd("RPUSH", "remlist", "a", "b", "a", "c", "a", "b"), 6)
+        check("LREM 2 a", c.cmd("LREM", "remlist", "2", "a"), 2)
+        check("remlist after LREM 2 a", c.cmd("LRANGE", "remlist", "0", "-1"),
+              ["b", "c", "a", "b"])
+        check("LREM -1 b", c.cmd("LREM", "remlist", "-1", "b"), 1)
+        check("remlist after LREM -1 b", c.cmd("LRANGE", "remlist", "0", "-1"),
+              ["b", "c", "a"])
+        check("LREM 0 a", c.cmd("LREM", "remlist", "0", "a"), 1)
+        check("remlist after LREM 0 a", c.cmd("LRANGE", "remlist", "0", "-1"), ["b", "c"])
+        check("LREM no match", c.cmd("LREM", "remlist", "5", "zzz"), 0)
+        check("LREM missing", c.cmd("LREM", "lremghost", "1", "a"), 0)
+        check("LREM wrongtype", c.cmd("LREM", "after", "1", "a"), wrongtype)
+        check("LREM bad count", c.cmd("LREM", "remlist", "xx", "a"),
+              ("error", "ERR value is not an integer or out of range"))
+        check("LREM too few args", c.cmd("LREM", "remlist", "1"),
+              ("error", "ERR wrong number of arguments for 'lrem' command"))
+        check("RPUSH remneg", c.cmd("RPUSH", "remneg", "a", "b", "a"), 3)
+        check("LREM over negative count", c.cmd("LREM", "remneg", "-99", "a"), 2)
+        check("remneg after over LREM", c.cmd("LRANGE", "remneg", "0", "-1"), ["b"])
+        check("RPUSH remall", c.cmd("RPUSH", "remall", "a", "a"), 2)
+        check("LREM empties", c.cmd("LREM", "remall", "0", "a"), 2)
+        check("EXISTS emptied by LREM", c.cmd("EXISTS", "remall"), 0)
+        # A partial removal preserves the TTL.
+        check("RPUSH remttl", c.cmd("RPUSH", "remttl", "a", "b", "a"), 3)
+        check("PEXPIRE remttl", c.cmd("PEXPIRE", "remttl", "60000"), 1)
+        check("LREM ttl", c.cmd("LREM", "remttl", "1", "a"), 1)
+        check("PTTL kept after LREM", c.cmd("PTTL", "remttl") > 0, True)
+        # A rotated circular buffer (head offset moved by LPOP /
+        # LPUSH): circlist ends up y a x a x.
+        check("RPUSH circlist", c.cmd("RPUSH", "circlist", "x", "a", "x", "a", "x"), 5)
+        check("LPOP circlist", c.cmd("LPOP", "circlist"), "x")
+        check("LPUSH circlist", c.cmd("LPUSH", "circlist", "y"), 5)
+        check("LPOS rotated", c.cmd("LPOS", "circlist", "x"), 2)
+        check("LPOS rotated rank -1", c.cmd("LPOS", "circlist", "x", "RANK", "-1"), 4)
+        check("LREM rotated -1 x", c.cmd("LREM", "circlist", "-1", "x"), 1)
+        check("circlist after LREM -1", c.cmd("LRANGE", "circlist", "0", "-1"),
+              ["y", "a", "x", "a"])
+        check("LREM rotated 1 x", c.cmd("LREM", "circlist", "1", "x"), 1)
+        check("circlist after LREM 1", c.cmd("LRANGE", "circlist", "0", "-1"),
+              ["y", "a", "a"])
+        # WATCH: a no-op LREM leaves the watch intact, a real
+        # removal invalidates it. MULTI queues both commands.
+        check("RPUSH remwatch", c.cmd("RPUSH", "remwatch", "a", "b"), 2)
+        cw = Client(PORT)
+        check("WATCH remwatch", c.cmd("WATCH", "remwatch"), "OK")
+        check("MULTI remwatch watch", c.cmd("MULTI"), "OK")
+        check("queued remwatch watch", c.cmd("SET", "remwkey", "v"), "QUEUED")
+        check("LREM no match under watch", cw.cmd("LREM", "remwatch", "1", "zzz"), 0)
+        check("EXEC remwatch watch runs", c.cmd("EXEC"), ["OK"])
+        check("WATCH remwatch again", c.cmd("WATCH", "remwatch"), "OK")
+        check("MULTI remwatch watch again", c.cmd("MULTI"), "OK")
+        check("queued remwatch watch again", c.cmd("SET", "remwkey2", "v"), "QUEUED")
+        check("LREM real under watch", cw.cmd("LREM", "remwatch", "1", "a"), 1)
+        check("EXEC remwatch watch aborts", c.cmd("EXEC"), None)
+        check("remwkey2 not set", c.cmd("EXISTS", "remwkey2"), 0)
+        cw.close()
+        check("RPUSH remmulti", c.cmd("RPUSH", "remmulti", "a", "b", "a"), 3)
+        check("MULTI lpos lrem", c.cmd("MULTI"), "OK")
+        check("MULTI lpos queued", c.cmd("LPOS", "remmulti", "a", "COUNT", "0"), "QUEUED")
+        check("MULTI lrem queued", c.cmd("LREM", "remmulti", "-1", "a"), "QUEUED")
+        check("EXEC lpos lrem", c.cmd("EXEC"), [[0, 2], 1])
+        check("COMMAND lists LPOS", "LPOS" in c.cmd("COMMAND"), True)
+        check("COMMAND lists LREM", "LREM" in c.cmd("COMMAND"), True)
+        # AOF: a real LREM is logged as the raw command (it replays
+        # deterministically); LPOS is a read and a no-op/missing
+        # LREM logs nothing, so the never-pushed ghost keys never
+        # appear.
+        check("LPOS LREM aof ping", c.cmd("PING"), "PONG")
+        with open(os.path.join(DATA_DIR, "appendonly.aof"), "rb") as f:
+            aof_bytes = f.read()
+        check("AOF has LREM record",
+              b"$4\r\nLREM\r\n$7\r\nremlist\r\n$1\r\n2\r\n$1\r\na\r\n" in aof_bytes, True)
+        check("AOF has no LPOS ghost", b"lposghost" in aof_bytes, False)
+        check("AOF has no LREM ghost", b"lremghost" in aof_bytes, False)
+        check("LPOS LREM cleanup",
+              c.cmd("DEL", "poslist", "circlist", "remlist", "remneg",
+                    "remttl", "remwatch", "remwkey", "remmulti"), 8)
         # ZRANDMEMBER. randzset holds x=1, y=2, z=3; the single-member
         # form is random, so the checks assert membership, not a
         # particular member, and the count forms sort before comparing.
@@ -6159,7 +6282,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.115.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.116.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.115.0"
+#define CINDER_VERSION "0.116.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -2370,6 +2370,84 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         /* A missing key changes nothing, so it is not logged or
            replicated. */
         return rc == 0 ? 1 : 0;
+    }
+    if (strcasecmp(cmd, "LPOS") == 0) {
+        /* LPOS key element [RANK rank] [COUNT count] [MAXLEN len]
+           (Redis 6.0.6): the index of the rank-th match (rank 1
+           from the head, -1 from the tail), as an integer or nil;
+           with COUNT it answers an array of up to count indexes
+           starting at the rank-th match, in search order (so a
+           negative rank descends), COUNT 0 meaning every match
+           from there on, and a missing key or no match answering
+           an empty array rather than nil. MAXLEN limits how many
+           elements are examined from the search end, 0 meaning
+           the whole list. Options may repeat, the last one wins.
+           Bad options error before the key is looked at, as in
+           Redis. A read, so nothing is logged or replicated. */
+        if (argc < 3)
+            return dbuf_error(reply, "wrong number of arguments for 'lpos' command"), 0;
+        long long rank = 1, count = 0, maxlen = 0;
+        int count_given = 0;
+        for (int i = 3; i < argc; i += 2) {
+            if (i + 1 >= argc)
+                return dbuf_error(reply, "syntax error"), 0;
+            long long *dst;
+            if (strcasecmp(argv[i], "RANK") == 0) dst = &rank;
+            else if (strcasecmp(argv[i], "COUNT") == 0) { dst = &count; count_given = 1; }
+            else if (strcasecmp(argv[i], "MAXLEN") == 0) dst = &maxlen;
+            else return dbuf_error(reply, "syntax error"), 0;
+            if (!parse_ll(argv[i + 1], dst))
+                return dbuf_error(reply, "value is not an integer or out of range"), 0;
+        }
+        if (rank == 0)
+            return dbuf_error(reply, "RANK can't be zero: use 1 to start from the first match, 2 from the second ..., or use negative ranks to start from the end of the list"), 0;
+        if (count_given && count < 0)
+            return dbuf_error(reply, "COUNT can't be negative"), 0;
+        if (maxlen < 0)
+            return dbuf_error(reply, "MAXLEN can't be negative"), 0;
+        long long *idxs = NULL;
+        size_t n = 0;
+        int rc = store_lpos(g_store, argv[1], argv[2], rank,
+                            count_given ? count : -1,
+                            maxlen, &idxs, &n);
+        if (rc == -1)
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        if (rc == -2)
+            return dbuf_error(reply, "out of memory"), 0;
+        if (!count_given) {
+            if (n == 0) return dbuf_null(reply), 0;
+            dbuf_int(reply, idxs[0]);
+            free(idxs);
+            return 0;
+        }
+        dbuf_array_header(reply, (long long)n);
+        for (size_t i = 0; i < n; i++)
+            dbuf_int(reply, idxs[i]);
+        free(idxs);
+        return 0;
+    }
+    if (strcasecmp(cmd, "LREM") == 0) {
+        /* LREM key count element: remove elements equal to element
+           -- up to count of them from the head for a positive
+           count, up to -count from the tail for a negative one,
+           every one for 0 -- answering how many were removed.
+           Removing the last element deletes the key; a partial
+           removal preserves the TTL. Only a removal that removed
+           something is logged/replicated (return 1), as the raw
+           command, which replays deterministically; removing
+           nothing (missing key, no match) logs nothing and
+           invalidates no WATCH. A non-integer count errors before
+           the key is looked at, as in Redis. */
+        if (argc != 4)
+            return dbuf_error(reply, "wrong number of arguments for 'lrem' command"), 0;
+        long long count;
+        if (!parse_ll(argv[2], &count))
+            return dbuf_error(reply, "value is not an integer or out of range"), 0;
+        long long removed = store_lrem(g_store, argv[1], count, argv[3]);
+        if (removed == -1)
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        dbuf_int(reply, removed);
+        return removed > 0 ? 1 : 0;
     }
     if (strcasecmp(cmd, "LMOVE") == 0) {
         if (argc != 5) return dbuf_error(reply, "wrong number of arguments for 'lmove' command"), 0;
@@ -7012,7 +7090,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "GETRANGE", "SETRANGE", "SETBIT", "GETBIT", "BITCOUNT", "BITOP", "BITFIELD",
             "DEL", "EXISTS", "TYPE", "RENAME", "RENAMENX", "COPY", "UNLINK", "OBJECT", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "INCR", "DECR",
             "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
-            "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM",
+            "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM", "LPOS", "LREM",
             "LMOVE", "BLMOVE", "LMPOP", "BLMPOP", "BLPOP", "BRPOP",
             "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SPOP", "SCARD", "SDIFF", "SDIFFSTORE", "SINTER", "SINTERSTORE", "SINTERCARD", "SUNION", "SUNIONSTORE", "SMOVE",
             "PFADD", "PFCOUNT", "PFMERGE",

@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.115.0.
+Version 0.116.0.
 
 ## Why
 
@@ -96,6 +96,8 @@ OK
 | `LINSERT key BEFORE\|AFTER pivot element` | Insert before or after the first occurrence of `pivot`; returns the new length, `0` when the pivot is not in the list, `-1` when the key is missing; preserves the TTL |
 | `LPUSHX key e [e ...]`, `RPUSHX key e [e ...]` | Push to head / tail only when the key already holds a list; returns the new length, `0` when the key is missing (creates nothing, logs nothing) |
 | `LTRIM key start stop` | Keep only elements from `start` to `stop` inclusive, negative indexes from the end; an empty range deletes the key; preserves the TTL |
+| `LPOS key element [RANK rank] [COUNT count] [MAXLEN len]` | Index of the `rank`-th element equal to `element` (`RANK 1` from the head, `RANK -1` from the tail; `nil` when missing or no match). With `COUNT` it answers an array of up to `count` indexes starting at the `rank`-th match, in search order (a negative rank descends), `COUNT 0` meaning every match from there on, and a missing key or no match answering an empty array; `MAXLEN` limits how many elements are examined from the search end (`0` = the whole list). `RANK 0`, a negative `COUNT`, and a negative `MAXLEN` are errors, as is an unknown option; a read, so nothing is logged or replicated |
+| `LREM key count element` | Remove elements equal to `element`: up to `count` of them from the head for a positive count, up to `-count` from the tail for a negative one, every one for `0`; answers how many were removed (`0` when missing or no match). Removing the last element deletes the key, a partial removal preserves the TTL, and only a removal that removed something is AOF-logged and replicated (as the raw command, which replays deterministically) and invalidates a `WATCH`; a no-op removal logs nothing |
 | `LMOVE source dest LEFT\|RIGHT LEFT\|RIGHT` | Move the head or tail element of `source` to the head or tail of `dest` (creating `dest` when missing); returns the moved element, `nil` when the source is missing or empty; emptying the source deletes it; same-key moves rotate the list; the destination keeps its TTL |
 | `BLMOVE source dest LEFT\|RIGHT LEFT\|RIGHT timeout` | Blocking `LMOVE`: moves at once when the source has an element, otherwise parks the client until a push makes the source non-empty or `timeout` seconds (a double, last argument; `0` waits forever) pass, answering the moved element as a bulk string, or a nil bulk (not a nil array) on timeout; same-key moves rotate; a wrong-type source, or a wrong-type destination once the source has an element, errors at once and leaves the source untouched, while a key that turns wrong-type while parked is skipped on re-check, so fixing it while the element is still there can still release the waiter; inside `MULTI` it tries once at `EXEC` instead of blocking |
 | `LMPOP numkeys key [key ...] <LEFT \| RIGHT> [COUNT count]` | Pop `count` (default 1, must be positive) elements from the head (`LEFT`) or tail (`RIGHT`) of the first non-empty list in the key list, answering `[key, [element, ...]]`, or `nil` when every key is missing/empty; a count past the end pops the whole list and popping the last element deletes the key; keys are scanned in order, so a wrong-type key met before any non-empty list is a `WRONGTYPE` error and keys after the one popped from are never looked at. |
@@ -2739,3 +2741,40 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       `EXEC`, as in Redis. Next: audit the remaining list
       commands — `LPOS` and `LREM` are still missing entirely,
       as is the deprecated `BRPOPLPUSH` alias.
+
+- [x] `LPOS` / `LREM` (0.116.0): the last two ordinary list
+      commands, closing the gap the 0.115.0 audit flagged.
+      `LPOS key element [RANK rank] [COUNT count] [MAXLEN len]`
+      answers the index of the rank-th match (rank 1 from the
+      head, -1 from the tail) as an integer or nil; with `COUNT`
+      it answers an array of up to `count` indexes starting at
+      the rank-th match in search order, so a negative rank
+      descends (`RANK -2 COUNT 2` on `a b a c a b` is `[2, 0]`),
+      `COUNT 0` means every match from there on, and a missing
+      key or no match answers an empty array rather than nil.
+      `MAXLEN` limits how many elements are examined from the
+      search end, `0` meaning the whole list. `RANK 0`, a
+      negative `COUNT`, and a negative `MAXLEN` error with the
+      Redis messages, unknown or valueless options are a syntax
+      error, and bad options error before the key is looked at;
+      it is a read, so nothing is logged or replicated.
+      `LREM key count element` removes up to `count` matches
+      from the head, up to `-count` from the tail, or every
+      match for `0`, answering how many were removed; removing
+      the last element deletes the key (tombstoned, so a `WATCH`
+      sees it), a partial removal preserves the TTL, and only a
+      removal that removed something is AOF-logged and
+      replicated, as the raw command, and invalidates a `WATCH`
+      — a missing-key or no-match removal logs nothing
+      (verified in the AOF). The store grew `store_lpos` (the
+      index array is capped at the list length, so a huge
+      `COUNT` allocates only what can match) and `store_lrem`
+      (in-place compaction in logical order, so a rotated
+      circular buffer keeps its head offset and there is no
+      allocation or out-of-memory path; a negative count first
+      counts the matches so the removals come off the tail, and
+      `LLONG_MIN` counts/ranks cannot overflow). Inside `MULTI`
+      both queue and run at `EXEC`, as in Redis. Next: the
+      deprecated `BRPOPLPUSH` alias is the only list command
+      left unimplemented; audit the other families for the next
+      gap.
