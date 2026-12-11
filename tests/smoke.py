@@ -3569,6 +3569,51 @@ def main():
         check("ZINTER bad option", c.cmd("ZINTER", "1", "izset1", "BOGUS"),
               ("error", "ERR syntax error"))
         check("COMMAND lists ZINTER", "ZINTER" in c.cmd("COMMAND"), True)
+        # ZINTERCARD. izset1 a,b,c; izset2 b,c,d; add izset3 b,c.
+        check("ZADD izset3", c.cmd("ZADD", "izset3", "5", "b", "6", "c"), 2)
+        check("ZINTERCARD one", c.cmd("ZINTERCARD", "1", "izset1"), 3)
+        check("ZINTERCARD two", c.cmd("ZINTERCARD", "2", "izset1", "izset3"), 2)
+        check("ZINTERCARD three", c.cmd("ZINTERCARD", "3", "izset1", "izset2", "izset3"), 2)
+        check("ZINTERCARD smallest not first",
+              c.cmd("ZINTERCARD", "2", "izset1", "izset2"), 2)
+        check("ZINTERCARD same key twice", c.cmd("ZINTERCARD", "2", "izset1", "izset1"), 3)
+        check("ZINTERCARD missing other", c.cmd("ZINTERCARD", "2", "izset1", "ghostzset"), 0)
+        check("ZINTERCARD missing first", c.cmd("ZINTERCARD", "2", "ghostzset", "izset1"), 0)
+        check("ZINTERCARD limit below", c.cmd("ZINTERCARD", "2", "izset1", "izset3", "LIMIT", "1"), 1)
+        check("ZINTERCARD limit exact", c.cmd("ZINTERCARD", "2", "izset1", "izset3", "LIMIT", "2"), 2)
+        check("ZINTERCARD limit above", c.cmd("ZINTERCARD", "2", "izset1", "izset3", "LIMIT", "99"), 2)
+        check("ZINTERCARD limit zero unlimited",
+              c.cmd("ZINTERCARD", "2", "izset1", "izset3", "LIMIT", "0"), 2)
+        check("ZINTERCARD limit lowercase",
+              c.cmd("ZINTERCARD", "2", "izset1", "izset3", "limit", "1"), 1)
+        check("ZINTERCARD wrongtype", c.cmd("ZINTERCARD", "2", "izset1", "after"), wrongtype)
+        check("ZINTERCARD wrongtype first", c.cmd("ZINTERCARD", "2", "after", "izset1"), wrongtype)
+        check("ZINTERCARD no keys", c.cmd("ZINTERCARD", "0"),
+              ("error", "ERR wrong number of arguments for 'zintercard' command"))
+        check("ZINTERCARD zero numkeys", c.cmd("ZINTERCARD", "0", "izset1"),
+              ("error", "ERR at least 1 input key is needed for 'zintercard' command"))
+        check("ZINTERCARD bad numkeys", c.cmd("ZINTERCARD", "x", "izset1"),
+              ("error", "ERR at least 1 input key is needed for 'zintercard' command"))
+        check("ZINTERCARD numkeys too large", c.cmd("ZINTERCARD", "3", "izset1", "izset3"),
+              ("error", "ERR wrong number of arguments for 'zintercard' command"))
+        check("ZINTERCARD extra arg", c.cmd("ZINTERCARD", "1", "izset1", "izset3"),
+              ("error", "ERR syntax error"))
+        check("ZINTERCARD limit missing value", c.cmd("ZINTERCARD", "1", "izset1", "LIMIT"),
+              ("error", "ERR syntax error"))
+        check("ZINTERCARD limit negative",
+              c.cmd("ZINTERCARD", "1", "izset1", "LIMIT", "-1"),
+              ("error", "ERR LIMIT can't be negative"))
+        check("ZINTERCARD limit not integer",
+              c.cmd("ZINTERCARD", "1", "izset1", "LIMIT", "x"),
+              ("error", "ERR value is not an integer or out of range"))
+        check("COMMAND lists ZINTERCARD", "ZINTERCARD" in c.cmd("COMMAND"), True)
+        # A read: it does not invalidate a WATCH on an input.
+        check("WATCH zintercard", c.cmd("WATCH", "izset1"), "OK")
+        check("ZINTERCARD under watch", c.cmd("ZINTERCARD", "2", "izset1", "izset3"), 2)
+        check("MULTI zintercard watch", c.cmd("MULTI"), "OK")
+        check("MULTI zintercard SET queued", c.cmd("SET", "wtestkey", "v1"), "QUEUED")
+        check("EXEC zintercard watch runs", c.cmd("EXEC"), ["OK"])
+        check("ZINTERCARD cleanup", c.cmd("DEL", "izset3", "wtestkey"), 2)
         check("ZINTER cleanup", c.cmd("DEL", "izset1", "izset2"), 2)
         # ZUNIONSTORE. stzset1 holds a=1, b=2, c=3; stzset2 holds
         # b=10, d=4, so the union is a=1, b=12, c=3, d=4.

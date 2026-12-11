@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.108.0.
+Version 0.109.0.
 
 ## Why
 
@@ -169,6 +169,7 @@ OK
 | `ZMSCORE key member [member ...]` | Scores of several members at once, in order (`nil` for a missing member, an array of `nil`s when the key is missing) |
 | `ZDIFF numkeys key [key ...] [WITHSCORES]` | Members of the first sorted set that are in none of the other sets, lowest score first; `WITHSCORES` interleaves each score after its member; a missing key counts as an empty set |
 | `ZINTER numkeys key [key ...] [WEIGHTS w ...] [AGGREGATE SUM\|MIN\|MAX] [WITHSCORES]` | Members present in every input sorted set, lowest score first; each score is weighted per key and then aggregated (`SUM` by default, or `MIN`/`MAX`); `WITHSCORES` interleaves each score after its member; a missing key counts as an empty set |
+| `ZINTERCARD numkeys key [key ...] [LIMIT limit]` | Cardinality of the intersection of several sorted sets, without returning the members; scores play no part; `LIMIT limit` stops counting as soon as the cardinality reaches `limit` (`0`, the default, means no limit, and a negative limit is an error); a missing key counts as an empty set, so one missing input makes the answer `0`; a read, so nothing is logged or replicated |
 | `ZUNIONSTORE destination numkeys key [key ...] [WEIGHTS w ...] [AGGREGATE SUM\|MIN\|MAX]` | Store the union of several sorted sets at `destination` and return the number of members stored; each score is weighted per key and then aggregated (`SUM` by default, or `MIN`/`MAX`); the destination is overwritten whatever it held and its TTL is cleared, it may be one of the inputs, and an empty result deletes it; a missing key counts as an empty set |
 | `ZINTERSTORE destination numkeys key [key ...] [WEIGHTS w ...] [AGGREGATE SUM\|MIN\|MAX]` | Store the intersection of several sorted sets at `destination` and return the number of members stored; only members present in every input set are stored, each score weighted per key and then aggregated (`SUM` by default, or `MIN`/`MAX`); the destination is overwritten whatever it held and its TTL is cleared, it may be one of the inputs, and an empty result deletes it; a missing key counts as an empty set |
 | `ZDIFFSTORE destination numkeys key [key ...]` | Store the difference of several sorted sets at `destination` and return the number of members stored; only members of the first set that are in none of the others are stored, with the scores from the first set (no `WEIGHTS` / `AGGREGATE` / `WITHSCORES` options); the destination is overwritten whatever it held and its TTL is cleared, it may be one of the inputs, and an empty result deletes it; a missing key counts as an empty set |
@@ -2523,5 +2524,26 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       same-key move of a present member answers `1` but
       changes nothing, so it is not logged, not replicated,
       and does not invalidate a `WATCH`, like `SADD` of a
-      member already present. Next: `ZINTERCARD`, the
-      sorted-set counterpart to `SINTERCARD` (0.107.0).
+      member already present.
+- [x] `ZINTERCARD` (0.109.0): cardinality of a sorted-set
+      intersection without returning the members, as in Redis
+      7.0 — `ZINTERCARD numkeys key [key ...] [LIMIT limit]`,
+      the sorted-set counterpart to `SINTERCARD` (0.107.0) and
+      the counting counterpart to `ZINTER`. `numkeys` follows
+      the `ZINTER` convention (at least 1, and the keys must
+      actually follow); the optional `LIMIT` stops counting as
+      soon as the cardinality reaches it, `LIMIT 0` means no
+      limit, and a negative limit is an error (`LIMIT can't be
+      negative`), as in Redis. Scores play no part. A missing
+      key counts as an empty set, so one missing input makes
+      the answer `0`, and a non-sorted-set key is a
+      `WRONGTYPE` error, checked for every input before any
+      set is read. The count iterates the smallest input set
+      (the intersection can be no larger) and tests each member
+      against the others with `store_zscore`, so a missing
+      input answers `0` with no special casing and `LIMIT` can
+      stop the scan early. A read, so nothing is AOF-logged or
+      replicated and no `WATCH` is invalidated; safe to run on
+      a replica. Next: audit the remaining Redis sorted-set
+      commands for the next gap (for example `ZMPOP`/`BZMPOP`
+      multi-key pop, if not already present).
