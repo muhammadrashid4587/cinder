@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.129.0"
+#define CINDER_VERSION "0.130.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -1980,6 +1980,130 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             return 1;
         }
         return 0;
+    }
+    if (strcasecmp(cmd, "DUMP") == 0) {
+        /* DUMP key: serialize the value at key, whatever type it
+           holds, into a payload RESTORE can recreate it from, as
+           in Redis; nil when the key is missing. The payload is
+           the snapshot value encoding with a version and CRC64
+           trailer, hex-encoded — cinder's argv are C strings with
+           no lengths, so a raw binary payload would truncate at
+           its first NUL byte in the AOF and on the replication
+           stream, and hex keeps RESTORE an ordinary command that
+           logs and replays exactly (see rdb.h). The key's TTL is
+           not in the payload, as in Redis: RESTORE takes its own.
+           A hash field's expiry is part of the value and rides
+           along. A read, so nothing is logged or replicated and
+           no WATCH is invalidated. */
+        if (argc != 2)
+            return dbuf_error(reply, "wrong number of arguments for 'dump' command"), 0;
+        char *payload = NULL;
+        size_t plen = 0;
+        int rc = rdb_dump(g_store, argv[1], &payload, &plen);
+        if (rc == 1) return dbuf_null(reply), 0;
+        if (rc != 0) return dbuf_error(reply, "out of memory"), 0;
+        dbuf_bulk(reply, payload, plen);
+        free(payload);
+        return 0;
+    }
+    if (strcasecmp(cmd, "RESTORE") == 0) {
+        /* RESTORE key ttl payload [REPLACE] [ABSTTL]
+           [IDLETIME seconds] [FREQ frequency]: recreate the value
+           a DUMP payload carries at key, as in Redis. ttl is in
+           milliseconds, 0 for no expiry, or an absolute Unix
+           time in milliseconds under ABSTTL (0 still means no
+           expiry). An existing key without REPLACE is BUSYKEY,
+           checked before the payload is looked at; with REPLACE
+           it is overwritten whatever it held. The payload is
+           parsed into a scratch store and adopted whole only
+           when it parses exactly, so a bad payload — wrong
+           version or checksum, or a value that does not parse —
+           changes nothing, destination included. IDLETIME
+           backdates the idle stamp OBJECT IDLETIME reports (the
+           logical LRU clock still stamps the key as just
+           accessed); FREQ is refused, as OBJECT FREQ is: cinder
+           evicts by LRU, not LFU, so there is no frequency to
+           set. A real restore is a mutation: it invalidates a
+           WATCH on the key and is AOF-logged and replicated
+           rewritten in canonical form — absolute expiry,
+           REPLACE, the payload as given — so a replay or a
+           replica lands on the same expiry instant instead of
+           re-arming a relative TTL from whenever it runs. */
+        if (argc < 4)
+            return dbuf_error(reply, "wrong number of arguments for 'restore' command"), 0;
+        long long ttl;
+        if (!parse_ll(argv[2], &ttl))
+            return dbuf_error(reply, "value is not an integer or out of range"), 0;
+        if (ttl < 0)
+            return dbuf_error(reply, "Invalid TTL value, must be >= 0"), 0;
+        int replace = 0, absttl = 0;
+        long long idle_sec = -1;
+        for (int i = 4; i < argc; i++) {
+            if (strcasecmp(argv[i], "REPLACE") == 0) {
+                replace = 1;
+            } else if (strcasecmp(argv[i], "ABSTTL") == 0) {
+                absttl = 1;
+            } else if (strcasecmp(argv[i], "IDLETIME") == 0) {
+                if (i + 1 >= argc ||
+                    !parse_ll(argv[i + 1], &idle_sec) ||
+                    idle_sec < 0 || idle_sec > LLONG_MAX / 1000)
+                    return dbuf_error(reply, "Invalid IDLETIME value, must be >= 0"), 0;
+                i++;
+            } else if (strcasecmp(argv[i], "FREQ") == 0) {
+                return dbuf_error(reply, "RESTORE FREQ is not supported: cinder evicts by LRU, not LFU, so it tracks no access frequency"), 0;
+            } else {
+                return dbuf_error(reply, "syntax error"), 0;
+            }
+        }
+        long long expire_at = -1;
+        if (ttl > 0) {
+            if (absttl) {
+                expire_at = ttl;
+            } else {
+                long long now = now_ms();
+                if (ttl > LLONG_MAX - now)
+                    return dbuf_error(reply, "Invalid TTL value, must be >= 0"), 0;
+                expire_at = now + ttl;
+            }
+        }
+        /* Build the canonical propagation form before touching
+           the dataset, so an out-of-memory failure here leaves
+           nothing half-applied. */
+        char ttlbuf[32], idlebuf[32];
+        snprintf(ttlbuf, sizeof(ttlbuf), "%lld",
+                 expire_at == -1 ? 0 : expire_at);
+        snprintf(idlebuf, sizeof(idlebuf), "%lld", idle_sec);
+        const char *parts[] = {"RESTORE", argv[1], ttlbuf, argv[3],
+                               "REPLACE", "ABSTTL",
+                               "IDLETIME", idlebuf};
+        int nparts = idle_sec >= 0 ? 8 : 6;
+        char **rargv = calloc((size_t)nparts, sizeof(char *));
+        if (!rargv) return dbuf_error(reply, "out of memory"), 0;
+        for (int i = 0; i < nparts; i++) {
+            rargv[i] = strdup(parts[i]);
+            if (!rargv[i]) {
+                for (int j = 0; j < i; j++) free(rargv[j]);
+                free(rargv);
+                return dbuf_error(reply, "out of memory"), 0;
+            }
+        }
+        int rc = rdb_restore(g_store, argv[1], argv[3], expire_at,
+                             replace,
+                             idle_sec >= 0 ? idle_sec * 1000 : -1);
+        if (rc != 0) {
+            for (int i = 0; i < nparts; i++) free(rargv[i]);
+            free(rargv);
+            if (rc == 1)
+                return dbuf_putf(reply, "-BUSYKEY Target key name already exists.\r\n"), 0;
+            if (rc == -3)
+                return dbuf_error(reply, "DUMP payload version or checksum are wrong"), 0;
+            if (rc == -2) return dbuf_error(reply, "out of memory"), 0;
+            return dbuf_error(reply, "Bad data format"), 0;
+        }
+        rewrite_set(rargv, nparts);
+        if (g_max_entries) store_evict_lru(g_store, g_max_entries);
+        dbuf_simple(reply, "OK");
+        return 1;
     }
     if (strcasecmp(cmd, "UNLINK") == 0) {
         /* UNLINK key [key ...]: delete keys, answering how many were
@@ -7686,7 +7810,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "MSET", "MGET", "GETDEL", "GETEX",
             "SETNX", "SETEX", "GETSET", "APPEND", "STRLEN",
             "GETRANGE", "SETRANGE", "SETBIT", "GETBIT", "BITCOUNT", "BITOP", "BITFIELD",
-            "DEL", "EXISTS", "TYPE", "RENAME", "RENAMENX", "COPY", "UNLINK", "OBJECT", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "PERSIST", "INCR", "DECR",
+            "DEL", "EXISTS", "TYPE", "RENAME", "RENAMENX", "COPY", "DUMP", "RESTORE", "UNLINK", "OBJECT", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "PERSIST", "INCR", "DECR",
             "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
             "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM", "LPOS", "LREM",
             "LMOVE", "BLMOVE", "RPOPLPUSH", "BRPOPLPUSH", "LMPOP", "BLMPOP", "BLPOP", "BRPOP",

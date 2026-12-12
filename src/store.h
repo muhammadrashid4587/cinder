@@ -344,6 +344,21 @@ int store_rename(Store *s, const char *src, const char *dst,
    missing, or the destination exists and replace was not set,
    -1 = out of memory. The caller rejects source == destination. */
 int store_copy(Store *s, const char *src, const char *dst, int replace);
+/* Move the entry at src_key in src into s under dst_key, whatever
+   type it holds, replacing any entry already at dst_key (deleted
+   first, so a WATCH on it sees the change) and stamping the moved
+   entry with expire_at (-1 = no expiry) and a fresh version, so a
+   WATCH on dst_key sees the change too. idle_ms, when >= 0, backdates
+   the entry's wall-clock last-access stamp by that many ms (RESTORE
+   IDLETIME; the logical LRU clock still stamps it as just accessed).
+   Used by RESTORE, which parses the payload into a scratch store
+   first so a bad payload never touches the real dataset, then adopts
+   the parsed entry whole. Returns 0 on success, -1 = out of memory
+   (nothing moved), -2 = no such key in src. The caller checks the
+   destination's existence first when replacement is not allowed. */
+int store_adopt(Store *s, Store *src, const char *src_key,
+                const char *dst_key, long long expire_at,
+                long long idle_ms);
 /* Append value to a string key's value, creating the key when missing.
    Preserves the key's TTL, as in Redis. Returns the new length,
    -1 = wrong type, -2 = out of memory. */

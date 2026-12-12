@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.129.0.
+Version 0.130.0.
 
 ## Why
 
@@ -215,6 +215,8 @@ OK
 | `RESET` | Put the connection back to a fresh state and answer `RESET`, as in Redis: any `MULTI` in progress is discarded with its queue and the `WATCH` set is cleared. It runs at once even inside `MULTI` (never `QUEUED`), which is the point of it for a pooled connection handed back mid-transaction. Redis also drops the `AUTH` state, the selected database, client tracking, and the RESP protocol version; cinder has no `AUTH`, one database, no tracking, and RESP2 only, so there is nothing else to drop. A wrong-argument `RESET` errors and resets nothing. Never AOF-logged or replicated |
 | `SORT key [BY pattern] [LIMIT offset count] [GET pattern ...] [ASC \| DESC] [ALPHA] [STORE destination]` | The elements of a list, set, or sorted set (by member, not score) in sorted order, as in Redis: numeric ascending by default, with every element — or, with `BY`, every external weight — required to parse as a double (`One or more scores can't be converted into double` otherwise, checked over the whole key before `LIMIT` applies), `ALPHA` for bytewise order, `DESC` for the exact reverse of `ASC`, and equal numeric scores breaking ties by member name so the order is deterministic (Redis leaves equal-score order unspecified). `BY pattern` sorts by the external values the pattern names — the first `*` is replaced by the element, and a `->field` after it reads that field of a hash (`BY user:*->score`); a missing or wrong-type weight counts as `0` numerically and sorts before any present value under `ALPHA`. A `BY` pattern with no `*` (`BY nosort`) skips sorting: a list keeps its order and a sorted set its score order, `DESC` reversing either, while a set stored with `STORE` is forced `ALPHA`, as in Redis, so the stored list is deterministic. Each `GET pattern` answers one value per element in the slice, in pattern order — `#` is the element itself, `GET user:*->name` reads a hash field, and a missing or wrong-type lookup, or a pattern with no `*`, answers `nil`; without `GET` the elements themselves are answered. `LIMIT` skips `offset` elements of the ordered result and returns at most `count` (negative `count` means all the rest, negative `offset` is clamped to `0`). A missing key answers an empty array; a string, hash, or stream key is `WRONGTYPE`. Options may come in any order and the last of a repeated option wins (`GET` accumulates). `STORE` writes the answered values to the destination as a list instead of answering them — overwriting whatever it held, clearing its TTL, deleting it when the slice is empty, a `nil` `GET` stored as an empty string, as in Redis — and answers how many values were stored; the destination may be the source key or a `BY`/`GET` key, since every value is copied out first. Only a real change is a mutation: a `STORE` reproducing the destination list exactly (no TTL to clear), or an empty slice stored to a missing destination, is not AOF-logged or replicated and invalidates no `WATCH`; a plain `SORT` is a read |
 | `SORT_RO key [BY pattern] [LIMIT offset count] [GET pattern ...] [ASC \| DESC] [ALPHA]` | The read-only variant of `SORT`, as in Redis: exactly the same sort — `BY`/`GET` patterns with hash fields, `BY nosort`, `LIMIT`, `ASC`/`DESC`, `ALPHA`, the same missing-key, `WRONGTYPE`, and scores errors — but `STORE` is refused (`STORE is not compatible with the read-only variant`), so it never writes, never logs to the AOF, and never replicates, and is safe to run on a replica. The refusal comes after the option list parses, so a malformed `SORT_RO` (a `STORE` with no destination, an unknown option) is the usual syntax error first |
+| `DUMP key` | Serialize the value at `key`, whatever type it holds, into a payload `RESTORE` can recreate it from (`nil` when missing), as in Redis. The payload is the snapshot value encoding — a hash field's expiry rides along, the key's TTL does not, `RESTORE` takes its own — with a format-version and CRC64 trailer, hex-encoded: cinder's command arguments are C strings with no lengths, so a raw binary payload would truncate at its first NUL byte in the AOF and on the replication stream, and hex keeps `RESTORE` an ordinary command that logs, replicates, and replays exactly. The trade is that the payload is cinder's own: a Redis `DUMP` payload does not `RESTORE` here, and vice versa. A read, so nothing is logged or replicated and no `WATCH` is invalidated |
+| `RESTORE key ttl payload [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ frequency]` | Recreate the value a `DUMP` payload carries at `key` and answer `OK`, as in Redis. `ttl` is in milliseconds, `0` for no expiry, or an absolute Unix time in milliseconds under `ABSTTL` (`0` still means no expiry; an absolute time already past restores a key that is already gone). An existing key without `REPLACE` is `BUSYKEY`, checked before the payload is looked at; with `REPLACE` it is overwritten whatever it held. The payload is parsed into a scratch store and adopted whole only when it parses exactly — counts non-empty where the type cannot be, no duplicates, stream IDs strictly increasing, nothing trailing — so a bad payload (`DUMP payload version or checksum are wrong`, or `Bad data format`) changes nothing, destination included, even with `REPLACE`. A hash field whose expiry already passed is dropped, and a payload whose every field has expired is `Bad data format` rather than an empty hash. `IDLETIME` backdates the idle stamp `OBJECT IDLETIME` reports (the logical LRU clock still stamps the key as just accessed); `FREQ` is refused, as `OBJECT FREQ` is, since cinder evicts by LRU, not LFU. A real restore invalidates a `WATCH` on the key and is AOF-logged and replicated rewritten in canonical form (absolute expiry, `REPLACE`, the payload as given), so a replay or a replica lands on the same expiry instant instead of re-arming a relative TTL |
 | `DBSIZE`, `INFO` | Admin / introspection |
 | `COMMAND`, `SAVE` | `COMMAND` lists supported commands; `SAVE` writes a snapshot of the dataset to `dump.rdb` and forces the AOF to disk |
 | `BGSAVE` | Snapshot the dataset to `dump.rdb` in the background: the event loop serializes the store to memory and a worker thread writes the file, so the server keeps answering commands while it saves; answers `Background saving started`, a second `BGSAVE` while one is in progress is an error, and `INFO` reports `bgsave_in_progress`, `last_bgsave_status`, and `rdb_last_save_time` (epoch seconds of the last successful `SAVE` or `BGSAVE`, `0` until one lands) |
@@ -3108,4 +3110,42 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       error first, and a refused `STORE` writes nothing
       whatever the source holds. Inside `MULTI` it queues
       and runs at `EXEC`, as in Redis. `COMMAND` lists it.
-      Next: `DUMP` / `RESTORE` (generic) are still missing.
+- [x] `DUMP` / `RESTORE` (0.130.0): serialize a value of any
+      type into a payload and recreate it under another key,
+      closing the generic family `SORT` opened. The payload is
+      the snapshot value encoding itself — `write_value` was
+      split out of `save_entry` so a snapshot record and a
+      `DUMP` payload share one encoder — with the key and the
+      key's TTL left out (a hash field's expiry is part of the
+      value and rides along) and a format-version plus CRC64
+      trailer, the trailer shape Redis uses, then hex-encoded:
+      cinder's argv are C strings with no lengths, so a raw
+      binary payload would truncate at its first NUL byte in
+      the AOF and on the replication stream, and hex keeps
+      `RESTORE` an ordinary command that logs, replicates,
+      and replays exactly, at twice the bytes. The trade is
+      stated plainly: the payload is cinder's own, so a Redis
+      `DUMP` payload does not `RESTORE` here and vice versa.
+      `RESTORE` parses the payload into a scratch store,
+      stricter than the snapshot loader (non-empty counts, no
+      duplicate members or fields, stream IDs strictly
+      increasing, scores parsing whole, nothing trailing the
+      record), and adopts the parsed entry whole through the
+      new `store_adopt` only when it parses exactly, so a bad
+      payload — wrong version or checksum, or a value that
+      does not parse — changes nothing, destination included,
+      even with `REPLACE`; `BUSYKEY` without `REPLACE` is
+      checked before the payload, as in Redis. `ttl` is
+      milliseconds, `0` for no expiry, absolute under
+      `ABSTTL`; `IDLETIME` backdates the wall-clock idle
+      stamp `OBJECT IDLETIME` reports, and `FREQ` is refused
+      as `OBJECT FREQ` is (LRU, not LFU). A real restore
+      invalidates a `WATCH` on the key and propagates
+      rewritten in canonical form — absolute expiry,
+      `REPLACE`, the payload as given — so an AOF replay or a
+      replica lands on the same expiry instant instead of
+      re-arming a relative TTL, which the restart section of
+      the smoke tests proves. `DUMP` is a read, safe on a
+      replica; inside `MULTI` both queue and run at `EXEC`,
+      as in Redis. `COMMAND` lists both. Next: `MIGRATE`
+      (generic) is still missing — it builds on this payload.

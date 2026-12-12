@@ -71,4 +71,43 @@ int rdb_write_snapshot(const char *path, const char *tmp_suffix,
    nothing at all. */
 long long rdb_load(Store *s, const char *path);
 
+/* DUMP / RESTORE payloads (format version 1). The payload is the
+ * value encoding of one snapshot record — the type byte and the
+ * value bytes exactly as save_entry writes them, without the key
+ * or the key's expiry (RESTORE takes its TTL as an argument, as in
+ * Redis; a hash field's expiry is part of the value and rides
+ * along as the absolute time the snapshot format records) —
+ * followed by the format version as 2 little-endian bytes and the
+ * CRC64 (Jones polynomial, as above) of every byte before it as 8
+ * little-endian bytes, the same trailer shape as a Redis DUMP
+ * payload. The whole thing is then hex-encoded (lowercase): a raw
+ * binary payload cannot survive cinder's command path, whose argv
+ * are C strings with no lengths, so a payload holding a NUL byte
+ * would truncate in the AOF and on the replication stream. Hex
+ * costs twice the bytes and keeps RESTORE an ordinary command
+ * that logs, replicates, and replays exactly; the trade is that
+ * the payload is cinder's own — a Redis DUMP payload does not
+ * RESTORE here, and vice versa. */
+
+/* Serialize the value at key into a freshly malloc'd hex payload
+   (*out, *outlen; the caller frees it). Returns 0 on success,
+   1 when the key is missing (or expired, or a hash whose fields
+   have all expired), -1 on out of memory. A read: it stamps no
+   access and touches no version. */
+int rdb_dump(Store *s, const char *key, char **out, size_t *outlen);
+
+/* Restore a payload produced by rdb_dump at key, with expire_at
+   as the key's absolute expiry in ms since epoch (-1 = none) and
+   idle_ms backdating the last-access stamp when >= 0 (RESTORE
+   IDLETIME). The payload is parsed into a scratch store first and
+   adopted whole only when it parses exactly, so a bad payload
+   leaves the dataset — including an existing key at the
+   destination — exactly as it was. Returns 0 on success, 1 when
+   the key already exists and replace is 0 (checked before the
+   payload is looked at, as in Redis), -1 when the payload is not
+   a well-formed value, -2 on out of memory, -3 when the payload
+   version or checksum is wrong. */
+int rdb_restore(Store *s, const char *key, const char *payload,
+                long long expire_at, int replace, long long idle_ms);
+
 #endif

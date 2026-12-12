@@ -1380,6 +1380,191 @@ def main():
               c.cmd("DEL", "sort:l", "sort:s", "sort:z", "sort:words",
                     "sort:str", "sort:h", "sort:dest"), 7)
         check("DBSIZE after SORT", c.cmd("DBSIZE"), 0)
+        # DUMP / RESTORE: serialize a value of any type into a
+        # payload and recreate it under another key. The payload is
+        # hex (cinder's argv are C strings, so a raw binary payload
+        # would truncate at its first NUL byte in the AOF), with a
+        # version and CRC64 trailer; the key's TTL is not in it,
+        # RESTORE takes its own, as in Redis.
+        check("DUMP missing", c.cmd("DUMP", "dnope"), None)
+        check("DUMP no arg", c.cmd("DUMP"),
+              ("error", "ERR wrong number of arguments for 'dump' command"))
+        check("SET dstr", c.cmd("SET", "dstr", "hello"), "OK")
+        dstr_payload = c.cmd("DUMP", "dstr")
+        check("DUMP payload is hex",
+              all(ch in "0123456789abcdef" for ch in dstr_payload), True)
+        check("RESTORE string", c.cmd("RESTORE", "dstr2", "0", dstr_payload),
+              "OK")
+        check("GET restored string", c.cmd("GET", "dstr2"), "hello")
+        check("TTL restored no expiry", c.cmd("TTL", "dstr2"), -1)
+        # The source TTL does not ride along; the RESTORE ttl is
+        # the restored key's, in milliseconds.
+        check("SET dttl", c.cmd("SET", "dttl", "v", "EX", "100"), "OK")
+        check("RESTORE with ttl",
+              c.cmd("RESTORE", "dttl2", "50000", c.cmd("DUMP", "dttl")),
+              "OK")
+        check("TTL restored ~50", 49 <= c.cmd("TTL", "dttl2") <= 50, True)
+        check("RESTORE ABSTTL",
+              c.cmd("RESTORE", "dabs",
+                    str(int(time.time() * 1000) + 60000), dstr_payload,
+                    "ABSTTL"), "OK")
+        check("TTL restored absttl ~60", 59 <= c.cmd("TTL", "dabs") <= 60,
+              True)
+        # An absolute expiry already past restores a key that is
+        # already gone, as in Redis.
+        check("RESTORE ABSTTL past",
+              c.cmd("RESTORE", "dpast",
+                    str(int(time.time() * 1000) - 1000), dstr_payload,
+                    "ABSTTL"), "OK")
+        check("EXISTS absttl past", c.cmd("EXISTS", "dpast"), 0)
+        # BUSYKEY without REPLACE, checked before the payload.
+        check("RESTORE busykey", c.cmd("RESTORE", "dstr2", "0", dstr_payload),
+              ("error", "BUSYKEY Target key name already exists."))
+        check("RESTORE busykey bad payload first",
+              c.cmd("RESTORE", "dstr2", "0", "garbage"),
+              ("error", "BUSYKEY Target key name already exists."))
+        check("GET busykey kept", c.cmd("GET", "dstr2"), "hello")
+        check("RPUSH drepl", c.cmd("RPUSH", "drepl", "x"), 1)
+        check("RESTORE REPLACE over list",
+              c.cmd("RESTORE", "drepl", "0", dstr_payload, "REPLACE"), "OK")
+        check("TYPE replaced by restore", c.cmd("TYPE", "drepl"), "string")
+        check("GET replaced by restore", c.cmd("GET", "drepl"), "hello")
+        # A tampered payload fails the checksum and changes
+        # nothing, not even with REPLACE; garbage and a truncated
+        # payload are Bad data format.
+        tampered = (dstr_payload[:4] +
+                    ("0" if dstr_payload[4] != "0" else "1") +
+                    dstr_payload[5:])
+        check("RESTORE tampered", c.cmd("RESTORE", "dbad", "0", tampered),
+              ("error", "ERR DUMP payload version or checksum are wrong"))
+        check("EXISTS tampered", c.cmd("EXISTS", "dbad"), 0)
+        check("RESTORE tampered REPLACE keeps dest",
+              c.cmd("RESTORE", "dstr2", "0", tampered, "REPLACE"),
+              ("error", "ERR DUMP payload version or checksum are wrong"))
+        check("GET dest kept after tampered", c.cmd("GET", "dstr2"), "hello")
+        check("RESTORE garbage", c.cmd("RESTORE", "dbad", "0", "nothex!!"),
+              ("error", "ERR Bad data format"))
+        check("RESTORE truncated",
+              c.cmd("RESTORE", "dbad", "0", dstr_payload[:10]),
+              ("error", "ERR Bad data format"))
+        check("RESTORE odd hex", c.cmd("RESTORE", "dbad", "0", "abc"),
+              ("error", "ERR Bad data format"))
+        check("RESTORE negative ttl",
+              c.cmd("RESTORE", "dbad", "-1", dstr_payload),
+              ("error", "ERR Invalid TTL value, must be >= 0"))
+        check("RESTORE non-integer ttl",
+              c.cmd("RESTORE", "dbad", "soon", dstr_payload),
+              ("error", "ERR value is not an integer or out of range"))
+        check("RESTORE unknown option",
+              c.cmd("RESTORE", "dbad", "0", dstr_payload, "BOGUS"),
+              ("error", "ERR syntax error"))
+        check("RESTORE too few args", c.cmd("RESTORE", "dbad", "0"),
+              ("error", "ERR wrong number of arguments for 'restore' command"))
+        # IDLETIME backdates the idle stamp; FREQ is refused, as
+        # OBJECT FREQ is (LRU, not LFU).
+        check("RESTORE IDLETIME",
+              c.cmd("RESTORE", "didle", "0", dstr_payload,
+                    "IDLETIME", "3600"), "OK")
+        check("OBJECT IDLETIME restored",
+              c.cmd("OBJECT", "IDLETIME", "didle"), 3600)
+        check("RESTORE FREQ refused",
+              c.cmd("RESTORE", "dbad", "0", dstr_payload, "FREQ", "10"),
+              ("error", "ERR RESTORE FREQ is not supported: cinder evicts by LRU, not LFU, so it tracks no access frequency"))
+        # Every other type round-trips, including a hash field's
+        # expiry, a -inf score, a zero-padded string, and a stream
+        # with its consumer group and pending entry.
+        check("RPUSH dlist", c.cmd("RPUSH", "dlist", "a", "b", "c"), 3)
+        check("RESTORE list",
+              c.cmd("RESTORE", "dlist2", "0", c.cmd("DUMP", "dlist")), "OK")
+        check("LRANGE restored list", c.cmd("LRANGE", "dlist2", "0", "-1"),
+              ["a", "b", "c"])
+        check("SADD dset", c.cmd("SADD", "dset", "a", "b"), 2)
+        check("RESTORE set",
+              c.cmd("RESTORE", "dset2", "0", c.cmd("DUMP", "dset")), "OK")
+        check("SMEMBERS restored set",
+              sorted(c.cmd("SMEMBERS", "dset2")), ["a", "b"])
+        check("HSET dhash", c.cmd("HSET", "dhash", "f", "v", "g", "w"), 2)
+        check("HEXPIRE dhash f",
+              c.cmd("HEXPIRE", "dhash", "100", "FIELDS", "1", "f"), [1])
+        check("RESTORE hash",
+              c.cmd("RESTORE", "dhash2", "0", c.cmd("DUMP", "dhash")), "OK")
+        check("HGETALL restored hash", c.cmd("HGETALL", "dhash2"),
+              ["f", "v", "g", "w"])
+        check("HTTL restored hash field",
+              99 <= c.cmd("HTTL", "dhash2", "FIELDS", "1", "f")[0] <= 100,
+              True)
+        check("ZADD dzset",
+              c.cmd("ZADD", "dzset", "1.5", "x", "-inf", "y"), 2)
+        check("RESTORE zset",
+              c.cmd("RESTORE", "dzset2", "0", c.cmd("DUMP", "dzset")), "OK")
+        check("ZRANGE restored zset",
+              c.cmd("ZRANGE", "dzset2", "0", "-1", "WITHSCORES"),
+              ["y", "-inf", "x", "1.5"])
+        check("SETRANGE dpad", c.cmd("SETRANGE", "dpad", "3", "x"), 4)
+        check("RESTORE padded",
+              c.cmd("RESTORE", "dpad2", "0", c.cmd("DUMP", "dpad")), "OK")
+        check("GET restored padded", c.cmd("GET", "dpad2"), "\x00" * 3 + "x")
+        check("XADD dstream", c.cmd("XADD", "dstream", "1000-1", "f", "v"),
+              "1000-1")
+        check("XGROUP CREATE dstream",
+              c.cmd("XGROUP", "CREATE", "dstream", "g", "0"), "OK")
+        check("XREADGROUP dstream",
+              c.cmd("XREADGROUP", "GROUP", "g", "cons",
+                    "STREAMS", "dstream", ">"),
+              [["dstream", [["1000-1", ["f", "v"]]]]])
+        check("RESTORE stream",
+              c.cmd("RESTORE", "dstream2", "0", c.cmd("DUMP", "dstream")),
+              "OK")
+        check("XRANGE restored stream", c.cmd("XRANGE", "dstream2", "-", "+"),
+              [["1000-1", ["f", "v"]]])
+        check("XINFO GROUPS restored stream",
+              c.cmd("XINFO", "GROUPS", "dstream2"),
+              [["name", "g", "consumers", 1, "pending", 1,
+                "last-delivered-id", "1000-1", "entries-read", 1]])
+        check("XPENDING restored stream", c.cmd("XPENDING", "dstream2", "g"),
+              [1, "1000-1", "1000-1", [["cons", 1]]])
+        # An empty stream (XGROUP CREATE MKSTREAM) is a real value
+        # and round-trips too.
+        check("XGROUP CREATE dempty MKSTREAM",
+              c.cmd("XGROUP", "CREATE", "dempty", "g", "0", "MKSTREAM"),
+              "OK")
+        check("RESTORE empty stream",
+              c.cmd("RESTORE", "dempty2", "0", c.cmd("DUMP", "dempty")),
+              "OK")
+        check("TYPE restored empty stream", c.cmd("TYPE", "dempty2"),
+              "stream")
+        check("XLEN restored empty stream", c.cmd("XLEN", "dempty2"), 0)
+        # DUMP is a read (no WATCH invalidation); RESTORE is a
+        # write and invalidates a WATCH on its key.
+        cw = Client(PORT)
+        check("WATCH dstr", c.cmd("WATCH", "dstr"), "OK")
+        check("DUMP under watch", cw.cmd("DUMP", "dstr"), dstr_payload)
+        check("MULTI dump watch", c.cmd("MULTI"), "OK")
+        check("queued dump watch", c.cmd("SET", "dtx", "1"), "QUEUED")
+        check("EXEC dump watch runs", c.cmd("EXEC"), ["OK"])
+        check("WATCH dstr2 restore", c.cmd("WATCH", "dstr2"), "OK")
+        check("MULTI restore watch", c.cmd("MULTI"), "OK")
+        check("queued restore watch", c.cmd("SET", "dtx", "2"), "QUEUED")
+        check("RESTORE watched key",
+              cw.cmd("RESTORE", "dstr2", "0", dstr_payload, "REPLACE"),
+              "OK")
+        check("EXEC restore watch aborts", c.cmd("EXEC"), None)
+        cw.close()
+        # Inside MULTI both queue and run at EXEC.
+        check("MULTI dump/restore", c.cmd("MULTI"), "OK")
+        check("MULTI DUMP queued", c.cmd("DUMP", "dstr"), "QUEUED")
+        check("MULTI RESTORE queued",
+              c.cmd("RESTORE", "dtx2", "0", dstr_payload), "QUEUED")
+        check("EXEC dump/restore", c.cmd("EXEC"), [dstr_payload, "OK"])
+        check("COMMAND lists DUMP", "DUMP" in c.cmd("COMMAND"), True)
+        check("COMMAND lists RESTORE", "RESTORE" in c.cmd("COMMAND"), True)
+        check("DUMP/RESTORE cleanup",
+              c.cmd("DEL", "dstr", "dstr2", "dttl", "dttl2", "dabs",
+                    "drepl", "didle", "dlist", "dlist2", "dset", "dset2",
+                    "dhash", "dhash2", "dzset", "dzset2", "dpad", "dpad2",
+                    "dstream", "dstream2", "dempty", "dempty2", "dtx",
+                    "dtx2"), 23)
+        check("DBSIZE after DUMP/RESTORE", c.cmd("DBSIZE"), 0)
         check("SET after flush", c.cmd("SET", "after", "flush"), "OK")
         # Many concurrent clients at once: exercises the epoll loop with
         # dozens of ready fds in a single epoll_wait batch, and the
@@ -6325,13 +6510,19 @@ def main():
         # A zero-padded string, so the restart proves SETRANGE padding
         # survives an AOF replay byte-for-byte.
         check("rebuild prange", c.cmd("SETRANGE", "prange", "5", "pad"), 8)
+        # prestore stays too: the AOF restart below proves a RESTORE
+        # replays (canonical ABSTTL form) with its value and expiry.
+        check("rebuild prestore source", c.cmd("SET", "prestoresrc", "restored"), "OK")
+        prestore_payload = c.cmd("DUMP", "prestoresrc")
+        check("rebuild prestore del source", c.cmd("DEL", "prestoresrc"), 1)
+        check("rebuild prestore", c.cmd("RESTORE", "prestore", "100000", prestore_payload), "OK")
         check("COMMAND lists WATCH", "WATCH" in c.cmd("COMMAND"), True)
         check("COMMAND lists UNWATCH", "UNWATCH" in c.cmd("COMMAND"), True)
         check("COMMAND lists ZADD", "ZADD" in c.cmd("COMMAND"), True)
         check("COMMAND lists ZSCORE", "ZSCORE" in c.cmd("COMMAND"), True)
         check("COMMAND lists ZCARD", "ZCARD" in c.cmd("COMMAND"), True)
         # Clean up the transaction keys: the AOF restart below counts
-        # exact keys (12: after, plist, pset, phash, pzset, prange, pfield, punion, pdiff, phll, pgeo, pstream).
+        # exact keys (13: after, plist, pset, phash, pzset, prange, pfield, punion, pdiff, phll, pgeo, pstream, prestore).
         # ZINCRBY and ZREM on pzset before the restart, so the AOF
         # replay section below can prove they were logged; the
         # ZREMRANGEBYSCORE removes y (2.25) from pzset the same way.
@@ -6380,6 +6571,8 @@ def main():
         check("AOF replay zdiffstore score", c.cmd("ZSCORE", "pdiff", "x"), "2.5")
         check("AOF replay zdiffstore range", c.cmd("ZRANGE", "pdiff", "0", "-1"), ["x"])
         check("AOF replay padded GET", c.cmd("GET", "prange"), "\x00" * 5 + "pad")
+        check("AOF replay restored GET", c.cmd("GET", "prestore"), "restored")
+        check("AOF replay restored TTL", 0 < c.cmd("TTL", "prestore") <= 100, True)
         check("AOF replay padded STRLEN", c.cmd("STRLEN", "prange"), 8)
         check("AOF replay padded GETRANGE", c.cmd("GETRANGE", "prange", "0", "4"), "\x00" * 5)
         check("AOF replay bitfield", c.cmd("BITFIELD", "pfield", "GET", "u16", "0"), [16706])
@@ -6409,7 +6602,7 @@ def main():
         check("AOF replay expired set gone", c.cmd("SCARD", "blinkset"), 0)
         check("AOF replay expired hash gone", c.cmd("HLEN", "blinkhash"), 0)
         check("AOF replay expired zset gone", c.cmd("ZCARD", "blinkzset"), 0)
-        check("AOF replay DBSIZE", c.cmd("DBSIZE"), 12)
+        check("AOF replay DBSIZE", c.cmd("DBSIZE"), 13)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -7076,7 +7269,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.129.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.130.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

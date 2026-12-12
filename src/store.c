@@ -2157,6 +2157,40 @@ int store_copy(Store *s, const char *src, const char *dst, int replace) {
     return 1;
 }
 
+int store_adopt(Store *s, Store *src, const char *src_key,
+                const char *dst_key, long long expire_at,
+                long long idle_ms) {
+    Entry **pp = NULL;
+    Entry *e = store_find(src, src_key, &pp);
+    if (!e) return -2;
+    char *nk = strdup(dst_key);
+    if (!nk) return -1;
+    /* Unlink from the scratch store first: from here on nothing can
+       fail, so the entry is never in two stores or in none. */
+    *pp = e->next;
+    src->count--;
+    /* Replacing the destination deletes it first, whatever it held,
+       and notes its tombstone, so a WATCH on it sees the change —
+       the same order store_copy and store_rename use. */
+    if (store_exists(s, dst_key)) store_del(s, dst_key);
+    free(e->key);
+    e->key = nk;
+    e->expire_at = expire_at;
+    if (s->count * LOAD_FACTOR_DEN > s->cap * LOAD_FACTOR_NUM)
+        store_resize(s);
+    unsigned long h = hash_key(dst_key);
+    size_t idx = h % s->cap;
+    e->next = s->buckets[idx];
+    s->buckets[idx] = e;
+    s->count++;
+    entry_access(s, e);
+    if (idle_ms >= 0) e->last_access_ms = now_ms() - idle_ms;
+    /* A fresh version, so a WATCH on the destination sees the
+       change even when it replaced an identical value. */
+    e->version = ++s->mod_seq;
+    return 0;
+}
+
 int store_exists(Store *s, const char *key) {
     return store_find(s, key, NULL) != NULL;
 }

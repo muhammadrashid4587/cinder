@@ -183,6 +183,73 @@ static int save_stream_group(const StreamGroup *g, void *arg) {
     return 0;
 }
 
+/* Write one value (everything in a snapshot record after the type
+   byte, the expiry, and the key) to f: the string bytes, the list /
+   set members, the hash pairs with one absolute expiry per field,
+   the sorted-set member/score pairs, or the stream entries with
+   their counters and consumer groups. now and hash_alive are the
+   caller's single reading of the clock and the live-field count,
+   so the count written and the fields written agree. Shared by
+   save_entry (a whole snapshot record) and rdb_dump (the same
+   encoding as a DUMP payload, with no key or key expiry).
+   Returns 0 on success, -1 on a write error. */
+static int write_value(FILE *f, const Entry *e, long long now,
+                       size_t hash_alive) {
+    SaveCtx ctx = {.f = f, .err = 0};
+    if (e->type == ENTRY_STRING) {
+        if (w_bytes(f, e->value, e->value_len) < 0) return -1;
+    } else if (e->type == ENTRY_LIST) {
+        List *l = e->list;
+        if (w_u32(f, (uint32_t)l->len) < 0) return -1;
+        for (size_t i = 0; i < l->len; i++) {
+            if (w_str(f, l->items[(l->head + i) % l->cap]) < 0) return -1;
+        }
+    } else if (e->type == ENTRY_SET) {
+        Set *st = e->set;
+        if (w_u32(f, (uint32_t)st->len) < 0) return -1;
+        for (size_t i = 0; i < st->len; i++) {
+            if (w_str(f, st->members[i]) < 0) return -1;
+        }
+    } else if (e->type == ENTRY_HASH) {
+        Hash *h = e->hash;
+        /* Version 2 writes one absolute expiry per field alongside
+           the pair, so a field TTL survives the snapshot; expired
+           fields are left out, as with a key whose TTL passed. */
+        if (w_u32(f, (uint32_t)hash_alive) < 0) return -1;
+        for (size_t i = 0; i < h->len; i++) {
+            if (h->field_expire[i] != -1 && h->field_expire[i] <= now)
+                continue;
+            if (w_str(f, h->fields[i]) < 0 || w_str(f, h->values[i]) < 0 ||
+                w_i64(f, h->field_expire[i]) < 0) return -1;
+        }
+    } else if (e->type == ENTRY_ZSET) {
+        ZSet *z = e->zset;
+        if (w_u32(f, (uint32_t)z->len) < 0) return -1;
+        if (zset_foreach(z, save_zset_member, &ctx) != 0) return -1;
+    } else if (e->type == ENTRY_STREAM) {
+        Stream *st = e->stream;
+        if (w_u32(f, (uint32_t)st->len) < 0) return -1;
+        if (stream_foreach(st, save_stream_entry, &ctx) != 0) return -1;
+        /* Version 5 writes the stream's entries-added count and
+           its max-deleted-entry-id after its entries, so a
+           snapshot keeps the counters a MAXLEN trim would
+           otherwise lose. Version 4 writes the stream's consumer
+           groups after its entries, so a group survives the
+           snapshot with its cursor, its read count, its
+           consumers, and its pending list. */
+        if (w_i64(f, (int64_t)st->entries_added) < 0) return -1;
+        char delbuf[48];
+        snprintf(delbuf, sizeof(delbuf), "%llu-%llu",
+                 (unsigned long long)st->max_del_ms,
+                 (unsigned long long)st->max_del_seq);
+        if (w_str(f, delbuf) < 0) return -1;
+        if (w_u32(f, (uint32_t)st->ngroups) < 0) return -1;
+        if (stream_group_foreach(st, save_stream_group, &ctx) != 0)
+            return -1;
+    }
+    return ctx.err ? -1 : 0;
+}
+
 static int save_entry(const Entry *e, void *arg) {
     SaveCtx *ctx = arg;
     if (ctx->err) return 1;
@@ -205,65 +272,9 @@ static int save_entry(const Entry *e, void *arg) {
         ctx->err = 1;
         return 1;
     }
-    if (e->type == ENTRY_STRING) {
-        if (w_bytes(f, e->value, e->value_len) < 0) { ctx->err = 1; return 1; }
-    } else if (e->type == ENTRY_LIST) {
-        List *l = e->list;
-        if (w_u32(f, (uint32_t)l->len) < 0) { ctx->err = 1; return 1; }
-        for (size_t i = 0; i < l->len; i++) {
-            if (w_str(f, l->items[(l->head + i) % l->cap]) < 0) {
-                ctx->err = 1;
-                return 1;
-            }
-        }
-    } else if (e->type == ENTRY_SET) {
-        Set *st = e->set;
-        if (w_u32(f, (uint32_t)st->len) < 0) { ctx->err = 1; return 1; }
-        for (size_t i = 0; i < st->len; i++) {
-            if (w_str(f, st->members[i]) < 0) { ctx->err = 1; return 1; }
-        }
-    } else if (e->type == ENTRY_HASH) {
-        Hash *h = e->hash;
-        /* Version 2 writes one absolute expiry per field alongside
-           the pair, so a field TTL survives the snapshot; expired
-           fields are left out, as with a key whose TTL passed. */
-        if (w_u32(f, (uint32_t)hash_alive) < 0) { ctx->err = 1; return 1; }
-        for (size_t i = 0; i < h->len; i++) {
-            if (h->field_expire[i] != -1 && h->field_expire[i] <= now)
-                continue;
-            if (w_str(f, h->fields[i]) < 0 || w_str(f, h->values[i]) < 0 ||
-                w_i64(f, h->field_expire[i]) < 0) {
-                ctx->err = 1;
-                return 1;
-            }
-        }
-    } else if (e->type == ENTRY_ZSET) {
-        ZSet *z = e->zset;
-        if (w_u32(f, (uint32_t)z->len) < 0) { ctx->err = 1; return 1; }
-        if (zset_foreach(z, save_zset_member, ctx) != 0) return 1;
-    } else if (e->type == ENTRY_STREAM) {
-        Stream *st = e->stream;
-        if (w_u32(f, (uint32_t)st->len) < 0) { ctx->err = 1; return 1; }
-        if (stream_foreach(st, save_stream_entry, ctx) != 0) return 1;
-        /* Version 5 writes the stream's entries-added count and
-           its max-deleted-entry-id after its entries, so a
-           snapshot keeps the counters a MAXLEN trim would
-           otherwise lose. Version 4 writes the stream's consumer
-           groups after its entries, so a group survives the
-           snapshot with its cursor, its read count, its
-           consumers, and its pending list. */
-        if (w_i64(f, (int64_t)st->entries_added) < 0) {
-            ctx->err = 1;
-            return 1;
-        }
-        char delbuf[48];
-        snprintf(delbuf, sizeof(delbuf), "%llu-%llu",
-                 (unsigned long long)st->max_del_ms,
-                 (unsigned long long)st->max_del_seq);
-        if (w_str(f, delbuf) < 0) { ctx->err = 1; return 1; }
-        if (w_u32(f, (uint32_t)st->ngroups) < 0) { ctx->err = 1; return 1; }
-        if (stream_group_foreach(st, save_stream_group, ctx) != 0)
-            return 1;
+    if (write_value(f, e, now, hash_alive) < 0) {
+        ctx->err = 1;
+        return 1;
     }
     return 0;
 }
@@ -763,7 +774,7 @@ long long rdb_load(Store *s, const char *path) {
                         if (version >= 6) {
                             /* r_i64 takes int64_t, the store keeps
                                long long: read through temporaries. */
-                            int64_t st, at;
+                            int64_t st = 0, at = 0;
                             if (r_i64(&r, &st) < 0 || st < 0 ||
                                 r_i64(&r, &at) < 0 || at < 0) {
                                 bad = 1;
@@ -775,7 +786,8 @@ long long rdb_load(Store *s, const char *path) {
                     }
                     uint32_t np = 0;
                     StreamPending *pel = NULL;
-                    if (!bad && r_u32(&r, &np) < 0) bad = 1;
+                    if (!bad && (r_u32(&r, &np) < 0 || np > r.len - r.off))
+                bad = 1;
                     if (!bad) {
                         pel = calloc(np ? np : 1, sizeof(*pel));
                         if (!pel) bad = 1;
@@ -791,7 +803,7 @@ long long rdb_load(Store *s, const char *path) {
                         }
                         free(pid);
                         if (r_str(&r, &pcon) < 0) { bad = 1; break; }
-                        int64_t dtime, dcount;
+                        int64_t dtime = 0, dcount = 0;
                         if (r_i64(&r, &dtime) < 0 ||
                             r_i64(&r, &dcount) < 0) {
                             free(pcon);
@@ -879,4 +891,387 @@ malformed:
     free(data);
     errno = EINVAL;
     return -1;
+}
+
+/* ---------- DUMP / RESTORE payloads ---------- */
+
+#define DUMP_VERSION 1
+/* Type byte + version (2) + CRC64 (8): the shortest legal payload
+   is a one-byte record, and even that needs the trailer. */
+#define DUMP_TRAILER_LEN 10
+
+int rdb_dump(Store *s, const char *key, char **out, size_t *outlen) {
+    const Entry *e = store_entry(s, key);
+    if (!e) return 1;
+    /* store_entry purged any expired hash fields, so a hash left
+       with none — like a list, set, or sorted set with no members,
+       which the store normally deletes as it empties — has no
+       value to dump and answers as missing. An empty stream is a
+       real value (XGROUP CREATE MKSTREAM makes one) and dumps. */
+    long long now = now_ms();
+    size_t hash_alive = 0;
+    if (e->type == ENTRY_HASH) {
+        Hash *h = e->hash;
+        for (size_t i = 0; i < h->len; i++)
+            if (h->field_expire[i] == -1 || h->field_expire[i] > now)
+                hash_alive++;
+        if (hash_alive == 0) return 1;
+    } else if ((e->type == ENTRY_LIST && e->list->len == 0) ||
+               (e->type == ENTRY_SET && e->set->len == 0) ||
+               (e->type == ENTRY_ZSET && e->zset->len == 0)) {
+        return 1;
+    }
+    char *buf = NULL;
+    size_t len = 0;
+    FILE *f = open_memstream(&buf, &len);
+    if (!f) return -1;
+    int bad = w_u8(f, (unsigned char)e->type) < 0 ||
+              write_value(f, e, now, hash_alive) < 0;
+    if (fclose(f) != 0) bad = 1;
+    if (bad) {
+        free(buf);
+        return -1;
+    }
+    /* Trailer, as in Redis: the format version (2 little-endian
+       bytes) and the CRC64 of every byte before it (8
+       little-endian bytes). The checksum covers the version too,
+       so a payload from a newer format fails the version check
+       below rather than parsing as something it is not. */
+    char *grown = realloc(buf, len + DUMP_TRAILER_LEN);
+    if (!grown) {
+        free(buf);
+        return -1;
+    }
+    buf = grown;
+    buf[len] = (char)(DUMP_VERSION & 0xff);
+    buf[len + 1] = (char)((DUMP_VERSION >> 8) & 0xff);
+    uint64_t sum = crc64(0, (unsigned char *)buf, len + 2);
+    for (int i = 0; i < 8; i++)
+        buf[len + 2 + i] = (char)((sum >> (8 * i)) & 0xff);
+    len += DUMP_TRAILER_LEN;
+    /* Hex-encode: see rdb.h for why the payload is not raw binary. */
+    static const char hexd[] = "0123456789abcdef";
+    char *hex = malloc(len * 2 + 1);
+    if (!hex) {
+        free(buf);
+        return -1;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char b = (unsigned char)buf[i];
+        hex[2 * i] = hexd[b >> 4];
+        hex[2 * i + 1] = hexd[b & 0x0f];
+    }
+    hex[len * 2] = '\0';
+    free(buf);
+    *out = hex;
+    *outlen = len * 2;
+    return 0;
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Parse one payload record (type byte + value, the trailer already
+   stripped and verified) into the scratch store under key. Stricter
+   than the snapshot loader, which trusts a file the writer made and
+   lets the AOF replay correct it: a RESTORE payload is client
+   input, so counts must be non-empty where the type cannot be
+   empty, duplicates are rejected instead of deduplicated, stream
+   IDs must strictly increase, and scores must parse whole. Returns
+   0 on success, -1 on a malformed payload, -2 on out of memory.
+   On failure the scratch store may hold a partial value; the
+   caller frees it whole and the real dataset was never touched. */
+static int restore_parse(Store *tmp, const char *key,
+                         const unsigned char *data, size_t len) {
+    Reader r = {.data = data, .len = len, .off = 0};
+    unsigned char type;
+    if (r_u8(&r, &type) < 0 || type > ENTRY_STREAM) return -1;
+    long long now = now_ms();
+    if (type == ENTRY_STRING) {
+        char *val = NULL;
+        size_t vlen = 0;
+        if (r_str_len(&r, &val, &vlen) < 0) return -1;
+        int ok = store_set_len(tmp, key, val, vlen, -1);
+        free(val);
+        if (!ok) return -2;
+    } else if (type == ENTRY_LIST || type == ENTRY_SET) {
+        uint32_t n;
+        if (r_u32(&r, &n) < 0 || n == 0 || n > r.len - r.off)
+            return -1;
+        for (uint32_t i = 0; i < n; i++) {
+            char *el = NULL;
+            if (r_str(&r, &el) < 0) return -1;
+            long long rc = type == ENTRY_LIST
+                               ? store_rpush(tmp, key, el)
+                               : store_sadd(tmp, key, el);
+            free(el);
+            if (rc == -2) return -2;
+            /* A set member the payload lists twice adds nothing
+               the second time: the writer never emits one. */
+            if (rc < 1) return -1;
+        }
+    } else if (type == ENTRY_HASH) {
+        uint32_t n;
+        if (r_u32(&r, &n) < 0 || n == 0 || n > r.len - r.off)
+            return -1;
+        size_t alive = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            char *field = NULL, *val = NULL;
+            int64_t field_expire;
+            if (r_str(&r, &field) < 0) return -1;
+            if (r_str(&r, &val) < 0 ||
+                r_i64(&r, &field_expire) < 0 ||
+                field_expire < -1) {
+                free(field);
+                free(val);
+                return -1;
+            }
+            /* A field whose expiry already passed is dropped, as
+               in a snapshot load; if every field is dropped the
+               payload describes no live value and is rejected
+               below instead of restoring an empty hash. */
+            if (field_expire != -1 && field_expire <= now) {
+                free(field);
+                free(val);
+                continue;
+            }
+            long long rc = store_hset(tmp, key, field, val);
+            if (rc == 1 && field_expire != -1)
+                store_hexpire_field(tmp, key, field, field_expire,
+                                    HFIELD_EXPIRE_NONE);
+            free(field);
+            free(val);
+            if (rc == -2) return -2;
+            if (rc != 1) return -1; /* duplicate field */
+            alive++;
+        }
+        if (alive == 0) return -1;
+    } else if (type == ENTRY_ZSET) {
+        uint32_t n;
+        if (r_u32(&r, &n) < 0 || n == 0 || n > r.len - r.off)
+            return -1;
+        for (uint32_t i = 0; i < n; i++) {
+            char *member = NULL, *score = NULL;
+            if (r_str(&r, &member) < 0) return -1;
+            if (r_str(&r, &score) < 0) {
+                free(member);
+                return -1;
+            }
+            char *end = NULL;
+            double v = strtod(score, &end);
+            /* The writer emits %.17g, which parses back whole;
+               "inf" is a real score (ZADD accepts it), NaN is
+               not. */
+            int bad = end == score || *end != '\0' || v != v;
+            free(score);
+            if (bad) {
+                free(member);
+                return -1;
+            }
+            long long rc = store_zadd(tmp, key, member, v);
+            free(member);
+            if (rc == -2) return -2;
+            if (rc != 1) return -1; /* duplicate member */
+        }
+    } else { /* ENTRY_STREAM */
+        uint32_t n;
+        if (r_u32(&r, &n) < 0) return -1;
+        uint64_t prev_ms = 0, prev_seq = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            char *id = NULL;
+            if (r_str(&r, &id) < 0) return -1;
+            uint64_t ms, seq;
+            int id_ok = parse_stream_id(id, &ms, &seq) &&
+                        (ms != 0 || seq != 0) &&
+                        (i == 0 || ms > prev_ms ||
+                         (ms == prev_ms && seq > prev_seq));
+            uint32_t nf = 0;
+            if (!id_ok || r_u32(&r, &nf) < 0 || nf == 0 ||
+                nf > r.len - r.off) {
+                free(id);
+                return -1;
+            }
+            prev_ms = ms;
+            prev_seq = seq;
+            char **pairs = calloc(2 * (size_t)nf, sizeof(char *));
+            if (!pairs) {
+                free(id);
+                return -2;
+            }
+            int bad = 0;
+            for (uint32_t j = 0; j < nf && !bad; j++)
+                bad = r_str(&r, &pairs[2 * j]) < 0 ||
+                      r_str(&r, &pairs[2 * j + 1]) < 0;
+            int rc = 0;
+            if (!bad) {
+                char idbuf[48];
+                rc = store_xadd(tmp, key, id, pairs, (int)nf, -1,
+                                STREAM_TRIM_KEEPREF, idbuf);
+            }
+            for (uint32_t j = 0; j < 2 * (size_t)nf; j++) free(pairs[j]);
+            free(pairs);
+            free(id);
+            if (bad) return -1;
+            if (rc == -2) return -2;
+            if (rc != 0) return -1;
+        }
+        int64_t entries_added;
+        char *maxdel = NULL;
+        uint64_t mdms, mdseq;
+        if (r_i64(&r, &entries_added) < 0 ||
+            entries_added < (int64_t)n || r_str(&r, &maxdel) < 0) {
+            free(maxdel);
+            return -1;
+        }
+        int md_ok = parse_stream_id(maxdel, &mdms, &mdseq);
+        free(maxdel);
+        if (!md_ok) return -1;
+        /* An empty stream still has to exist for its counters and
+           groups to land on. */
+        if (store_stream_ensure(tmp, key) != 0) return -2;
+        if (store_stream_set_counters(
+                tmp, key, (unsigned long long)entries_added,
+                mdms, mdseq) != 0)
+            return -1;
+        uint32_t ng;
+        if (r_u32(&r, &ng) < 0) return -1;
+        for (uint32_t gi = 0; gi < ng; gi++) {
+            char *gname = NULL, *lastid = NULL;
+            if (r_str(&r, &gname) < 0) return -1;
+            if (r_str(&r, &lastid) < 0) {
+                free(gname);
+                return -1;
+            }
+            uint64_t lms, lseq;
+            int last_ok = parse_stream_id(lastid, &lms, &lseq);
+            free(lastid);
+            int64_t eread;
+            uint32_t nc;
+            if (!last_ok || r_i64(&r, &eread) < 0 || eread < -1 ||
+                r_u32(&r, &nc) < 0 || nc > r.len - r.off) {
+                free(gname);
+                return -1;
+            }
+            char **cons = calloc(nc ? nc : 1, sizeof(char *));
+            long long *seen = calloc(nc ? nc : 1, sizeof(*seen));
+            long long *active = calloc(nc ? nc : 1, sizeof(*active));
+            if (!cons || !seen || !active) {
+                free(cons);
+                free(seen);
+                free(active);
+                free(gname);
+                return -2;
+            }
+            int bad = 0;
+            for (uint32_t ci = 0; ci < nc && !bad; ci++) {
+                int64_t st = 0, at = 0;
+                bad = r_str(&r, &cons[ci]) < 0 ||
+                      r_i64(&r, &st) < 0 || st < 0 ||
+                      r_i64(&r, &at) < 0 || at < 0;
+                if (!bad) {
+                    seen[ci] = st;
+                    active[ci] = at;
+                }
+            }
+            uint32_t np = 0;
+            StreamPending *pel = NULL;
+            if (!bad && (r_u32(&r, &np) < 0 || np > r.len - r.off))
+                bad = 1;
+            if (!bad) {
+                pel = calloc(np ? np : 1, sizeof(*pel));
+                if (!pel) bad = 1;
+            }
+            for (uint32_t pi = 0; pi < np && !bad; pi++) {
+                char *pid = NULL, *pcon = NULL;
+                int64_t dtime = 0, dcount = 0;
+                bad = r_str(&r, &pid) < 0 ||
+                      !parse_stream_id(pid, &pel[pi].ms, &pel[pi].seq) ||
+                      r_str(&r, &pcon) < 0 ||
+                      r_i64(&r, &dtime) < 0 || dtime < 0 ||
+                      r_i64(&r, &dcount) < 0 || dcount < 0;
+                free(pid);
+                pel[pi].consumer = pcon;
+                pel[pi].delivery_time = dtime;
+                pel[pi].delivery_count = dcount;
+            }
+            int rc = 0;
+            if (!bad)
+                rc = store_xgroup_restore(tmp, key, gname, lms, lseq,
+                                          eread, cons, nc, seen,
+                                          active, pel, np);
+            for (uint32_t ci = 0; ci < nc; ci++) free(cons[ci]);
+            free(cons);
+            free(seen);
+            free(active);
+            if (pel) {
+                for (uint32_t pi = 0; pi < np; pi++)
+                    free(pel[pi].consumer);
+                free(pel);
+            }
+            free(gname);
+            if (bad) return -1;
+            if (rc == -2) return -2;
+            if (rc != 0) return -1; /* duplicate group, or no stream */
+        }
+    }
+    /* Nothing may trail the record: extra bytes are a payload the
+       writer never produced, checksum or not. */
+    if (r.off != r.len) return -1;
+    if (store_type(tmp, key) == 0) return -1;
+    return 0;
+}
+
+int rdb_restore(Store *s, const char *key, const char *payload,
+                long long expire_at, int replace, long long idle_ms) {
+    /* BUSYKEY before the payload is even looked at, as in Redis:
+       a restore onto an existing key without REPLACE fails the
+       same way whatever the payload holds. */
+    if (!replace && store_exists(s, key)) return 1;
+    size_t hexlen = strlen(payload);
+    if (hexlen % 2 != 0 || hexlen / 2 < DUMP_TRAILER_LEN + 1)
+        return -1;
+    size_t len = hexlen / 2;
+    unsigned char *data = malloc(len);
+    if (!data) return -2;
+    for (size_t i = 0; i < len; i++) {
+        int hi = hex_val(payload[2 * i]);
+        int lo = hex_val(payload[2 * i + 1]);
+        if (hi < 0 || lo < 0) {
+            free(data);
+            return -1;
+        }
+        data[i] = (unsigned char)((hi << 4) | lo);
+    }
+    unsigned version = data[len - DUMP_TRAILER_LEN] |
+                       ((unsigned)data[len - DUMP_TRAILER_LEN + 1] << 8);
+    uint64_t stored = 0;
+    for (int i = 0; i < 8; i++)
+        stored |= (uint64_t)data[len - 8 + i] << (8 * i);
+    if (version != DUMP_VERSION ||
+        crc64(0, data, len - 8) != stored) {
+        free(data);
+        return -3;
+    }
+    Store *tmp = store_new();
+    if (!tmp) {
+        free(data);
+        return -2;
+    }
+    /* The placeholder name only ever lives in the scratch store;
+       store_adopt renames the entry as it moves it. */
+    int rc = restore_parse(tmp, "cinder:restore", data,
+                           len - DUMP_TRAILER_LEN);
+    free(data);
+    if (rc != 0) {
+        store_free(tmp);
+        return rc;
+    }
+    rc = store_adopt(s, tmp, "cinder:restore", key, expire_at,
+                     idle_ms);
+    store_free(tmp);
+    return rc == 0 ? 0 : -2;
 }
