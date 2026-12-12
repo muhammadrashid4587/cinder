@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.128.0"
+#define CINDER_VERSION "0.129.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -7310,7 +7310,8 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         free(key);
         return 0;
     }
-    if (strcasecmp(cmd, "SORT") == 0) {
+    if (strcasecmp(cmd, "SORT") == 0 ||
+        strcasecmp(cmd, "SORT_RO") == 0) {
         /* SORT key [BY pattern] [LIMIT offset count]
            [GET pattern ...] [ASC | DESC] [ALPHA]
            [STORE destination] — the elements of a list, set, or
@@ -7354,9 +7355,20 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
            or an empty slice stored to a missing destination,
            changes nothing, so it is not AOF-logged or replicated
            and invalidates no WATCH, like the no-op SDIFFSTORE.
-           A plain SORT is a read. */
+           A plain SORT is a read. SORT_RO is the read-only
+           variant, as in Redis: exactly the same sort — BY/GET
+           patterns, LIMIT, ASC/DESC, ALPHA, BY nosort — but
+           STORE is refused, so it never writes, never logs to
+           the AOF, and never replicates, and is safe to run on
+           a replica. The refusal comes after the whole option
+           list parses, so a malformed SORT_RO (a STORE with no
+           destination, an unknown option) is the usual syntax
+           error first, as in Redis. */
+        int read_only = strcasecmp(cmd, "SORT_RO") == 0;
         if (argc < 2)
-            return dbuf_error(reply, "wrong number of arguments for 'sort' command"), 0;
+            return dbuf_error(reply, read_only
+                ? "wrong number of arguments for 'sort_ro' command"
+                : "wrong number of arguments for 'sort' command"), 0;
         long long limit_offset = 0, limit_count = -1;
         int desc = 0, alpha = 0, dontsort = 0;
         const char *store_dest = NULL;
@@ -7406,6 +7418,13 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
                 free(get_patterns);
                 return dbuf_error(reply, "syntax error"), 0;
             }
+        }
+        /* SORT_RO refuses STORE once the options have parsed
+           cleanly, before the key is even looked at, so nothing
+           is written whatever the source holds. */
+        if (read_only && store_dest) {
+            free(get_patterns);
+            return dbuf_error(reply, "STORE is not compatible with the read-only variant"), 0;
         }
         int t = store_type(g_store, argv[1]);
         char **members = NULL;
@@ -7687,7 +7706,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "ZREVRANGEBYSCORE", "ZRANGEBYLEX", "ZREVRANGEBYLEX", "ZLEXCOUNT", "ZCOUNT", "ZREM",
             "ZREMRANGEBYSCORE", "ZREMRANGEBYRANK", "ZREMRANGEBYLEX",
             "ZRANK", "ZREVRANK", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZMPOP", "BZMPOP", "BZPOPMIN", "BZPOPMAX", "ZRANDMEMBER", "ZSCAN",
-            "KEYS", "SCAN", "FLUSHALL", "FLUSHDB", "RANDOMKEY", "SORT", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
+            "KEYS", "SCAN", "FLUSHALL", "FLUSHDB", "RANDOMKEY", "SORT", "SORT_RO", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
             "LASTSAVE",
             "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH", "SELECT", "RESET",
             "SYNC", "PSYNC", "REPLICAOF"};

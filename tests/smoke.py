@@ -1308,6 +1308,68 @@ def main():
         check("SORT GET STORE over GET key list",
               c.cmd("LRANGE", "obj:2", "0", "-1"),
               ["", "two", "four", "one"])
+        # SORT_RO: the read-only variant — the same sort,
+        # including BY/GET patterns and BY nosort, but STORE is
+        # refused and nothing is ever written.
+        check("SORT_RO list numeric", c.cmd("SORT_RO", "sort:l"),
+              ["-1", "2", "2.5", "10"])
+        check("SORT_RO lowercase DESC LIMIT",
+              c.cmd("sort_ro", "sort:l", "desc", "limit", "1", "2"),
+              ["2.5", "2"])
+        check("SORT_RO set numeric", c.cmd("SORT_RO", "sort:s"),
+              ["1", "3", "20"])
+        check("SORT_RO zset by member", c.cmd("SORT_RO", "sort:z"),
+              ["4", "30"])
+        check("SORT_RO BY GET hash field",
+              c.cmd("SORT_RO", "sort:ids", "BY", "user:*->score",
+                    "GET", "#", "GET", "user:*->name"),
+              ["2", "bob", "4", "dee", "1", "ann", "3", None])
+        check("SORT_RO BY nosort words",
+              c.cmd("SORT_RO", "sort:words", "BY", "nosort"),
+              ["pear", "apple"])
+        check("SORT_RO missing", c.cmd("SORT_RO", "sort:ghost"), [])
+        check("SORT_RO no arg", c.cmd("SORT_RO"),
+              ("error", "ERR wrong number of arguments for 'sort_ro' command"))
+        check("SORT_RO string wrongtype", c.cmd("SORT_RO", "sort:str"),
+              ("error", "ERR WRONGTYPE Operation against a key holding the wrong kind of value"))
+        check("SORT_RO non-numeric", c.cmd("SORT_RO", "sort:words"),
+              ("error", "ERR One or more scores can't be converted into double"))
+        check("SORT_RO unknown option", c.cmd("SORT_RO", "sort:l", "BOGUS"),
+              ("error", "ERR syntax error"))
+        check("SORT_RO STORE refused",
+              c.cmd("SORT_RO", "sort:l", "STORE", "sort:rodest"),
+              ("error", "ERR STORE is not compatible with the read-only variant"))
+        check("SORT_RO STORE wrote nothing",
+              c.cmd("EXISTS", "sort:rodest"), 0)
+        check("SORT_RO STORE over source refused",
+              c.cmd("SORT_RO", "sort:s", "STORE", "sort:l"),
+              ("error", "ERR STORE is not compatible with the read-only variant"))
+        check("SORT_RO STORE source untouched",
+              c.cmd("LRANGE", "sort:l", "0", "-1"),
+              ["-1", "2", "2.5", "10"])
+        # A malformed option list is the syntax error first,
+        # before the STORE refusal.
+        check("SORT_RO STORE missing dest arg",
+              c.cmd("SORT_RO", "sort:l", "STORE"),
+              ("error", "ERR syntax error"))
+        check("SORT_RO STORE then bogus option",
+              c.cmd("SORT_RO", "sort:l", "STORE", "sort:rodest", "BOGUS"),
+              ("error", "ERR syntax error"))
+        check("COMMAND lists SORT_RO", "SORT_RO" in c.cmd("COMMAND"), True)
+        # A read: it does not invalidate a WATCH, and inside
+        # MULTI it queues and runs at EXEC.
+        check("WATCH sort:l ro", c.cmd("WATCH", "sort:l"), "OK")
+        check("SORT_RO under watch", c.cmd("SORT_RO", "sort:l"),
+              ["-1", "2", "2.5", "10"])
+        check("MULTI sort_ro watch", c.cmd("MULTI"), "OK")
+        check("MULTI sort_ro SET queued",
+              c.cmd("SET", "sort:tx", "1"), "QUEUED")
+        check("EXEC sort_ro watch runs", c.cmd("EXEC"), ["OK"])
+        check("DEL sort:tx ro", c.cmd("DEL", "sort:tx"), 1)
+        check("MULTI sort_ro", c.cmd("MULTI"), "OK")
+        check("MULTI SORT_RO queued",
+              c.cmd("SORT_RO", "sort:s", "DESC"), "QUEUED")
+        check("EXEC sort_ro", c.cmd("EXEC"), [["20", "3", "1"]])
         check("SORT BY/GET cleanup",
               c.cmd("DEL", "sort:ids", "w:1", "w:2", "w:4",
                     "name:1", "name:2", "name:4",
@@ -7014,7 +7076,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.128.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.129.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
