@@ -976,6 +976,82 @@ def main():
         time.sleep(0.15)
         check("RANDOMKEY only expired keys", c.cmd("RANDOMKEY"), None)
         check("DBSIZE after RANDOMKEY expiry purge", c.cmd("DBSIZE"), 0)
+        # SELECT: cinder has one database, so 0 is the only valid
+        # index; anything else is Redis's out-of-range error, as a
+        # Redis configured with databases 1 answers.
+        check("SELECT 0", c.cmd("SELECT", "0"), "OK")
+        check("select 0 lowercase", c.cmd("select", "0"), "OK")
+        check("SELECT 1 out of range", c.cmd("SELECT", "1"),
+              ("error", "ERR DB index is out of range"))
+        check("SELECT -1 out of range", c.cmd("SELECT", "-1"),
+              ("error", "ERR DB index is out of range"))
+        check("SELECT non-integer", c.cmd("SELECT", "foo"),
+              ("error", "ERR value is not an integer or out of range"))
+        check("SELECT no arg", c.cmd("SELECT"),
+              ("error", "ERR wrong number of arguments for 'select' command"))
+        check("SELECT extra arg", c.cmd("SELECT", "0", "1"),
+              ("error", "ERR wrong number of arguments for 'select' command"))
+        check("COMMAND lists SELECT", "SELECT" in c.cmd("COMMAND"), True)
+        # Selecting database 0 moves nothing: the data is still here.
+        check("SET select:k", c.cmd("SET", "select:k", "v"), "OK")
+        check("SELECT 0 with data", c.cmd("SELECT", "0"), "OK")
+        check("GET select:k after SELECT", c.cmd("GET", "select:k"), "v")
+        check("DEL select:k", c.cmd("DEL", "select:k"), 1)
+        # Inside MULTI, SELECT queues and runs at EXEC; a bad index
+        # is an error element and the rest of the queue still runs.
+        check("MULTI select", c.cmd("MULTI"), "OK")
+        check("MULTI SELECT 0 queued", c.cmd("SELECT", "0"), "QUEUED")
+        check("MULTI SELECT 3 queued", c.cmd("SELECT", "3"), "QUEUED")
+        check("MULTI select SET queued", c.cmd("SET", "select:tx", "1"), "QUEUED")
+        check("EXEC select", c.cmd("EXEC"),
+              ["OK", ("error", "ERR DB index is out of range"), "OK"])
+        check("DEL select:tx", c.cmd("DEL", "select:tx"), 1)
+        # RESET: fresh connection state, +RESET reply.
+        check("RESET plain", c.cmd("RESET"), "RESET")
+        check("reset lowercase", c.cmd("reset"), "RESET")
+        check("RESET extra arg", c.cmd("RESET", "x"),
+              ("error", "ERR wrong number of arguments for 'reset' command"))
+        check("COMMAND lists RESET", "RESET" in c.cmd("COMMAND"), True)
+        # RESET clears the WATCH set: the watch below is dirtied by
+        # the SET, so without the RESET the EXEC would abort nil.
+        check("WATCH reset:k", c.cmd("WATCH", "reset:k"), "OK")
+        check("SET reset:k dirties watch", c.cmd("SET", "reset:k", "1"), "OK")
+        check("RESET clears watch", c.cmd("RESET"), "RESET")
+        check("MULTI reset watch", c.cmd("MULTI"), "OK")
+        check("MULTI reset SET queued", c.cmd("SET", "reset:tx", "1"), "QUEUED")
+        check("EXEC after RESET runs", c.cmd("EXEC"), ["OK"])
+        check("DEL reset keys", c.cmd("DEL", "reset:k", "reset:tx"), 2)
+        # RESET inside MULTI runs at once (never QUEUED) and throws
+        # the transaction away: the queued SET never lands and a
+        # following EXEC has no transaction to run.
+        check("MULTI reset discard", c.cmd("MULTI"), "OK")
+        check("MULTI reset queued SET", c.cmd("SET", "reset:queued", "1"), "QUEUED")
+        check("RESET inside MULTI", c.cmd("RESET"), "RESET")
+        check("EXEC after RESET in MULTI", c.cmd("EXEC"),
+              ("error", "ERR EXEC without MULTI"))
+        check("GET reset:queued never landed", c.cmd("GET", "reset:queued"), None)
+        # A wrong-argument RESET resets nothing: the transaction
+        # in progress survives it and still executes.
+        check("MULTI reset bad arg", c.cmd("MULTI"), "OK")
+        check("MULTI reset bad arg SET queued",
+              c.cmd("SET", "reset:q2", "1"), "QUEUED")
+        check("RESET bad arg inside MULTI", c.cmd("RESET", "x"),
+              ("error", "ERR wrong number of arguments for 'reset' command"))
+        check("EXEC after bad RESET runs", c.cmd("EXEC"), ["OK"])
+        check("DEL reset:q2", c.cmd("DEL", "reset:q2"), 1)
+        # RESET is per-client: another client's transaction is
+        # untouched by this client's RESET.
+        c2 = Client(PORT)
+        try:
+            check("MULTI other client", c2.cmd("MULTI"), "OK")
+            check("MULTI other client SET queued",
+                  c2.cmd("SET", "reset:other", "1"), "QUEUED")
+            check("RESET this client only", c.cmd("RESET"), "RESET")
+            check("EXEC other client runs", c2.cmd("EXEC"), ["OK"])
+        finally:
+            c2.close()
+        check("DEL reset:other", c.cmd("DEL", "reset:other"), 1)
+        check("DBSIZE after SELECT/RESET", c.cmd("DBSIZE"), 0)
         check("SET after flush", c.cmd("SET", "after", "flush"), "OK")
         # Many concurrent clients at once: exercises the epoll loop with
         # dozens of ready fds in a single epoll_wait batch, and the
@@ -6672,7 +6748,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.125.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.126.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

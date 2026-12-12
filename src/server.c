@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.125.0"
+#define CINDER_VERSION "0.126.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -7232,6 +7232,30 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         free(key);
         return 0;
     }
+    if (strcasecmp(cmd, "SELECT") == 0) {
+        /* SELECT index — switch the connection's logical database,
+           as in Redis. cinder has only one database (the same fact
+           FLUSHDB/FLUSHALL already document), so index 0 is the
+           only valid selection and answers OK without moving
+           anything; any other integer is Redis's own out-of-range
+           error, exactly as a Redis configured with databases 1
+           answers, and a non-integer is the usual not-an-integer
+           error. Nothing is AOF-logged or replicated and no WATCH
+           is invalidated: selecting the database you are already
+           in changes no state. Inside MULTI it queues and runs at
+           EXEC through here, as in Redis, so a bad index inside a
+           transaction is an error element in the EXEC array and
+           the rest of the queue still runs. */
+        if (argc != 2)
+            return dbuf_error(reply, "wrong number of arguments for 'select' command"), 0;
+        long long index = 0;
+        if (!parse_ll(argv[1], &index))
+            return dbuf_error(reply, "value is not an integer or out of range"), 0;
+        if (index != 0)
+            return dbuf_error(reply, "DB index is out of range"), 0;
+        dbuf_simple(reply, "OK");
+        return 0;
+    }
     if (strcasecmp(cmd, "INFO") == 0) {
         Dbuf info = {0};
         dbuf_putf(&info, "# Server\r\n");
@@ -7317,7 +7341,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "ZRANK", "ZREVRANK", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZMPOP", "BZMPOP", "BZPOPMIN", "BZPOPMAX", "ZRANDMEMBER", "ZSCAN",
             "KEYS", "SCAN", "FLUSHALL", "FLUSHDB", "RANDOMKEY", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
             "LASTSAVE",
-            "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH",
+            "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH", "SELECT", "RESET",
             "SYNC", "PSYNC", "REPLICAOF"};
         dbuf_array_header(reply, (long long)(sizeof(names) / sizeof(names[0])));
         for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
@@ -9340,13 +9364,18 @@ int main(int argc, char **argv) {
                                strcasecmp(cargv[0], "MULTI") != 0 &&
                                strcasecmp(cargv[0], "EXEC") != 0 &&
                                strcasecmp(cargv[0], "DISCARD") != 0 &&
-                               strcasecmp(cargv[0], "WATCH") != 0) {
+                               strcasecmp(cargv[0], "WATCH") != 0 &&
+                               strcasecmp(cargv[0], "RESET") != 0) {
                         /* Inside MULTI, every other command queues
                            instead of executing: the client gets
                            +QUEUED and the command runs at EXEC, in
                            order, atomically with the rest. WATCH is
                            not queued: it runs at once and errors
-                           inside MULTI, as in Redis. UNWATCH does
+                           inside MULTI, as in Redis. RESET is not
+                           queued either: it runs at once and throws
+                           the transaction away, which is the point
+                           of it for a pooled connection handed back
+                           mid-MULTI, as in Redis. UNWATCH does
                            queue, as in Redis, and runs at EXEC. An
                            XREAD or XREADGROUP with BLOCK cannot
                            queue: there is no client to park at EXEC
@@ -9407,8 +9436,8 @@ int main(int argc, char **argv) {
                             free(reply.data);
                         }
                     } else {
-                        /* MULTI/EXEC/DISCARD/WATCH/UNWATCH are transaction
-                           control, handled here rather than in dispatch:
+                        /* MULTI/EXEC/DISCARD/WATCH/UNWATCH/RESET are
+                           transaction control, handled here rather than in dispatch:
                            they are per-client state, not store
                            operations, and they are never AOF-logged or
                            replicated — only the commands EXEC runs are. */
@@ -9480,6 +9509,35 @@ int main(int argc, char **argv) {
                             else {
                                 watch_clear(c);
                                 dbuf_simple(&reply, "OK");
+                            }
+                            client_reply(c, &reply, 0);
+                            free(reply.data);
+                        } else if (strcasecmp(cargv[0], "RESET") == 0) {
+                            /* RESET — put the connection back to a
+                               fresh state and answer +RESET, as in
+                               Redis: any MULTI in progress is
+                               discarded with its queue, and the
+                               WATCH set is cleared. Redis also
+                               drops the AUTH state, the selected
+                               database, client tracking, and the
+                               RESP protocol version; cinder has no
+                               AUTH, one database, no tracking, and
+                               RESP2 only, so there is nothing else
+                               to drop. It runs at once even inside
+                               MULTI (see the queue exemption above)
+                               and is never AOF-logged or replicated:
+                               it is per-client state, not a store
+                               operation. A wrong-argument RESET
+                               errors and resets nothing, so a
+                               transaction in progress survives it. */
+                            Dbuf reply = {0};
+                            if (cargc != 1)
+                                dbuf_error(&reply, "wrong number of arguments for 'reset' command");
+                            else {
+                                multi_clear(c);
+                                watch_clear(c);
+                                c->in_multi = 0;
+                                dbuf_simple(&reply, "RESET");
                             }
                             client_reply(c, &reply, 0);
                             free(reply.data);
