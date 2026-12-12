@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.126.0.
+Version 0.127.0.
 
 ## Why
 
@@ -213,6 +213,7 @@ OK
 | `RANDOMKEY` | One live key chosen uniformly at random, whatever type it holds (`nil` when the dataset is empty); expired keys are never picked — they are purged lazily during the walk, as `KEYS` purges them, so a dataset of only expired keys also answers `nil`. The pick is reservoir sampling over the whole table (one pass, O(n)), so every live key is equally likely however the keys fall across buckets. A read, so nothing is AOF-logged or replicated and no `WATCH` is invalidated by the pick itself |
 | `SELECT index` | Switch the connection's logical database, as in Redis — but cinder has only one database, so `0` is the only valid index and answers `OK` without moving anything; any other integer is `ERR DB index is out of range`, exactly as a Redis configured with `databases 1` answers, and a non-integer is the usual not-an-integer error. Nothing is AOF-logged or replicated and no `WATCH` is invalidated. Inside `MULTI` it queues and runs at `EXEC`, so a bad index there is an error element in the `EXEC` array and the rest of the queue still runs |
 | `RESET` | Put the connection back to a fresh state and answer `RESET`, as in Redis: any `MULTI` in progress is discarded with its queue and the `WATCH` set is cleared. It runs at once even inside `MULTI` (never `QUEUED`), which is the point of it for a pooled connection handed back mid-transaction. Redis also drops the `AUTH` state, the selected database, client tracking, and the RESP protocol version; cinder has no `AUTH`, one database, no tracking, and RESP2 only, so there is nothing else to drop. A wrong-argument `RESET` errors and resets nothing. Never AOF-logged or replicated |
+| `SORT key [LIMIT offset count] [ASC \| DESC] [ALPHA] [STORE destination]` | The elements of a list, set, or sorted set (by member, not score) in sorted order, as in Redis: numeric ascending by default, with every element required to parse as a double (`One or more scores can't be converted into double` otherwise, checked over the whole key before `LIMIT` applies), `ALPHA` for bytewise order, `DESC` for the exact reverse of `ASC`, and equal numeric scores breaking ties by member name so the order is deterministic (Redis leaves equal-score order unspecified). `LIMIT` skips `offset` elements of the ordered result and returns at most `count` (negative `count` means all the rest, negative `offset` is clamped to `0`). A missing key answers an empty array; a string, hash, or stream key is `WRONGTYPE`. Options may come in any order and the last of a repeated option wins. `STORE` writes the ordered slice to the destination as a list instead of answering it — overwriting whatever it held, clearing its TTL, deleting it when the slice is empty, and answering the slice length; the destination may be the source key. Only a real change is a mutation: a `STORE` reproducing the destination list exactly (no TTL to clear), or an empty slice stored to a missing destination, is not AOF-logged or replicated and invalidates no `WATCH`; a plain `SORT` is a read. `BY` and `GET` patterns are not implemented yet and are a syntax error |
 | `DBSIZE`, `INFO` | Admin / introspection |
 | `COMMAND`, `SAVE` | `COMMAND` lists supported commands; `SAVE` writes a snapshot of the dataset to `dump.rdb` and forces the AOF to disk |
 | `BGSAVE` | Snapshot the dataset to `dump.rdb` in the background: the event loop serializes the store to memory and a worker thread writes the file, so the server keeps answering commands while it saves; answers `Background saving started`, a second `BGSAVE` while one is in progress is an error, and `INFO` reports `bgsave_in_progress`, `last_bgsave_status`, and `rdb_last_save_time` (epoch seconds of the last successful `SAVE` or `BGSAVE`, `0` until one lands) |
@@ -3018,3 +3019,40 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       Never AOF-logged or replicated. `COMMAND` lists both.
       Next: keep auditing the other families — `SORT` /
       `DUMP` / `RESTORE` (generic) are still missing.
+- [x] `SORT` (0.127.0): the generic audit's next missing
+      ordinary command, first slice. `SORT key [LIMIT offset
+      count] [ASC | DESC] [ALPHA] [STORE destination]` answers
+      the elements of a list, set, or sorted set (by member,
+      not score) in sorted order, as in Redis: numeric
+      ascending by default, every element required to parse as
+      a double — one that does not is Redis's `One or more
+      scores can't be converted into double`, checked over the
+      whole key before `LIMIT` applies, so even `LIMIT 0 0`
+      errors — `ALPHA` for bytewise order, `DESC` served by
+      walking the ascending array backwards so it is the exact
+      reverse of `ASC`, and equal numeric scores breaking ties
+      by member name so the order is deterministic (Redis
+      leaves equal-score order unspecified). `LIMIT` skips
+      `offset` elements of the ordered result and returns at
+      most `count`, a negative count meaning all the rest and
+      a negative offset clamped to 0, as in Redis. A missing
+      key answers an empty array and a string, hash, or stream
+      key is `WRONGTYPE`; options may come in any order with
+      the last of a repeated option winning. `STORE` writes
+      the ordered slice to the destination as a list —
+      overwriting whatever it held, clearing its TTL, deleting
+      it when the slice is empty — and answers the slice
+      length; the destination may be the source key, since the
+      elements are copied out first. Only a real change is a
+      mutation, the `SDIFFSTORE` rule: a `STORE` reproducing
+      the destination list exactly with no TTL to clear, or an
+      empty slice stored to a missing destination, is not
+      AOF-logged or replicated and invalidates no `WATCH`,
+      while a changing `STORE` is logged and replicated under
+      its own name (replay recomputes the same slice from the
+      same source) and invalidates a `WATCH` on the
+      destination. A plain `SORT` is a read, safe on a
+      replica; inside `MULTI` it queues and runs at `EXEC`, as
+      in Redis. `COMMAND` lists it. Next: `SORT ... BY` /
+      `GET` patterns, then `DUMP` / `RESTORE` (generic) are
+      still missing.

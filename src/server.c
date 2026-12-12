@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.126.0"
+#define CINDER_VERSION "0.127.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -328,6 +328,24 @@ struct zunion_entry {
 /* qsort comparator for ZUNION/ZINTER results: lowest score first, and
    member name breaks ties, as in real Redis. */
 static int cmp_zunion_entry(const void *a, const void *b) {
+    const struct zunion_entry *x = a, *y = b;
+    if (x->score < y->score) return -1;
+    if (x->score > y->score) return 1;
+    return strcmp(x->member, y->member);
+}
+
+/* qsort comparators for SORT, both ascending (DESC is served by
+   walking the sorted array backwards, so it is the exact reverse of
+   ASC): ALPHA compares member names bytewise; the numeric form
+   compares the parsed scores and breaks ties by member name, so
+   equal scores still order deterministically (Redis leaves the
+   order of equal scores unspecified). */
+static int cmp_sort_alpha(const void *a, const void *b) {
+    const struct zunion_entry *x = a, *y = b;
+    return strcmp(x->member, y->member);
+}
+
+static int cmp_sort_numeric(const void *a, const void *b) {
     const struct zunion_entry *x = a, *y = b;
     if (x->score < y->score) return -1;
     if (x->score > y->score) return 1;
@@ -7232,6 +7250,178 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         free(key);
         return 0;
     }
+    if (strcasecmp(cmd, "SORT") == 0) {
+        /* SORT key [LIMIT offset count] [ASC | DESC] [ALPHA]
+           [STORE destination] — the elements of a list, set, or
+           sorted set in sorted order, as in Redis. The default
+           order is numeric ascending: every element must parse as
+           a double, and one that does not is Redis's "One or more
+           scores can't be converted into double" error (checked
+           over the whole key, before LIMIT applies, as in Redis).
+           ALPHA compares bytewise instead, DESC is the exact
+           reverse of ASC, and equal numeric scores break ties by
+           member name so the order is deterministic. LIMIT skips
+           offset elements of the ordered result and returns at
+           most count (a negative count means all the rest, a
+           negative offset is clamped to 0, as in Redis). A missing
+           key answers an empty array; a string, hash, or stream
+           key is WRONGTYPE. Options may come in any order and the
+           last of a repeated option wins, as in Redis. STORE
+           writes the ordered slice to the destination as a list —
+           overwriting whatever it held, clearing its TTL, deleting
+           it when the slice is empty — and answers the slice
+           length instead of the elements; the destination may be
+           the source key, since the elements are copied out before
+           it is touched. Only a real change is a mutation: a STORE
+           that reproduces the destination list exactly (same
+           elements in order, no TTL to clear), or an empty slice
+           stored to a missing destination, changes nothing, so it
+           is not AOF-logged or replicated and invalidates no
+           WATCH, like the no-op SDIFFSTORE. A plain SORT is a read.
+           BY and GET patterns are not implemented yet and are a
+           syntax error, like any other unknown option. */
+        if (argc < 2)
+            return dbuf_error(reply, "wrong number of arguments for 'sort' command"), 0;
+        long long limit_offset = 0, limit_count = -1;
+        int desc = 0, alpha = 0;
+        const char *store_dest = NULL;
+        for (int i = 2; i < argc; i++) {
+            if (strcasecmp(argv[i], "ASC") == 0) {
+                desc = 0;
+            } else if (strcasecmp(argv[i], "DESC") == 0) {
+                desc = 1;
+            } else if (strcasecmp(argv[i], "ALPHA") == 0) {
+                alpha = 1;
+            } else if (strcasecmp(argv[i], "LIMIT") == 0) {
+                if (i + 2 >= argc)
+                    return dbuf_error(reply, "syntax error"), 0;
+                if (!parse_ll(argv[i + 1], &limit_offset) ||
+                    !parse_ll(argv[i + 2], &limit_count))
+                    return dbuf_error(reply, "value is not an integer or out of range"), 0;
+                i += 2;
+            } else if (strcasecmp(argv[i], "STORE") == 0) {
+                if (i + 1 >= argc)
+                    return dbuf_error(reply, "syntax error"), 0;
+                store_dest = argv[++i];
+            } else {
+                return dbuf_error(reply, "syntax error"), 0;
+            }
+        }
+        int t = store_type(g_store, argv[1]);
+        char **members = NULL;
+        size_t n = 0;
+        int rc = 0;
+        if (t == 2) {
+            rc = store_lrange(g_store, argv[1], 0, -1, &members, &n);
+        } else if (t == 3) {
+            rc = store_smembers(g_store, argv[1], &members, &n);
+        } else if (t == 5) {
+            double *scores = NULL;
+            rc = store_zrange(g_store, argv[1], 0, -1, 0,
+                              &members, &scores, &n);
+            free(scores); /* SORT orders by the members, not scores */
+        } else if (t != 0) {
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        }
+        if (rc == -1)
+            /* Unreachable: the type check above already rejected
+               non-sortable keys, and the loop is single-threaded. */
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        if (rc == -2)
+            return dbuf_error(reply, "out of memory"), 0;
+        struct zunion_entry *entries = NULL;
+        if (n > 0) {
+            entries = malloc(n * sizeof(*entries));
+            if (!entries) {
+                for (size_t i = 0; i < n; i++) free(members[i]);
+                free(members);
+                return dbuf_error(reply, "out of memory"), 0;
+            }
+        }
+        for (size_t i = 0; i < n; i++) {
+            entries[i].member = members[i];
+            entries[i].score = 0;
+            if (!alpha && !parse_double(members[i], &entries[i].score)) {
+                for (size_t j = 0; j < n; j++) free(members[j]);
+                free(members);
+                free(entries);
+                return dbuf_error(reply, "One or more scores can't be converted into double"), 0;
+            }
+        }
+        free(members);
+        if (n > 1)
+            qsort(entries, n, sizeof(*entries),
+                  alpha ? cmp_sort_alpha : cmp_sort_numeric);
+        /* The LIMIT slice of the ordered result: ordered index k
+           (0-based, after offset) is entries[start + k] ascending
+           and entries[n - 1 - start - k] descending. */
+        size_t start = limit_offset < 0 ? 0 : (size_t)limit_offset;
+        size_t slice = 0;
+        if (start < n) {
+            slice = n - start;
+            if (limit_count >= 0 && (unsigned long long)limit_count < slice)
+                slice = (size_t)limit_count;
+        }
+        if (!store_dest) {
+            dbuf_array_header(reply, (long long)slice);
+            for (size_t k = 0; k < slice; k++) {
+                size_t idx = desc ? n - 1 - start - k : start + k;
+                dbuf_bulk(reply, entries[idx].member,
+                          strlen(entries[idx].member));
+            }
+            for (size_t i = 0; i < n; i++) free(entries[i].member);
+            free(entries);
+            return 0;
+        }
+        /* STORE: only a real change is written, as in SDIFFSTORE.
+           An empty slice to a missing destination, or a slice the
+           destination already holds as a list with no TTL to clear,
+           changes nothing. */
+        int changed = 1;
+        if (slice == 0 && store_type(g_store, store_dest) == 0) {
+            changed = 0;
+        } else if (store_type(g_store, store_dest) == 2 &&
+                   store_ttl_ms(g_store, store_dest) == -1) {
+            char **dmembers = NULL;
+            size_t dn = 0;
+            int drc = store_lrange(g_store, store_dest, 0, -1,
+                                   &dmembers, &dn);
+            if (drc == -2) {
+                for (size_t i = 0; i < n; i++) free(entries[i].member);
+                free(entries);
+                return dbuf_error(reply, "out of memory"), 0;
+            }
+            if (drc == 0 && dn == slice) {
+                changed = 0;
+                for (size_t k = 0; k < slice; k++) {
+                    size_t idx = desc ? n - 1 - start - k : start + k;
+                    if (strcmp(dmembers[k], entries[idx].member) != 0) {
+                        changed = 1;
+                        break;
+                    }
+                }
+            }
+            for (size_t i = 0; i < dn; i++) free(dmembers[i]);
+            free(dmembers);
+        }
+        if (changed) {
+            store_del(g_store, store_dest);
+            for (size_t k = 0; k < slice; k++) {
+                size_t idx = desc ? n - 1 - start - k : start + k;
+                if (store_rpush(g_store, store_dest,
+                                entries[idx].member) == -2) {
+                    for (size_t i = 0; i < n; i++) free(entries[i].member);
+                    free(entries);
+                    return dbuf_error(reply, "out of memory"), 0;
+                }
+            }
+            if (g_max_entries) store_evict_lru(g_store, g_max_entries);
+        }
+        for (size_t i = 0; i < n; i++) free(entries[i].member);
+        free(entries);
+        dbuf_int(reply, (long long)slice);
+        return changed ? 1 : 0;
+    }
     if (strcasecmp(cmd, "SELECT") == 0) {
         /* SELECT index — switch the connection's logical database,
            as in Redis. cinder has only one database (the same fact
@@ -7339,7 +7529,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "ZREVRANGEBYSCORE", "ZRANGEBYLEX", "ZREVRANGEBYLEX", "ZLEXCOUNT", "ZCOUNT", "ZREM",
             "ZREMRANGEBYSCORE", "ZREMRANGEBYRANK", "ZREMRANGEBYLEX",
             "ZRANK", "ZREVRANK", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZMPOP", "BZMPOP", "BZPOPMIN", "BZPOPMAX", "ZRANDMEMBER", "ZSCAN",
-            "KEYS", "SCAN", "FLUSHALL", "FLUSHDB", "RANDOMKEY", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
+            "KEYS", "SCAN", "FLUSHALL", "FLUSHDB", "RANDOMKEY", "SORT", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
             "LASTSAVE",
             "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH", "SELECT", "RESET",
             "SYNC", "PSYNC", "REPLICAOF"};

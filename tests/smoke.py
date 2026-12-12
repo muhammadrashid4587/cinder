@@ -1052,6 +1052,129 @@ def main():
             c2.close()
         check("DEL reset:other", c.cmd("DEL", "reset:other"), 1)
         check("DBSIZE after SELECT/RESET", c.cmd("DBSIZE"), 0)
+        # SORT: numeric ascending by default over lists, sets, and
+        # sorted sets (by member, not score); ALPHA is bytewise,
+        # DESC reverses, LIMIT slices the ordered result, and
+        # STORE writes the slice to a destination list.
+        check("SORT missing", c.cmd("SORT", "sort:ghost"), [])
+        check("SORT no arg", c.cmd("SORT"),
+              ("error", "ERR wrong number of arguments for 'sort' command"))
+        check("RPUSH sort:l", c.cmd("RPUSH", "sort:l", "10", "2", "-1", "2.5"), 4)
+        check("SORT list numeric", c.cmd("SORT", "sort:l"),
+              ["-1", "2", "2.5", "10"])
+        check("SORT list DESC", c.cmd("SORT", "sort:l", "DESC"),
+              ["10", "2.5", "2", "-1"])
+        check("SORT list ASC explicit", c.cmd("sort", "sort:l", "asc"),
+              ["-1", "2", "2.5", "10"])
+        check("SORT list ALPHA", c.cmd("SORT", "sort:l", "ALPHA"),
+              ["-1", "10", "2", "2.5"])
+        check("SORT list ALPHA DESC", c.cmd("SORT", "sort:l", "DESC", "ALPHA"),
+              ["2.5", "2", "10", "-1"])
+        check("SORT LIMIT", c.cmd("SORT", "sort:l", "LIMIT", "1", "2"),
+              ["2", "2.5"])
+        check("SORT LIMIT negative count",
+              c.cmd("SORT", "sort:l", "LIMIT", "2", "-1"), ["2.5", "10"])
+        check("SORT LIMIT DESC", c.cmd("SORT", "sort:l", "DESC", "LIMIT", "1", "2"),
+              ["2.5", "2"])
+        check("SORT LIMIT past end", c.cmd("SORT", "sort:l", "LIMIT", "9", "2"), [])
+        check("SORT LIMIT zero count", c.cmd("SORT", "sort:l", "LIMIT", "0", "0"), [])
+        check("SORT LIMIT negative offset clamped",
+              c.cmd("SORT", "sort:l", "LIMIT", "-3", "2"), ["-1", "2"])
+        check("SORT LIMIT non-integer",
+              c.cmd("SORT", "sort:l", "LIMIT", "x", "2"),
+              ("error", "ERR value is not an integer or out of range"))
+        check("SORT LIMIT missing count", c.cmd("SORT", "sort:l", "LIMIT", "1"),
+              ("error", "ERR syntax error"))
+        check("SORT unknown option", c.cmd("SORT", "sort:l", "BOGUS"),
+              ("error", "ERR syntax error"))
+        check("SORT BY not yet", c.cmd("SORT", "sort:l", "BY", "w:*"),
+              ("error", "ERR syntax error"))
+        check("SORT source untouched", c.cmd("LRANGE", "sort:l", "0", "-1"),
+              ["10", "2", "-1", "2.5"])
+        check("SADD sort:s", c.cmd("SADD", "sort:s", "3", "1", "20"), 3)
+        check("SORT set numeric", c.cmd("SORT", "sort:s"), ["1", "3", "20"])
+        check("ZADD sort:z", c.cmd("ZADD", "sort:z", "9", "30", "1", "4"), 2)
+        check("SORT zset by member not score", c.cmd("SORT", "sort:z"),
+              ["4", "30"])
+        check("RPUSH sort:words", c.cmd("RPUSH", "sort:words", "pear", "apple"), 2)
+        check("SORT non-numeric", c.cmd("SORT", "sort:words"),
+              ("error", "ERR One or more scores can't be converted into double"))
+        check("SORT non-numeric LIMIT 0 still errors",
+              c.cmd("SORT", "sort:words", "LIMIT", "0", "0"),
+              ("error", "ERR One or more scores can't be converted into double"))
+        check("SORT words ALPHA", c.cmd("SORT", "sort:words", "ALPHA"),
+              ["apple", "pear"])
+        check("SET sort:str", c.cmd("SET", "sort:str", "1"), "OK")
+        check("SORT string wrongtype", c.cmd("SORT", "sort:str"),
+              ("error", "ERR WRONGTYPE Operation against a key holding the wrong kind of value"))
+        check("HSET sort:h", c.cmd("HSET", "sort:h", "f", "1"), 1)
+        check("SORT hash wrongtype", c.cmd("SORT", "sort:h"),
+              ("error", "ERR WRONGTYPE Operation against a key holding the wrong kind of value"))
+        # STORE: writes the ordered slice as a list, answers its
+        # length, overwrites any type, and clears the TTL.
+        check("SORT STORE", c.cmd("SORT", "sort:l", "STORE", "sort:out"), 4)
+        check("SORT STORE list", c.cmd("LRANGE", "sort:out", "0", "-1"),
+              ["-1", "2", "2.5", "10"])
+        check("SORT STORE type", c.cmd("TYPE", "sort:out"), "list")
+        check("SORT STORE LIMIT DESC",
+              c.cmd("SORT", "sort:l", "DESC", "LIMIT", "0", "2",
+                    "STORE", "sort:out"), 2)
+        check("SORT STORE limited list", c.cmd("LRANGE", "sort:out", "0", "-1"),
+              ["10", "2.5"])
+        check("PEXPIRE sort:out", c.cmd("PEXPIRE", "sort:out", "60000"), 1)
+        check("SORT STORE clears TTL",
+              c.cmd("SORT", "sort:s", "STORE", "sort:out"), 3)
+        check("PTTL after SORT STORE", c.cmd("PTTL", "sort:out"), -1)
+        check("SORT STORE overwrites hash",
+              c.cmd("SORT", "sort:s", "STORE", "sort:h"), 3)
+        check("SORT STORE overwrote type", c.cmd("TYPE", "sort:h"), "list")
+        check("SORT STORE same key", c.cmd("SORT", "sort:l", "STORE", "sort:l"), 4)
+        check("SORT STORE same key list", c.cmd("LRANGE", "sort:l", "0", "-1"),
+              ["-1", "2", "2.5", "10"])
+        check("SORT STORE empty deletes dest",
+              c.cmd("SORT", "sort:ghost", "STORE", "sort:out"), 0)
+        check("SORT STORE dest deleted", c.cmd("TYPE", "sort:out"), "none")
+        check("SORT STORE empty to missing dest",
+              c.cmd("SORT", "sort:ghost", "STORE", "sort:never"), 0)
+        check("SORT STORE never created", c.cmd("TYPE", "sort:never"), "none")
+        check("SORT STORE missing dest arg",
+              c.cmd("SORT", "sort:l", "STORE"),
+              ("error", "ERR syntax error"))
+        check("COMMAND lists SORT", "SORT" in c.cmd("COMMAND"), True)
+        # A plain SORT is a read and does not invalidate a WATCH;
+        # a STORE that changes the destination does, and a STORE
+        # reproducing it exactly does not.
+        check("WATCH sort:l", c.cmd("WATCH", "sort:l"), "OK")
+        check("SORT under watch", c.cmd("SORT", "sort:l"),
+              ["-1", "2", "2.5", "10"])
+        check("MULTI sort watch", c.cmd("MULTI"), "OK")
+        check("MULTI sort SET queued", c.cmd("SET", "sort:tx", "1"), "QUEUED")
+        check("EXEC sort watch runs", c.cmd("EXEC"), ["OK"])
+        check("DEL sort:tx", c.cmd("DEL", "sort:tx"), 1)
+        check("WATCH sort:l store", c.cmd("WATCH", "sort:l"), "OK")
+        check("SORT STORE identical under watch",
+              c.cmd("SORT", "sort:l", "STORE", "sort:l"), 4)
+        check("MULTI sort store watch", c.cmd("MULTI"), "OK")
+        check("MULTI sort store SET queued",
+              c.cmd("SET", "sort:tx", "1"), "QUEUED")
+        check("EXEC identical STORE watch runs", c.cmd("EXEC"), ["OK"])
+        check("DEL sort:tx again", c.cmd("DEL", "sort:tx"), 1)
+        check("WATCH sort:dest", c.cmd("WATCH", "sort:dest"), "OK")
+        check("SORT STORE changing dest",
+              c.cmd("SORT", "sort:s", "STORE", "sort:dest"), 3)
+        check("MULTI sort dest watch", c.cmd("MULTI"), "OK")
+        check("MULTI sort dest SET queued",
+              c.cmd("SET", "sort:tx", "1"), "QUEUED")
+        check("EXEC changing STORE watch aborts", c.cmd("EXEC"), None)
+        check("GET sort:tx never landed", c.cmd("GET", "sort:tx"), None)
+        # Inside MULTI, SORT queues and runs at EXEC.
+        check("MULTI sort", c.cmd("MULTI"), "OK")
+        check("MULTI SORT queued", c.cmd("SORT", "sort:s", "DESC"), "QUEUED")
+        check("EXEC sort", c.cmd("EXEC"), [["20", "3", "1"]])
+        check("SORT cleanup",
+              c.cmd("DEL", "sort:l", "sort:s", "sort:z", "sort:words",
+                    "sort:str", "sort:h", "sort:dest"), 7)
+        check("DBSIZE after SORT", c.cmd("DBSIZE"), 0)
         check("SET after flush", c.cmd("SET", "after", "flush"), "OK")
         # Many concurrent clients at once: exercises the epoll loop with
         # dozens of ready fds in a single epoll_wait batch, and the
@@ -6748,7 +6871,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.126.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.127.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
