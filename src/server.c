@@ -42,7 +42,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.131.0"
+#define CINDER_VERSION "0.132.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -54,6 +54,12 @@ static long long g_commands_processed;
 static size_t g_max_entries; /* 0 = unlimited */
 static int g_replaying;
 static int g_applying_replication; /* dispatching a streamed command */
+static char *g_requirepass; /* --requirepass: clients must AUTH first;
+                               NULL (or an empty value) = no password,
+                               every connection starts authenticated */
+static char *g_masterauth;  /* --masterauth: password this node sends
+                               as AUTH to its primary before PSYNC, for
+                               a primary that itself has --requirepass */
 
 /* Replication offsets and backlog. The primary counts every byte of
    the live write stream it forwards (g_master_repl_offset) under its
@@ -2373,11 +2379,13 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
            missing keys are skipped, and when none of the named
            keys exists the answer is +NOKEY and no connection
            is made at all. AUTH/AUTH2 and SELECT destination-db
-           are sent to the destination first, in that order —
-           cinder has no AUTH and one database, so a cinder
-           destination refuses an AUTH and any db but 0, and
-           the payload is cinder's own (see DUMP), so the
-           destination has to be a cinder either way. A
+           are sent to the destination first, in that order, so
+           a destination started with --requirepass accepts the
+           migration when the password matches; a destination
+           without one refuses the AUTH, and any db but 0 is
+           refused either way (one database). The payload is
+           cinder's own (see DUMP), so the destination has to
+           be a cinder either way. A
            destination error (BUSYKEY without REPLACE, say)
            stops the migration at that key and is reported as
            "Target instance replied with error: ..."; keys
@@ -8255,6 +8263,8 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         dbuf_putf(&info, "uptime_in_seconds:%lld\r\n", (now_ms() - g_start_ms) / 1000);
         dbuf_putf(&info, "total_commands_processed:%lld\r\n", g_commands_processed);
         dbuf_putf(&info, "threads:%d\r\n", g_nthreads);
+        dbuf_putf(&info, "requirepass_enabled:%d\r\n",
+                  g_requirepass != NULL);
         dbuf_putf(&info, "threadpool_jobs_completed:%lld\r\n", tp_jobs_completed(g_pool));
         {
             int in_progress = 0, last_status = 0;
@@ -8334,6 +8344,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "KEYS", "SCAN", "FLUSHALL", "FLUSHDB", "RANDOMKEY", "SORT", "SORT_RO", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
             "LASTSAVE",
             "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH", "SELECT", "RESET",
+            "AUTH", "HELLO",
             "SYNC", "PSYNC", "REPLICAOF"};
         dbuf_array_header(reply, (long long)(sizeof(names) / sizeof(names[0])));
         for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
@@ -8439,6 +8450,13 @@ typedef struct Client {
     size_t inlen;
     Dbuf out;
     int dead;
+    int authenticated;  /* AUTH state: 1 from connect when no
+                           --requirepass is set, else only after a
+                           successful AUTH (or HELLO ... AUTH);
+                           RESET drops it back to the connect state.
+                           The replication link bypasses the gate:
+                           commands streamed from a primary are
+                           already trusted, as is the AOF replay */
     int in_multi;       /* inside a MULTI/EXEC transaction: commands
                            queue instead of executing */
     QueuedCmd *queue;   /* queued commands, in the order received */
@@ -8503,6 +8521,7 @@ static void client_add(int fd) {
     memset(c, 0, sizeof(*c));
     c->fd = fd;
     c->gen = ++g_client_gen;
+    c->authenticated = g_requirepass == NULL;
     /* Register with epoll for reads; EPOLLOUT is added by
        client_sync_interest when the client has output pending or its
        outbound replication connect is still completing. */
@@ -8802,9 +8821,14 @@ static void deferred_drain(void) {
    QUIT: without this, a +OK parked behind a write would never reach
    the client). */
 static void deferred_flush_client(Client *c) {
-    if (c->deferred_count == 0) return;
-    aof_wait_for(c->deferred_last_target);
-    deferred_drain();
+    /* Even with nothing parked, the QUIT +OK itself sits in c->out
+       and the caller marks the client dead right after, which skips
+       the batch write at the end of the read loop — so flush
+       unconditionally, waiting only when replies are parked. */
+    if (c->deferred_count > 0) {
+        aof_wait_for(c->deferred_last_target);
+        deferred_drain();
+    }
     if (c->out.len > 0) {
         int flags = fcntl(c->fd, F_GETFL, 0);
         if (flags >= 0) fcntl(c->fd, F_SETFL, flags & ~O_NONBLOCK);
@@ -9386,6 +9410,15 @@ static void send_full_sync(Client *c) {
    +CONTINUE and streams only the missed bytes when the offset is
    still in its backlog, +FULLRESYNC and a full sync otherwise. */
 static void send_psync_request(Client *link) {
+    /* A primary with --requirepass NOAUTHs the PSYNC itself, so
+       authenticate first when --masterauth is set, as Redis's
+       masterauth does. The +OK lands on the link as a simple-string
+       line and is skipped like the sync markers; a -WRONGPASS is
+       logged by the link reader instead of hanging silently. */
+    if (g_masterauth) {
+        char *av[] = {"AUTH", g_masterauth};
+        emit_resp_cmd(&link->out, av, 2);
+    }
     if (g_primary_replid[0])
         dbuf_putf(&link->out, "PSYNC %s %lld\r\n",
                   g_primary_replid, g_slave_repl_offset);
@@ -9543,6 +9576,131 @@ static void gen_replid(char out[41]) {
     out[40] = '\0';
 }
 
+/* ---------- AUTH / HELLO ----------
+ * Per-client state, handled here rather than in dispatch (dispatch
+ * has no client), and never AOF-logged or replicated. With
+ * --requirepass set, a connection starts unauthenticated and the
+ * event loop answers everything but AUTH, HELLO, QUIT, and RESET
+ * with NOAUTH, as in Redis; HELLO still answers NOAUTH itself
+ * unless it carries a good AUTH option. There is exactly one user,
+ * "default", whose password is the --requirepass value; without
+ * --requirepass that user is nopass, so AUTH default <anything>
+ * succeeds while the one-argument AUTH is Redis's "called without
+ * any password configured" error. Inside MULTI both commands queue
+ * and run at EXEC (handle_exec special-cases them, like UNWATCH),
+ * so a queued AUTH takes effect only when the transaction runs. */
+
+/* Constant-time password compare: the loop always runs over the
+   longer string and never exits early on a mismatch, so the reply
+   timing does not leak how much of a guess was right. */
+static int password_equal(const char *given, const char *want) {
+    size_t glen = strlen(given), wlen = strlen(want);
+    size_t n = glen > wlen ? glen : wlen;
+    unsigned int diff = glen != wlen;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char a = i < glen ? (unsigned char)given[i] : 0;
+        unsigned char b = i < wlen ? (unsigned char)want[i] : 0;
+        diff |= (unsigned int)(a ^ b);
+    }
+    return diff == 0;
+}
+
+static int check_credentials(const char *user, const char *pass) {
+    if (user && strcmp(user, "default") != 0) return 0;
+    if (!g_requirepass) return 1; /* default user is nopass */
+    return password_equal(pass, g_requirepass);
+}
+
+static void handle_auth(Client *c, char **argv, int argc, Dbuf *reply) {
+    if (argc == 2) {
+        if (!g_requirepass) {
+            dbuf_error(reply, "AUTH <password> called without any password "
+                              "configured for the default user. Are you sure "
+                              "your configuration is correct?");
+            return;
+        }
+        if (!password_equal(argv[1], g_requirepass)) {
+            dbuf_putf(reply, "-WRONGPASS invalid username-password pair "
+                             "or user is disabled.\r\n");
+            return;
+        }
+    } else if (argc == 3) {
+        if (!check_credentials(argv[1], argv[2])) {
+            dbuf_putf(reply, "-WRONGPASS invalid username-password pair "
+                             "or user is disabled.\r\n");
+            return;
+        }
+    } else {
+        dbuf_error(reply, "wrong number of arguments for 'auth' command");
+        return;
+    }
+    /* A failed AUTH above leaves the current state alone: re-authing
+       with a wrong password does not deauthenticate the connection,
+       as in Redis. */
+    c->authenticated = 1;
+    dbuf_simple(reply, "OK");
+}
+
+/* HELLO [protover [AUTH username password] [SETNAME name]]: the
+   handshake RESP clients open with. cinder speaks RESP2 only, so
+   protover 3 (or anything but 2) is NOPROTO, and the reply is the
+   flat key/value array RESP2 uses for the map. SETNAME is accepted
+   and ignored: there is no CLIENT command to read it back with. */
+static void handle_hello(Client *c, char **argv, int argc, Dbuf *reply) {
+    long long protover = 2;
+    if (argc >= 2) {
+        if (!parse_ll(argv[1], &protover)) {
+            dbuf_error(reply, "Protocol version is not an integer or "
+                              "out of range");
+            return;
+        }
+        if (protover != 2) {
+            dbuf_putf(reply, "-NOPROTO sorry, this protocol version is "
+                             "not supported\r\n");
+            return;
+        }
+    }
+    const char *user = NULL, *pass = NULL;
+    for (int i = 2; i < argc; i++) {
+        if (strcasecmp(argv[i], "AUTH") == 0 && i + 2 < argc) {
+            user = argv[i + 1];
+            pass = argv[i + 2];
+            i += 2;
+        } else if (strcasecmp(argv[i], "SETNAME") == 0 && i + 1 < argc) {
+            i++;
+        } else {
+            dbuf_error(reply, "syntax error");
+            return;
+        }
+    }
+    if (user && !check_credentials(user, pass)) {
+        dbuf_putf(reply, "-WRONGPASS invalid username-password pair "
+                         "or user is disabled.\r\n");
+        return;
+    }
+    if (user) c->authenticated = 1;
+    if (!c->authenticated) {
+        dbuf_putf(reply, "-NOAUTH Authentication required.\r\n");
+        return;
+    }
+    dbuf_array_header(reply, 14);
+    dbuf_bulk(reply, "server", 6);
+    dbuf_bulk(reply, "cinder", 6);
+    dbuf_bulk(reply, "version", 7);
+    dbuf_bulk(reply, CINDER_VERSION, strlen(CINDER_VERSION));
+    dbuf_bulk(reply, "proto", 5);
+    dbuf_int(reply, 2);
+    dbuf_bulk(reply, "id", 2);
+    dbuf_int(reply, (long long)c->gen);
+    dbuf_bulk(reply, "mode", 4);
+    dbuf_bulk(reply, "standalone", 10);
+    dbuf_bulk(reply, "role", 4);
+    const char *role = repl_is_replica() ? "replica" : "master";
+    dbuf_bulk(reply, role, strlen(role));
+    dbuf_bulk(reply, "modules", 7);
+    dbuf_array_header(reply, 0);
+}
+
 /* Execute a queued MULTI/EXEC transaction: run every queued command
    in order through the normal dispatcher, collecting each reply into
    one array. A mutating command is AOF-logged and forwarded to
@@ -9586,6 +9744,22 @@ static void handle_exec(Client *c, int *shutdown_out) {
                set and answers +OK, and is never AOF-logged. */
             watch_clear(c);
             dbuf_simple(&sub, "OK");
+            dbuf_put(&reply, sub.data, sub.len);
+            free(sub.data);
+            continue;
+        }
+        if (strcasecmp(q->argv[0], "AUTH") == 0 ||
+            strcasecmp(q->argv[0], "HELLO") == 0) {
+            /* AUTH/HELLO queue inside MULTI too and run at EXEC, as
+               in Redis: they are per-client state dispatch cannot
+               touch, so they run here and are never AOF-logged. A
+               queued AUTH therefore authenticates only from EXEC
+               on, and a wrong one is an error element in the array
+               while the rest of the queue still runs. */
+            if (strcasecmp(q->argv[0], "AUTH") == 0)
+                handle_auth(c, q->argv, q->argc, &sub);
+            else
+                handle_hello(c, q->argv, q->argc, &sub);
             dbuf_put(&reply, sub.data, sub.len);
             free(sub.data);
             continue;
@@ -9951,14 +10125,19 @@ static void xread_blocked_check(void) {
 static void usage(const char *prog) {
     fprintf(stderr,
         "Usage: %s [--port N] [--data-dir DIR] [--max-entries N] [--aof-fsync POLICY]\n"
-        "       [--repl-backlog-size N] [--threads N]\n"
+        "       [--repl-backlog-size N] [--threads N] [--requirepass PASSWORD]\n"
+        "       [--masterauth PASSWORD]\n"
         "  --port        TCP port to listen on (default 6379)\n"
         "  --data-dir    directory for the append-only log (default ./data)\n"
         "  --max-entries evict approximately-LRU keys past this many (default 0 = unlimited)\n"
         "  --aof-fsync   AOF fsync policy: always (default) or everysec\n"
         "  --repl-backlog-size bytes of recent replication stream kept for\n"
         "                partial resync (default 1048576, 0 disables it)\n"
-        "  --threads     worker threads for background saves (default 1, 1..32)\n",
+        "  --threads     worker threads for background saves (default 1, 1..32)\n"
+        "  --requirepass clients must AUTH with this password before any\n"
+        "                other command (default none; empty disables it)\n"
+        "  --masterauth  password sent as AUTH to the primary before PSYNC,\n"
+        "                for a primary started with --requirepass\n",
         prog);
 }
 
@@ -9972,11 +10151,13 @@ int main(int argc, char **argv) {
         {"aof-fsync", required_argument, NULL, 'f'},
         {"repl-backlog-size", required_argument, NULL, 'b'},
         {"threads", required_argument, NULL, 't'},
+        {"requirepass", required_argument, NULL, 'r'},
+        {"masterauth", required_argument, NULL, 'a'},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0},
     };
     int opt;
-    while ((opt = getopt_long(argc, argv, "p:d:m:f:b:t:h", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "p:d:m:f:b:t:r:a:h", long_opts, NULL)) != -1) {
         switch (opt) {
         case 'p': port = atoi(optarg); break;
         case 'd': data_dir = optarg; break;
@@ -10004,6 +10185,25 @@ int main(int argc, char **argv) {
                 return 1;
             }
             g_nthreads = (int)n;
+            break;
+        }
+        case 'r':
+        case 'a': {
+            /* Copy the password out, then wipe the argv copy so it
+               does not sit in the process list for the life of the
+               server. An empty value disables the setting, as an
+               empty requirepass does in Redis. */
+            char **slot = opt == 'r' ? &g_requirepass : &g_masterauth;
+            free(*slot);
+            *slot = NULL;
+            if (optarg[0] != '\0') {
+                *slot = strdup(optarg);
+                if (!*slot) {
+                    fprintf(stderr, "cinder: out of memory\n");
+                    return 1;
+                }
+            }
+            memset(optarg, '*', strlen(optarg));
             break;
         }
         case 'h': usage(argv[0]); return 0;
@@ -10104,8 +10304,9 @@ int main(int argc, char **argv) {
         return 1;
     }
     set_nonblocking(listener);
-    printf("cinder %s listening on port %d (data dir %s, max entries %zu, aof fsync %s, repl backlog %zu bytes, threads %d)\n",
-           CINDER_VERSION, port, data_dir, g_max_entries, aof_policy_name(), g_backlog_cap, g_nthreads);
+    printf("cinder %s listening on port %d (data dir %s, max entries %zu, aof fsync %s, repl backlog %zu bytes, threads %d, auth %s)\n",
+           CINDER_VERSION, port, data_dir, g_max_entries, aof_policy_name(), g_backlog_cap, g_nthreads,
+           g_requirepass ? "required" : "off");
     fflush(stdout);
 
     /* The event loop is epoll-based: the listener and every client fd
@@ -10306,6 +10507,17 @@ int main(int argc, char **argv) {
                                        memcmp(c->inbuf + off, "+FULLSYNC", 9) == 0) {
                                 c->repl_syncing = 0;
                             }
+                        } else {
+                            /* An error line from the primary is a
+                               refused handshake — NOAUTH/WRONGPASS
+                               when its --requirepass and our
+                               --masterauth disagree. Log it rather
+                               than skipping it silently, or the
+                               replica just never syncs and nothing
+                               says why. */
+                            fprintf(stderr, "cinder: primary refused "
+                                            "replication handshake: %.*s\n",
+                                    (int)(j - off), c->inbuf + off);
                         }
                         off = j + 2;
                         continue;
@@ -10354,6 +10566,28 @@ int main(int argc, char **argv) {
                                drop any rewrite defensively. */
                             rewrite_clear();
                         }
+                    } else if (!c->authenticated &&
+                               strcasecmp(cargv[0], "AUTH") != 0 &&
+                               strcasecmp(cargv[0], "HELLO") != 0 &&
+                               strcasecmp(cargv[0], "QUIT") != 0 &&
+                               strcasecmp(cargv[0], "RESET") != 0) {
+                        /* --requirepass gate: until AUTH succeeds,
+                           only AUTH, HELLO, QUIT, and RESET run, as
+                           in Redis — SYNC/PSYNC included, so a
+                           replica must authenticate (its
+                           --masterauth) before it can sync, and
+                           MIGRATE's forwarded AUTH is what lets it
+                           into a protected destination. HELLO passes
+                           the gate so it can carry its own AUTH; a
+                           bare HELLO still answers NOAUTH itself.
+                           The replication link above bypasses this:
+                           a primary's stream is trusted, and the AOF
+                           replay never reaches here. */
+                        Dbuf reply = {0};
+                        dbuf_putf(&reply, "-NOAUTH Authentication "
+                                          "required.\r\n");
+                        client_reply(c, &reply, 0);
+                        free(reply.data);
                     } else if (c->in_multi &&
                                strcasecmp(cargv[0], "MULTI") != 0 &&
                                strcasecmp(cargv[0], "EXEC") != 0 &&
@@ -10434,8 +10668,21 @@ int main(int argc, char **argv) {
                            transaction control, handled here rather than in dispatch:
                            they are per-client state, not store
                            operations, and they are never AOF-logged or
-                           replicated — only the commands EXEC runs are. */
-                        if (strcasecmp(cargv[0], "MULTI") == 0) {
+                           replicated — only the commands EXEC runs are.
+                           AUTH/HELLO are the same kind of per-client
+                           state; inside MULTI they queued above and
+                           run at EXEC. */
+                        if (strcasecmp(cargv[0], "AUTH") == 0) {
+                            Dbuf reply = {0};
+                            handle_auth(c, cargv, cargc, &reply);
+                            client_reply(c, &reply, 0);
+                            free(reply.data);
+                        } else if (strcasecmp(cargv[0], "HELLO") == 0) {
+                            Dbuf reply = {0};
+                            handle_hello(c, cargv, cargc, &reply);
+                            client_reply(c, &reply, 0);
+                            free(reply.data);
+                        } else if (strcasecmp(cargv[0], "MULTI") == 0) {
                             Dbuf reply = {0};
                             if (cargc != 1)
                                 dbuf_error(&reply, "wrong number of arguments for 'multi' command");
@@ -10510,14 +10757,17 @@ int main(int argc, char **argv) {
                             /* RESET — put the connection back to a
                                fresh state and answer +RESET, as in
                                Redis: any MULTI in progress is
-                               discarded with its queue, and the
-                               WATCH set is cleared. Redis also
-                               drops the AUTH state, the selected
-                               database, client tracking, and the
-                               RESP protocol version; cinder has no
-                               AUTH, one database, no tracking, and
-                               RESP2 only, so there is nothing else
-                               to drop. It runs at once even inside
+                               discarded with its queue, the
+                               WATCH set is cleared, and the AUTH
+                               state drops back to the connect state
+                               (unauthenticated under --requirepass),
+                               which is what makes RESET safe for a
+                               pooled connection handed back. Redis
+                               also drops the selected database,
+                               client tracking, and the RESP protocol
+                               version; cinder has one database, no
+                               tracking, and RESP2 only, so there is
+                               nothing else to drop. It runs at once even inside
                                MULTI (see the queue exemption above)
                                and is never AOF-logged or replicated:
                                it is per-client state, not a store
@@ -10531,6 +10781,7 @@ int main(int argc, char **argv) {
                                 multi_clear(c);
                                 watch_clear(c);
                                 c->in_multi = 0;
+                                c->authenticated = g_requirepass == NULL;
                                 dbuf_simple(&reply, "RESET");
                             }
                             client_reply(c, &reply, 0);

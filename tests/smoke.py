@@ -200,7 +200,9 @@ def main():
         check("EXPIREAT LT shorter", c.cmd("EXPIREAT", "expat", str(now_s + 10), "LT"), 1)
         check("TTL expat 10 ~", 9 <= c.cmd("TTL", "expat") <= 10, True)
         check("PEXPIREAT", c.cmd("PEXPIREAT", "expat", str(now_ms + 5000)), 1)
-        check("PTTL expat ~", 4900 <= c.cmd("PTTL", "expat") <= 5000, True)
+        # Lower bound is loose: now_ms was captured several commands
+        # ago, and under load that gap alone can exceed 100 ms.
+        check("PTTL expat ~", 4000 <= c.cmd("PTTL", "expat") <= 5000, True)
         check("EXPIREAT missing", c.cmd("EXPIREAT", "ghost", str(now_s + 100)), 0)
         check("EXPIREAT past deletes", c.cmd("EXPIREAT", "expat", str(now_s - 100)), 1)
         check("GET expat gone", c.cmd("GET", "expat"), None)
@@ -1707,19 +1709,27 @@ def main():
                   ("c", 0))
             check("MIGRATE partial cleanup",
                   c.cmd("DEL", "migp2", "migp3"), 2)
-            # AUTH is forwarded; a cinder destination has no AUTH
-            # and refuses it, and any db but 0, as a target error.
+            # AUTH is forwarded; a destination with no
+            # --requirepass refuses it (the one-argument form is
+            # Redis's no-password-configured error, AUTH2 with a
+            # non-default user is WRONGPASS), and any db but 0,
+            # as a target error. The AUTH section below migrates
+            # into a --requirepass destination successfully.
             check("SET migauth", c.cmd("SET", "migauth", "v"), "OK")
-            check("MIGRATE AUTH refused by cinder dest",
+            check("MIGRATE AUTH refused by no-password dest",
                   c.cmd("MIGRATE", "127.0.0.1", "7778", "migauth", "0",
                         "5000", "AUTH", "secret"),
                   ("error", "ERR Target instance replied with error: "
-                            "ERR unknown command"))
-            check("MIGRATE AUTH2 refused by cinder dest",
+                            "ERR AUTH <password> called without any "
+                            "password configured for the default user. "
+                            "Are you sure your configuration is "
+                            "correct?"))
+            check("MIGRATE AUTH2 refused by no-password dest",
                   c.cmd("MIGRATE", "127.0.0.1", "7778", "migauth", "0",
                         "5000", "AUTH2", "user", "secret"),
                   ("error", "ERR Target instance replied with error: "
-                            "ERR unknown command"))
+                            "WRONGPASS invalid username-password pair "
+                            "or user is disabled."))
             check("MIGRATE db 1 refused by cinder dest",
                   c.cmd("MIGRATE", "127.0.0.1", "7778", "migauth", "1",
                         "5000"),
@@ -7484,7 +7494,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.131.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.132.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -8030,6 +8040,201 @@ def main():
         if persist_primary is not None and persist_primary.poll() is None:
             persist_primary.terminate()
             persist_primary.wait(timeout=5)
+
+    # AUTH / --requirepass: a protected server NOAUTHs everything
+    # but AUTH, HELLO, QUIT, and RESET until AUTH succeeds; HELLO
+    # can carry the AUTH; RESET drops it again. A replica reaches a
+    # protected primary with --masterauth, and MIGRATE's forwarded
+    # AUTH now lands on a protected destination.
+    auth_srv = start_server(
+        extra_args=["--requirepass", "s3cret"], port=7785,
+        data_dir=os.path.join(TMPDIR, "cinder-smoke-auth"))
+    auth_src = None
+    try:
+        a = Client(7785)
+        noauth = ("error", "NOAUTH Authentication required.")
+        wrongpass = ("error", "WRONGPASS invalid username-password "
+                              "pair or user is disabled.")
+        check("auth PING gated", a.cmd("PING"), noauth)
+        check("auth GET gated", a.cmd("GET", "k"), noauth)
+        check("auth SET gated", a.cmd("SET", "k", "v"), noauth)
+        check("auth MULTI gated", a.cmd("MULTI"), noauth)
+        check("auth COMMAND gated", a.cmd("COMMAND"), noauth)
+        check("auth INFO gated", a.cmd("INFO"), noauth)
+        check("auth PSYNC gated", a.cmd("PSYNC", "?", "-1"), noauth)
+        check("auth HELLO bare gated", a.cmd("HELLO"), noauth)
+        check("auth HELLO 3 NOPROTO", a.cmd("HELLO", "3"),
+              ("error", "NOPROTO sorry, this protocol version is "
+                        "not supported"))
+        check("auth HELLO bad protover", a.cmd("HELLO", "x"),
+              ("error", "ERR Protocol version is not an integer or "
+                        "out of range"))
+        check("auth HELLO wrong pass",
+              a.cmd("HELLO", "2", "AUTH", "default", "nope"), wrongpass)
+        check("auth still gated after HELLO fail", a.cmd("PING"), noauth)
+        check("auth AUTH wrong", a.cmd("AUTH", "nope"), wrongpass)
+        check("auth AUTH default wrong",
+              a.cmd("AUTH", "default", "nope"), wrongpass)
+        check("auth AUTH unknown user", a.cmd("AUTH", "bob", "s3cret"),
+              wrongpass)
+        check("auth AUTH no arg", a.cmd("AUTH"),
+              ("error", "ERR wrong number of arguments for 'auth' "
+                        "command"))
+        check("auth AUTH extra arg", a.cmd("AUTH", "a", "b", "c"),
+              ("error", "ERR wrong number of arguments for 'auth' "
+                        "command"))
+        check("auth AUTH ok", a.cmd("AUTH", "s3cret"), "OK")
+        check("auth PING after AUTH", a.cmd("PING"), "PONG")
+        check("auth SET after AUTH", a.cmd("SET", "akey", "av"), "OK")
+        check("auth GET after AUTH", a.cmd("GET", "akey"), "av")
+        check("auth INFO requirepass_enabled",
+              "requirepass_enabled:1" in a.cmd("INFO"), True)
+        cmds = a.cmd("COMMAND")
+        check("auth COMMAND lists AUTH", "AUTH" in cmds, True)
+        check("auth COMMAND lists HELLO", "HELLO" in cmds, True)
+        # A second connection starts gated again; HELLO with AUTH
+        # authenticates it and answers the handshake array.
+        a2 = Client(7785)
+        check("auth second client gated", a2.cmd("PING"), noauth)
+        hello = a2.cmd("HELLO", "2", "AUTH", "default", "s3cret",
+                       "SETNAME", "tester")
+        fields = dict(zip(hello[::2], hello[1::2]))
+        check("auth HELLO server", fields.get("server"), "cinder")
+        check("auth HELLO proto", fields.get("proto"), 2)
+        check("auth HELLO role", fields.get("role"), "master")
+        check("auth HELLO modules", fields.get("modules"), [])
+        check("auth PING after HELLO AUTH", a2.cmd("PING"), "PONG")
+        a2.close()
+        # QUIT is allowed unauthenticated.
+        aq = Client(7785)
+        check("auth QUIT unauthenticated", aq.cmd("QUIT"), "OK")
+        aq.close()
+        # RESET drops the AUTH state; a failed re-AUTH does not.
+        check("auth RESET", a.cmd("RESET"), "RESET")
+        check("auth PING gated after RESET", a.cmd("PING"), noauth)
+        check("auth AUTH default ok", a.cmd("AUTH", "default", "s3cret"),
+              "OK")
+        check("auth re-AUTH wrong", a.cmd("AUTH", "nope"), wrongpass)
+        check("auth still in after failed re-AUTH", a.cmd("PING"), "PONG")
+        # AUTH inside MULTI queues and runs at EXEC: the wrong one
+        # is an error element and the rest of the queue still runs.
+        check("auth MULTI", a.cmd("MULTI"), "OK")
+        check("auth AUTH queued", a.cmd("AUTH", "nope"), "QUEUED")
+        check("auth SET queued", a.cmd("SET", "authq", "1"), "QUEUED")
+        check("auth EXEC queued AUTH", a.cmd("EXEC"), [wrongpass, "OK"])
+        check("auth GET authq", a.cmd("GET", "authq"), "1")
+        # MIGRATE into the protected destination: without AUTH the
+        # destination's NOAUTH is the target error, with the right
+        # AUTH (or AUTH2 default) the key moves.
+        auth_src = start_server(
+            port=7786, data_dir=os.path.join(TMPDIR, "cinder-smoke-authsrc"))
+        s = Client(7786)
+        check("auth src SET migkey", s.cmd("SET", "migkey", "mv"), "OK")
+        check("auth MIGRATE no AUTH refused",
+              s.cmd("MIGRATE", "127.0.0.1", "7785", "migkey", "0",
+                    "5000"),
+              ("error", "ERR Target instance replied with error: "
+                        "NOAUTH Authentication required."))
+        check("auth MIGRATE wrong AUTH refused",
+              s.cmd("MIGRATE", "127.0.0.1", "7785", "migkey", "0",
+                    "5000", "AUTH", "nope"),
+              ("error", "ERR Target instance replied with error: "
+                        "WRONGPASS invalid username-password pair "
+                        "or user is disabled."))
+        check("auth MIGRATE source kept", s.cmd("GET", "migkey"), "mv")
+        check("auth MIGRATE with AUTH",
+              s.cmd("MIGRATE", "127.0.0.1", "7785", "migkey", "0",
+                    "5000", "AUTH", "s3cret"),
+              "OK")
+        check("auth MIGRATE dest value", a.cmd("GET", "migkey"), "mv")
+        check("auth src SET migkey2", s.cmd("SET", "migkey2", "mv2"),
+              "OK")
+        check("auth MIGRATE with AUTH2 default",
+              s.cmd("MIGRATE", "127.0.0.1", "7785", "migkey2", "0",
+                    "5000", "AUTH2", "default", "s3cret"),
+              "OK")
+        check("auth MIGRATE AUTH2 dest value", a.cmd("GET", "migkey2"),
+              "mv2")
+        # The source has no password: AUTH is Redis's
+        # no-password-configured error, AUTH default is nopass OK.
+        check("auth AUTH no password configured", s.cmd("AUTH", "x"),
+              ("error", "ERR AUTH <password> called without any "
+                        "password configured for the default user. "
+                        "Are you sure your configuration is correct?"))
+        check("auth AUTH default nopass", s.cmd("AUTH", "default", "x"),
+              "OK")
+        check("auth INFO requirepass disabled",
+              "requirepass_enabled:0" in s.cmd("INFO"), True)
+        s.cmd("SHUTDOWN")
+        s.close()
+        auth_src.wait(timeout=5)
+        auth_src = None
+        # A replica with --masterauth syncs from the protected
+        # primary; writes on the primary stream to it.
+        auth_src = start_server(
+            extra_args=["--masterauth", "s3cret"], port=7786,
+            data_dir=os.path.join(TMPDIR, "cinder-smoke-authsrc"))
+        r = Client(7786)
+        check("auth replica REPLICAOF",
+              r.cmd("REPLICAOF", "127.0.0.1", "7785"), "OK")
+        deadline = time.time() + 5
+        synced = False
+        while time.time() < deadline:
+            try:
+                if r.cmd("GET", "migkey") == "mv":
+                    synced = True
+                    break
+            except (EOFError, OSError):
+                pass
+            time.sleep(0.1)
+        check("auth replica synced via masterauth", synced, True)
+        check("auth primary SET streamed", a.cmd("SET", "streamed", "1"),
+              "OK")
+        deadline = time.time() + 5
+        streamed = False
+        while time.time() < deadline:
+            try:
+                if r.cmd("GET", "streamed") == "1":
+                    streamed = True
+                    break
+            except (EOFError, OSError):
+                pass
+            time.sleep(0.1)
+        check("auth replica got streamed write", streamed, True)
+        rhello = r.cmd("HELLO")
+        rfields = dict(zip(rhello[::2], rhello[1::2]))
+        check("auth HELLO replica role", rfields.get("role"), "replica")
+        r.cmd("SHUTDOWN")
+        r.close()
+        auth_src.wait(timeout=5)
+        auth_src = None
+        a.cmd("SHUTDOWN")
+        a.close()
+        auth_srv.wait(timeout=5)
+        auth_srv = None
+        # An empty --requirepass disables auth, as in Redis.
+        empty_srv = start_server(
+            extra_args=["--requirepass", ""], port=7787,
+            data_dir=os.path.join(TMPDIR, "cinder-smoke-authempty"))
+        try:
+            e = Client(7787)
+            check("auth empty requirepass PING", e.cmd("PING"), "PONG")
+            check("auth empty requirepass INFO",
+                  "requirepass_enabled:0" in e.cmd("INFO"), True)
+            e.cmd("SHUTDOWN")
+            e.close()
+            empty_srv.wait(timeout=5)
+        finally:
+            if empty_srv.poll() is None:
+                empty_srv.terminate()
+                empty_srv.wait(timeout=5)
+    finally:
+        if auth_src is not None and auth_src.poll() is None:
+            auth_src.terminate()
+            auth_src.wait(timeout=5)
+        if auth_srv is not None and auth_srv.poll() is None:
+            auth_srv.terminate()
+            auth_srv.wait(timeout=5)
 
     # Unknown policy is a startup error, not a silent default.
     bad = subprocess.run(
