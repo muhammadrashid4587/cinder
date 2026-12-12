@@ -34,6 +34,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "aof.h"
@@ -42,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.139.0"
+#define CINDER_VERSION "0.140.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -1707,6 +1708,131 @@ static int mig_cmd(MigConn *m, char **argv, int argc,
 }
 
 
+/* ---------- SLOWLOG ----------
+ * The slow log, as in Redis: every command whose execution takes
+ * at least slowlog-log-slower-than microseconds (default 10000,
+ * 0 logs everything, a negative value disables the log) is
+ * recorded, keeping the newest slowlog-max-len entries (default
+ * 128, 0 records nothing). Both are CONFIG parameters, settable
+ * at runtime. An entry is [id, unix timestamp, duration in
+ * microseconds, argv, client ip:port, client name] -- the
+ * six-element form Redis used before 8.10 added a seventh.
+ * The stored argv is capped at 32 arguments, each truncated to
+ * 128 bytes with a "... (N more bytes)" suffix, as in Redis, so
+ * a huge value cannot bloat the log. Ids increase for the life
+ * of the process and are not reset by SLOWLOG RESET.
+ *
+ * Timing wraps dispatch (see the dispatch wrapper below), so
+ * what is measured is execution only: no network or reply time,
+ * and a queued command is timed when EXEC runs it, not when it
+ * queued. Commands handled outside dispatch -- the per-client
+ * family (CLIENT/AUTH/HELLO), transaction control, and the
+ * blocking commands, whose wait is not execution -- are not
+ * recorded, and neither is SLOWLOG itself or an AOF replay.
+ * A command applied from the replication link is recorded on
+ * the replica, with the primary's address as the client.
+ * Per-node admin state like CONFIG: never AOF-logged or
+ * replicated, not persisted across a restart, NOAUTH-gated by
+ * the caller, queued inside MULTI. The running connection's
+ * address and name ride in the two globals below, installed by
+ * ctx_begin (dispatch itself has no client). */
+#define SLOWLOG_MAX_ARGC 32
+#define SLOWLOG_MAX_ARG_LEN 128
+
+typedef struct {
+    long long id;
+    long long timestamp;   /* unix seconds, when it finished */
+    long long duration_us;
+    char **argv;           /* owned, truncated copies */
+    int argc;
+    char *client_addr;     /* owned, "" when unknown */
+    char *client_name;     /* owned, "" when unnamed */
+} SlowlogEntry;
+
+static SlowlogEntry *g_slowlog;
+static size_t g_slowlog_len, g_slowlog_cap;
+static long long g_slowlog_next_id;
+static long long g_slowlog_threshold_us = 10000;
+static long long g_slowlog_max_len = 128;
+static char g_slowlog_client_addr[80];
+static char *g_slowlog_client_name;
+
+static void slowlog_entry_clear(SlowlogEntry *e) {
+    for (int i = 0; i < e->argc; i++) free(e->argv[i]);
+    free(e->argv);
+    free(e->client_addr);
+    free(e->client_name);
+    memset(e, 0, sizeof(*e));
+}
+
+/* Drop the oldest entries until at most g_slowlog_max_len remain
+   (also after CONFIG SET lowers the limit). */
+static void slowlog_trim(void) {
+    while (g_slowlog_max_len >= 0 &&
+           g_slowlog_len > (size_t)g_slowlog_max_len) {
+        slowlog_entry_clear(&g_slowlog[0]);
+        memmove(g_slowlog, g_slowlog + 1,
+                (g_slowlog_len - 1) * sizeof(SlowlogEntry));
+        g_slowlog_len--;
+    }
+}
+
+static void slowlog_reset(void) {
+    for (size_t i = 0; i < g_slowlog_len; i++)
+        slowlog_entry_clear(&g_slowlog[i]);
+    g_slowlog_len = 0;
+}
+
+/* One argument as stored: a copy, truncated past 128 bytes. */
+static char *slowlog_arg_copy(const char *arg) {
+    size_t len = strlen(arg);
+    if (len <= SLOWLOG_MAX_ARG_LEN) return strdup(arg);
+    char suffix[64];
+    int slen = snprintf(suffix, sizeof(suffix),
+                        "... (%zu more bytes)",
+                        len - SLOWLOG_MAX_ARG_LEN);
+    char *copy = malloc(SLOWLOG_MAX_ARG_LEN + (size_t)slen + 1);
+    if (!copy) return NULL;
+    memcpy(copy, arg, SLOWLOG_MAX_ARG_LEN);
+    memcpy(copy + SLOWLOG_MAX_ARG_LEN, suffix, (size_t)slen + 1);
+    return copy;
+}
+
+static void slowlog_record(char **argv, int argc, long long duration_us) {
+    if (g_slowlog_threshold_us < 0 || g_slowlog_max_len == 0) return;
+    if (duration_us < g_slowlog_threshold_us) return;
+    if (g_slowlog_len == g_slowlog_cap) {
+        size_t ncap = g_slowlog_cap ? g_slowlog_cap * 2 : 16;
+        SlowlogEntry *nl = realloc(g_slowlog, ncap * sizeof(SlowlogEntry));
+        if (!nl) return;
+        g_slowlog = nl;
+        g_slowlog_cap = ncap;
+    }
+    SlowlogEntry *e = &g_slowlog[g_slowlog_len];
+    memset(e, 0, sizeof(*e));
+    e->argc = argc < SLOWLOG_MAX_ARGC ? argc : SLOWLOG_MAX_ARGC;
+    e->argv = calloc((size_t)e->argc, sizeof(char *));
+    e->client_addr = strdup(g_slowlog_client_addr);
+    e->client_name = strdup(g_slowlog_client_name
+                                ? g_slowlog_client_name : "");
+    if (!e->argv || !e->client_addr || !e->client_name) {
+        slowlog_entry_clear(e);
+        return;
+    }
+    for (int i = 0; i < e->argc; i++) {
+        e->argv[i] = slowlog_arg_copy(argv[i]);
+        if (!e->argv[i]) {
+            slowlog_entry_clear(e);
+            return;
+        }
+    }
+    e->id = g_slowlog_next_id++;
+    e->timestamp = now_ms() / 1000;
+    e->duration_us = duration_us;
+    g_slowlog_len++;
+    slowlog_trim();
+}
+
 /* ---------- CONFIG ----------
  * The parameters cinder actually has, under their Redis names where
  * the meaning is the same (port, dir, databases, appendonly,
@@ -1727,7 +1853,7 @@ static int mig_cmd(MigConn *m, char **argv, int argc,
 static const char *const g_config_params[] = {
     "port", "dir", "databases", "appendonly", "appendfsync",
     "requirepass", "masterauth", "max-entries", "repl-backlog-size",
-    "threads",
+    "threads", "slowlog-log-slower-than", "slowlog-max-len",
 };
 
 /* Case-insensitive glob with '*' and '?', for CONFIG GET patterns
@@ -1780,6 +1906,10 @@ static void config_value(const char *name, char *buf, size_t cap) {
         snprintf(buf, cap, "%zu", g_backlog_cap);
     else if (strcasecmp(name, "threads") == 0)
         snprintf(buf, cap, "%d", g_nthreads);
+    else if (strcasecmp(name, "slowlog-log-slower-than") == 0)
+        snprintf(buf, cap, "%lld", g_slowlog_threshold_us);
+    else if (strcasecmp(name, "slowlog-max-len") == 0)
+        snprintf(buf, cap, "%lld", g_slowlog_max_len);
     else if (cap)
         buf[0] = '\0';
 }
@@ -1812,6 +1942,29 @@ static int config_validate_set(const char *name, const char *value,
                      "Invalid argument '%s' for CONFIG SET "
                      "'max-entries': want a non-negative integer "
                      "(0 = unlimited)", value);
+            return dbuf_error(reply, msg), 0;
+        }
+        return 1;
+    }
+    if (strcasecmp(name, "slowlog-log-slower-than") == 0) {
+        long long n;
+        if (!parse_ll(value, &n)) {
+            snprintf(msg, sizeof(msg),
+                     "Invalid argument '%s' for CONFIG SET "
+                     "'slowlog-log-slower-than': want an integer "
+                     "number of microseconds (0 = log everything, "
+                     "negative = disabled)", value);
+            return dbuf_error(reply, msg), 0;
+        }
+        return 1;
+    }
+    if (strcasecmp(name, "slowlog-max-len") == 0) {
+        long long n;
+        if (!parse_ll(value, &n) || n < 0) {
+            snprintf(msg, sizeof(msg),
+                     "Invalid argument '%s' for CONFIG SET "
+                     "'slowlog-max-len': want a non-negative integer "
+                     "(0 = record nothing)", value);
             return dbuf_error(reply, msg), 0;
         }
         return 1;
@@ -1872,10 +2025,19 @@ static int config_apply_set(const char *name, const char *value) {
         g_max_entries = (size_t)n;
         return 0;
     }
+    if (strcasecmp(name, "slowlog-log-slower-than") == 0) {
+        parse_ll(value, &g_slowlog_threshold_us); /* validated */
+        return 0;
+    }
+    if (strcasecmp(name, "slowlog-max-len") == 0) {
+        parse_ll(value, &g_slowlog_max_len); /* validated already */
+        slowlog_trim(); /* a lowered limit drops the oldest now */
+        return 0;
+    }
     return -1; /* unreachable after validation */
 }
 
-static int dispatch(char **argv, int argc, Dbuf *reply) {
+static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
     const char *cmd = argv[0];
 
     if (strcasecmp(cmd, "PING") == 0) {
@@ -2996,7 +3158,8 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
                 "    name/value pairs. Only parameters cinder has are listed.",
                 "SET <parameter> <value> [<parameter> <value> ...]",
                 "    Set parameters at runtime: appendfsync, requirepass,",
-                "    masterauth and max-entries. port, dir, databases,",
+                "    masterauth, max-entries, slowlog-log-slower-than",
+                "    and slowlog-max-len. port, dir, databases,"
                 "    appendonly, repl-backlog-size and threads are fixed at",
                 "    startup and answer an error naming the startup flag.",
                 "    Every pair is validated before any is applied.",
@@ -3060,6 +3223,73 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         if (argc < 2)
             return dbuf_error(reply, "wrong number of arguments for 'config' command"), 0;
         return dbuf_error(reply, "Unknown subcommand or wrong number of arguments for 'config'. Try CONFIG HELP."), 0;
+    }
+    if (strcasecmp(cmd, "SLOWLOG") == 0) {
+        /* SLOWLOG GET [count] / LEN / RESET / HELP, as in Redis:
+           GET answers the newest entries first, 10 by default,
+           count -1 (or any negative) for all of them, each entry
+           [id, timestamp, duration-us, argv, client-addr,
+           client-name]. RESET drops the entries but not the id
+           counter. See the SLOWLOG section above dispatch. */
+        if (argc == 2 && strcasecmp(argv[1], "HELP") == 0) {
+            static const char *help[] = {
+                "SLOWLOG <subcommand> [<arg> ...]. Subcommands are:",
+                "GET [<count>]",
+                "    Return the newest slow log entries first (10 by",
+                "    default, -1 for all): id, timestamp, duration in",
+                "    microseconds, the command, client address and name.",
+                "LEN",
+                "    Return the number of entries in the slow log.",
+                "RESET",
+                "    Drop every entry. Entry ids keep increasing.",
+                "HELP",
+                "    Return this help.",
+                "The threshold and capacity are the CONFIG parameters",
+                "slowlog-log-slower-than and slowlog-max-len.",
+            };
+            dbuf_array_header(reply, (long long)(sizeof(help) / sizeof(help[0])));
+            for (size_t i = 0; i < sizeof(help) / sizeof(help[0]); i++)
+                dbuf_bulk(reply, help[i], strlen(help[i]));
+            return 0;
+        }
+        if (argc >= 2 && strcasecmp(argv[1], "GET") == 0) {
+            if (argc > 3)
+                return dbuf_error(reply, "wrong number of arguments for 'slowlog|get' command"), 0;
+            long long count = 10;
+            if (argc == 3 && !parse_ll(argv[2], &count))
+                return dbuf_error(reply, "value is not an integer or out of range"), 0;
+            size_t want = count < 0 ? g_slowlog_len
+                                    : (size_t)count;
+            if (want > g_slowlog_len) want = g_slowlog_len;
+            dbuf_array_header(reply, (long long)want);
+            for (size_t i = 0; i < want; i++) {
+                SlowlogEntry *e = &g_slowlog[g_slowlog_len - 1 - i];
+                dbuf_array_header(reply, 6);
+                dbuf_int(reply, e->id);
+                dbuf_int(reply, e->timestamp);
+                dbuf_int(reply, e->duration_us);
+                dbuf_array_header(reply, e->argc);
+                for (int j = 0; j < e->argc; j++)
+                    dbuf_bulk(reply, e->argv[j], strlen(e->argv[j]));
+                dbuf_bulk(reply, e->client_addr,
+                          strlen(e->client_addr));
+                dbuf_bulk(reply, e->client_name,
+                          strlen(e->client_name));
+            }
+            return 0;
+        }
+        if (argc == 2 && strcasecmp(argv[1], "LEN") == 0) {
+            dbuf_int(reply, (long long)g_slowlog_len);
+            return 0;
+        }
+        if (argc == 2 && strcasecmp(argv[1], "RESET") == 0) {
+            slowlog_reset();
+            dbuf_simple(reply, "OK");
+            return 0;
+        }
+        if (argc < 2)
+            return dbuf_error(reply, "wrong number of arguments for 'slowlog' command"), 0;
+        return dbuf_error(reply, "Unknown subcommand or wrong number of arguments for 'slowlog'. Try SLOWLOG HELP."), 0;
     }
     if (strcasecmp(cmd, "EXPIRE") == 0 || strcasecmp(cmd, "PEXPIRE") == 0 ||
         strcasecmp(cmd, "EXPIREAT") == 0 || strcasecmp(cmd, "PEXPIREAT") == 0) {
@@ -8702,7 +8932,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "KEYS", "SCAN", "FLUSHALL", "FLUSHDB", "RANDOMKEY", "SORT", "SORT_RO", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
             "LASTSAVE",
             "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH", "SELECT", "RESET",
-            "AUTH", "HELLO", "CLIENT", "CONFIG",
+            "AUTH", "HELLO", "CLIENT", "CONFIG", "SLOWLOG",
             "SYNC", "PSYNC", "REPLICAOF"};
         dbuf_array_header(reply, (long long)(sizeof(names) / sizeof(names[0])));
         for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
@@ -8778,6 +9008,26 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
     }
     dbuf_error(reply, "unknown command");
     return 0;
+}
+
+
+/* Time one command's execution and record it in the slow log
+   when it crosses the threshold (see the SLOWLOG section above
+   dispatch_inner). SLOWLOG itself, an AOF replay, and a disabled
+   log skip the clock entirely. */
+static int dispatch(char **argv, int argc, Dbuf *reply) {
+    if (g_replaying || g_slowlog_threshold_us < 0 ||
+        g_slowlog_max_len == 0 ||
+        strcasecmp(argv[0], "SLOWLOG") == 0)
+        return dispatch_inner(argv, argc, reply);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int rc = dispatch_inner(argv, argc, reply);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long long us = (long long)(t1.tv_sec - t0.tv_sec) * 1000000 +
+                   (t1.tv_nsec - t0.tv_nsec) / 1000;
+    slowlog_record(argv, argc, us);
+    return rc;
 }
 
 /* ---------- clients ---------- */
@@ -9330,7 +9580,8 @@ static int client_pause_active(void) {
    queued, writes included); a write command inside MULTI is held
    before it can queue, so it answers QUEUED only after the pause.
    SORT and GEORADIUS/BYMEMBER read unless they STORE; GETEX reads
-   unless it sets a TTL; CONFIG reads only for GET/HELP, a SET waits. */
+   unless it sets a TTL; CONFIG reads only for GET/HELP, a SET waits;
+   SLOWLOG reads for GET/LEN/HELP, a RESET waits. */
 static int command_runs_during_write_pause(char **argv, int argc) {
     static const char *readonly[] = {
         "PING", "ECHO", "QUIT", "SHUTDOWN", "GET", "MGET", "STRLEN",
@@ -9364,6 +9615,10 @@ static int command_runs_during_write_pause(char **argv, int argc) {
     }
     if (strcasecmp(cmd, "CONFIG") == 0)
         return argc >= 2 && (strcasecmp(argv[1], "GET") == 0 ||
+                             strcasecmp(argv[1], "HELP") == 0);
+    if (strcasecmp(cmd, "SLOWLOG") == 0)
+        return argc >= 2 && (strcasecmp(argv[1], "GET") == 0 ||
+                             strcasecmp(argv[1], "LEN") == 0 ||
                              strcasecmp(argv[1], "HELP") == 0);
     if (strcasecmp(cmd, "GETEX") == 0) {
         for (int i = 2; i < argc; i++)
@@ -9413,7 +9668,7 @@ static int command_records_tracking(Client *c, char **argv, int argc) {
         "PING", "ECHO", "QUIT", "SHUTDOWN", "KEYS", "SCAN",
         "RANDOMKEY", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
         "LASTSAVE", "MULTI", "DISCARD", "WATCH", "UNWATCH",
-        "SELECT", "RESET", "AUTH", "HELLO", "CLIENT", "CONFIG", "SYNC",
+        "SELECT", "RESET", "AUTH", "HELLO", "CLIENT", "CONFIG", "SLOWLOG", "SYNC",
         "PSYNC", "REPLICAOF", "EXEC",
     };
     for (size_t i = 0; i < sizeof(not_data) / sizeof(not_data[0]); i++)
@@ -9428,6 +9683,23 @@ static int command_records_tracking(Client *c, char **argv, int argc) {
    CLIENT/admin commands in between do not consume it. */
 static void ctx_begin(Client *c, char **argv, int argc) {
     g_ctx_client = c;
+    /* The running connection's identity for a slow log entry,
+       only while the log is on, so ordinary commands pay
+       nothing for it. ctx_end clears both. */
+    free(g_slowlog_client_name);
+    g_slowlog_client_name = NULL;
+    g_slowlog_client_addr[0] = '\0';
+    if (c && g_slowlog_threshold_us >= 0 && g_slowlog_max_len > 0) {
+        struct sockaddr_in peer;
+        socklen_t plen = sizeof(peer);
+        char ip[64];
+        if (getpeername(c->fd, (struct sockaddr *)&peer, &plen) == 0 &&
+            inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip)))
+            snprintf(g_slowlog_client_addr,
+                     sizeof(g_slowlog_client_addr), "%s:%d", ip,
+                     ntohs(peer.sin_port));
+        if (c->name) g_slowlog_client_name = strdup(c->name);
+    }
     g_store->no_touch = c ? c->no_touch : 0;
     g_record_tracking = c && argv ? command_records_tracking(c, argv, argc)
                                    : 0;
@@ -9440,6 +9712,9 @@ static void ctx_end(Client *c, char **argv, int argc) {
     g_ctx_client = NULL;
     g_record_tracking = 0;
     g_store->no_touch = 0;
+    free(g_slowlog_client_name);
+    g_slowlog_client_name = NULL;
+    g_slowlog_client_addr[0] = '\0';
 }
 
 /* Recompute a client's epoll interest from its current state and

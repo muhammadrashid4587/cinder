@@ -583,12 +583,15 @@ def main():
         check("CONFIG GET * params", sorted(all_config),
               ["appendfsync", "appendonly", "databases", "dir",
                "masterauth", "max-entries", "port", "repl-backlog-size",
-               "requirepass", "threads"])
+               "requirepass", "slowlog-log-slower-than",
+               "slowlog-max-len", "threads"])
         check("CONFIG GET * defaults",
               (all_config["appendfsync"], all_config["max-entries"],
                all_config["requirepass"], all_config["masterauth"],
-               all_config["repl-backlog-size"], all_config["threads"]),
-              ("always", "0", "", "", "1048576", "1"))
+               all_config["repl-backlog-size"], all_config["threads"],
+               all_config["slowlog-log-slower-than"],
+               all_config["slowlog-max-len"]),
+              ("always", "0", "", "", "1048576", "1", "10000", "128"))
         check("CONFIG SET appendfsync everysec",
               c.cmd("CONFIG", "SET", "appendfsync", "everysec"), "OK")
         check("CONFIG GET appendfsync everysec",
@@ -694,6 +697,145 @@ def main():
         check("CLIENT UNPAUSE after CONFIG",
               c.cmd("CLIENT", "UNPAUSE"), "OK")
         check("CONFIG cleanup", c.cmd("DEL", "cfgkey"), 1)
+
+        # SLOWLOG: threshold 0 records every dispatched command;
+        # SLOWLOG itself and the per-client family (CLIENT) are
+        # not recorded. Entries are newest first, [id, timestamp,
+        # duration-us, argv, client-addr, client-name]. Every
+        # setting touched here is restored before moving on.
+        check("SLOWLOG RESET", c.cmd("SLOWLOG", "RESET"), "OK")
+        check("SLOWLOG LEN empty", c.cmd("SLOWLOG", "LEN"), 0)
+        check("SLOWLOG GET empty", c.cmd("SLOWLOG", "GET"), [])
+        check("CONFIG SET slowlog threshold 0",
+              c.cmd("CONFIG", "SET", "slowlog-log-slower-than", "0"),
+              "OK")
+        check("SLOWLOG RESET after threshold",
+              c.cmd("SLOWLOG", "RESET"), "OK")
+        check("PING for SLOWLOG", c.cmd("PING"), "PONG")
+        check("SET for SLOWLOG", c.cmd("SET", "slowkey", "v"), "OK")
+        check("GET for SLOWLOG", c.cmd("GET", "slowkey"), "v")
+        check("SLOWLOG LEN 3", c.cmd("SLOWLOG", "LEN"), 3)
+        slow = c.cmd("SLOWLOG", "GET", "-1")
+        check("SLOWLOG GET newest first",
+              [e[3] for e in slow],
+              [["GET", "slowkey"], ["SET", "slowkey", "v"], ["PING"]])
+        check("SLOWLOG entry ids increase",
+              slow[0][0] == slow[1][0] + 1 == slow[2][0] + 2, True)
+        check("SLOWLOG entry timestamp ~",
+              abs(slow[0][1] - time.time()) < 60, True)
+        check("SLOWLOG entry duration",
+              isinstance(slow[0][2], int) and slow[0][2] >= 0, True)
+        check("SLOWLOG entry client addr",
+              slow[0][4].startswith("127.0.0.1:"), True)
+        check("SLOWLOG entry client name empty", slow[0][5], "")
+        check("SLOWLOG GET 2", len(c.cmd("SLOWLOG", "GET", "2")), 2)
+        check("SLOWLOG GET 0", c.cmd("SLOWLOG", "GET", "0"), [])
+        check("SLOWLOG GET default caps at 10",
+              len(c.cmd("SLOWLOG", "GET")) <= 10, True)
+        check("CLIENT SETNAME for SLOWLOG",
+              c.cmd("CLIENT", "SETNAME", "slowtester"), "OK")
+        check("PING named for SLOWLOG", c.cmd("PING"), "PONG")
+        check("SLOWLOG entry client name",
+              c.cmd("SLOWLOG", "GET", "1")[0][5], "slowtester")
+        check("CLIENT SETNAME clear after SLOWLOG",
+              c.cmd("CLIENT", "SETNAME", ""), "OK")
+        # A long argument is truncated in the stored argv.
+        check("SET long for SLOWLOG",
+              c.cmd("SET", "slowkey", "x" * 200), "OK")
+        check("SLOWLOG arg truncated",
+              c.cmd("SLOWLOG", "GET", "1")[0][3][2],
+              "x" * 128 + "... (72 more bytes)")
+        # The stored argv is capped at 32 arguments.
+        mset_args = []
+        for i in range(20):
+            mset_args += [f"slowm{i}", "v"]
+        check("MSET for SLOWLOG", c.cmd("MSET", *mset_args), "OK")
+        check("SLOWLOG argv capped",
+              len(c.cmd("SLOWLOG", "GET", "1")[0][3]), 32)
+        check("DEL SLOWLOG keys",
+              c.cmd("DEL", "slowkey",
+                    *[f"slowm{i}" for i in range(20)]), 21)
+        # max-len keeps only the newest entries.
+        check("CONFIG SET slowlog-max-len 3",
+              c.cmd("CONFIG", "SET", "slowlog-max-len", "3"), "OK")
+        check("SLOWLOG RESET for max-len",
+              c.cmd("SLOWLOG", "RESET"), "OK")
+        for _ in range(5):
+            c.cmd("PING")
+        check("SLOWLOG LEN capped", c.cmd("SLOWLOG", "LEN"), 3)
+        slow = c.cmd("SLOWLOG", "GET", "-1")
+        check("SLOWLOG capped ids consecutive",
+              slow[0][0] == slow[1][0] + 1 == slow[2][0] + 2, True)
+        last_slow_id = slow[0][0]
+        # RESET drops entries but ids keep increasing.
+        check("SLOWLOG RESET keeps ids",
+              c.cmd("SLOWLOG", "RESET"), "OK")
+        check("PING after SLOWLOG RESET", c.cmd("PING"), "PONG")
+        check("SLOWLOG id after RESET",
+              c.cmd("SLOWLOG", "GET", "1")[0][0] > last_slow_id, True)
+        # A lowered max-len trims at once.
+        check("CONFIG SET slowlog-max-len 0",
+              c.cmd("CONFIG", "SET", "slowlog-max-len", "0"), "OK")
+        check("SLOWLOG LEN max-len 0", c.cmd("SLOWLOG", "LEN"), 0)
+        check("PING max-len 0 not recorded", c.cmd("PING"), "PONG")
+        check("SLOWLOG LEN still 0", c.cmd("SLOWLOG", "LEN"), 0)
+        # A negative threshold disables the log.
+        check("CONFIG SET slowlog restore max-len",
+              c.cmd("CONFIG", "SET", "slowlog-max-len", "128"), "OK")
+        check("CONFIG SET slowlog threshold -1",
+              c.cmd("CONFIG", "SET", "slowlog-log-slower-than", "-1"),
+              "OK")
+        check("SLOWLOG RESET disabled", c.cmd("SLOWLOG", "RESET"), "OK")
+        check("PING threshold -1 not recorded", c.cmd("PING"), "PONG")
+        check("SLOWLOG LEN disabled", c.cmd("SLOWLOG", "LEN"), 0)
+        check("CONFIG SET slowlog threshold junk",
+              c.cmd("CONFIG", "SET", "slowlog-log-slower-than",
+                    "soon")[0], "error")
+        check("CONFIG SET slowlog-max-len negative",
+              c.cmd("CONFIG", "SET", "slowlog-max-len", "-1")[0],
+              "error")
+        check("CONFIG SET slowlog restore threshold",
+              c.cmd("CONFIG", "SET", "slowlog-log-slower-than",
+                    "10000"), "OK")
+        check("CONFIG GET slowlog restored",
+              config_get("slowlog-*"),
+              {"slowlog-log-slower-than": "10000",
+               "slowlog-max-len": "128"})
+        check("SLOWLOG RESET restore", c.cmd("SLOWLOG", "RESET"), "OK")
+        check("SLOWLOG no args", c.cmd("SLOWLOG"),
+              ("error", "ERR wrong number of arguments for "
+                        "'slowlog' command"))
+        check("SLOWLOG bad subcommand", c.cmd("SLOWLOG", "BOGUS"),
+              ("error", "ERR Unknown subcommand or wrong number of "
+                        "arguments for 'slowlog'. Try SLOWLOG HELP."))
+        check("SLOWLOG GET junk count",
+              c.cmd("SLOWLOG", "GET", "lots"),
+              ("error", "ERR value is not an integer or out of range"))
+        check("SLOWLOG GET extra arg",
+              c.cmd("SLOWLOG", "GET", "1", "2")[0], "error")
+        check("SLOWLOG LEN extra arg",
+              c.cmd("SLOWLOG", "LEN", "1")[0], "error")
+        check("SLOWLOG HELP",
+              c.cmd("SLOWLOG", "HELP")[0].startswith(
+                  "SLOWLOG <subcommand>"), True)
+        check("COMMAND lists SLOWLOG", "SLOWLOG" in c.cmd("COMMAND"),
+              True)
+        # SLOWLOG queues inside MULTI and runs at EXEC.
+        check("MULTI for SLOWLOG", c.cmd("MULTI"), "OK")
+        check("SLOWLOG LEN queued", c.cmd("SLOWLOG", "LEN"), "QUEUED")
+        check("EXEC SLOWLOG element", c.cmd("EXEC"), [0])
+        # During a WRITE pause GET/LEN answer, RESET waits.
+        check("CLIENT PAUSE write for SLOWLOG",
+              c.cmd("CLIENT", "PAUSE", "400", "WRITE"), "OK")
+        pause_start = time.time()
+        check("SLOWLOG LEN during WRITE pause",
+              c.cmd("SLOWLOG", "LEN"), 0)
+        check("SLOWLOG LEN not held by WRITE pause",
+              time.time() - pause_start < 0.3, True)
+        check("SLOWLOG RESET held by WRITE pause",
+              c.cmd("SLOWLOG", "RESET"), "OK")
+        check("SLOWLOG RESET waited out pause",
+              time.time() - pause_start >= 0.35, True)
         check("KEYS *", sorted(c.cmd("KEYS", "*")), ["counter", "name", "temp"])
         check("KEYS c*", c.cmd("KEYS", "c*"), ["counter"])
         # SCAN: cursor-based iteration with MATCH and COUNT. The helper
@@ -8803,7 +8945,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.139.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.140.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

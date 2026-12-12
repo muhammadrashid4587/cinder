@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.139.0.
+Version 0.140.0.
 
 ## Why
 
@@ -93,10 +93,14 @@ OK
 | `MEMORY USAGE key [SAMPLES count]` | Bytes the key's allocations own, as in Redis: the entry and key string, the container struct and its capacity arrays (spare capacity included), the index dicts a set/hash/zset carries, skip-list nodes at their real allocated height, and a stream's entries, groups, consumers, and pending list — an exact walk of the real structures, not a sampled estimate, so `SAMPLES` is accepted and validated for client compatibility but every count (including `0`, all) answers the same number; `nil` when the key is missing. Allocator rounding/fragmentation, the shared keyspace bucket array, and tombstones are not counted: libc `malloc` tracks no per-allocation overhead to report, and the shared structures belong to no one key. A read like `OBJECT`: never AOF-logged or replicated, it stamps no access (asking does not reset `OBJECT IDLETIME` or make a cold key look hot to the LRU), invalidates no `WATCH`, queues inside `MULTI`, and answers during a `CLIENT PAUSE ... WRITE` |
 | `MEMORY STATS`, `MEMORY DOCTOR`, `MEMORY MALLOC-STATS`, `MEMORY PURGE` | Not supported, and answered with an error rather than an invented report: cinder keeps no allocator statistics and has no allocator to purge |
 | `MEMORY HELP` | The subcommands above, as a list of lines |
-| `CONFIG GET pattern [pattern ...]` | The server parameters cinder actually has, as name/value pairs matching the glob pattern(s) (`*`/`?`, case-insensitive, each parameter once however patterns overlap; an unmatched pattern contributes nothing): `port`, `dir`, `databases` (always `1`), `appendonly` (always `yes`), `appendfsync`, `requirepass`, `masterauth`, `max-entries` (cinder's key-count limit, not Redis's byte-denominated `maxmemory`, which is not listed), `repl-backlog-size`, `threads`. A parameter cinder does not implement is absent, never reported with an invented value |
-| `CONFIG SET param value [param value ...]` | Set parameters at runtime, every pair validated before any is applied (one bad pair changes nothing): `appendfsync` (`always`/`everysec`; `no` is refused), `requirepass` and `masterauth` (empty clears; a new `requirepass` gates new connections and `RESET` at once, already-authenticated connections stay authenticated), and `max-entries` (non-negative, `0` = unlimited; a lowered limit evicts from the next write on). `port`, `dir`, `databases`, `appendonly`, `repl-backlog-size` and `threads` are fixed at startup and answer an error naming the startup flag; an unknown parameter is Redis's `Unknown option...` error. Per-node admin state: never AOF-logged or replicated, does not persist across a restart, queues inside `MULTI`, `CONFIG GET` answers during a `CLIENT PAUSE ... WRITE` while `CONFIG SET` waits |
+| `CONFIG GET pattern [pattern ...]` | The server parameters cinder actually has, as name/value pairs matching the glob pattern(s) (`*`/`?`, case-insensitive, each parameter once however patterns overlap; an unmatched pattern contributes nothing): `port`, `dir`, `databases` (always `1`), `appendonly` (always `yes`), `appendfsync`, `requirepass`, `masterauth`, `max-entries` (cinder's key-count limit, not Redis's byte-denominated `maxmemory`, which is not listed), `repl-backlog-size`, `threads`, `slowlog-log-slower-than`, `slowlog-max-len`. A parameter cinder does not implement is absent, never reported with an invented value |
+| `CONFIG SET param value [param value ...]` | Set parameters at runtime, every pair validated before any is applied (one bad pair changes nothing): `appendfsync` (`always`/`everysec`; `no` is refused), `requirepass` and `masterauth` (empty clears; a new `requirepass` gates new connections and `RESET` at once, already-authenticated connections stay authenticated), `max-entries` (non-negative, `0` = unlimited; a lowered limit evicts from the next write on), and `slowlog-log-slower-than` / `slowlog-max-len` (see `SLOWLOG` below; a lowered `slowlog-max-len` drops the oldest entries at once). `port`, `dir`, `databases`, `appendonly`, `repl-backlog-size` and `threads` are fixed at startup and answer an error naming the startup flag; an unknown parameter is Redis's `Unknown option...` error. Per-node admin state: never AOF-logged or replicated, does not persist across a restart, queues inside `MULTI`, `CONFIG GET` answers during a `CLIENT PAUSE ... WRITE` while `CONFIG SET` waits |
 | `CONFIG RESETSTAT`, `CONFIG REWRITE` | Not supported, and answered with an error rather than a pretend success: the counters are kept per subsystem with no single reset, and there is no config file to rewrite (settings come from the command line) |
 | `CONFIG HELP` | The subcommands above, as a list of lines |
+| `SLOWLOG GET [count]` | The newest slow log entries first (10 by default, `-1` for all), each `[id, timestamp, duration-us, argv, client-addr, client-name]` — the six-element form Redis used before 8.10. A command is recorded when its execution (dispatch only: no network or reply time; a queued command is timed at `EXEC`) takes at least `slowlog-log-slower-than` microseconds (default `10000`; `0` records everything, a negative value disables the log), keeping the newest `slowlog-max-len` entries (default `128`; `0` records nothing), both settable through `CONFIG SET`. The stored argv is capped at 32 arguments, each truncated to 128 bytes with a `... (N more bytes)` suffix, as in Redis. `SLOWLOG` itself, the per-client family (`CLIENT`/`AUTH`/`HELLO`), transaction control, the blocking commands (whose wait is not execution), and AOF replay are not recorded; a command applied from the replication link is recorded on the replica with the primary's address. Per-node admin state: never AOF-logged or replicated, not persisted across a restart, queues inside `MULTI`, `GET`/`LEN`/`HELP` answer during a `CLIENT PAUSE ... WRITE` while `RESET` waits |
+| `SLOWLOG LEN` | The number of entries in the slow log |
+| `SLOWLOG RESET` | Drop every entry and answer `OK`; entry ids keep increasing for the life of the process, as in Redis |
+| `SLOWLOG HELP` | The subcommands above, as a list of lines |
 | `EXPIRE key s [NX \| XX \| GT \| LT]`, `PEXPIRE key ms [NX \| XX \| GT \| LT]` | Set a TTL, with the Redis 7 conditions: `NX` only when the key has no expiry, `XX` only when it has one, `GT` only when the new expiry is later than the current one, `LT` only when it is earlier (a key with no expiry counts as infinite, so `GT` never accepts it and `LT` always does); answers `1` when the expiry was set, `0` when the key is missing or the condition was not met, and a condition not met changes nothing, so it is not logged and does not invalidate a `WATCH` |
 | `EXPIREAT key unix-time-s [NX \| XX \| GT \| LT]`, `PEXPIREAT key unix-time-ms [NX \| XX \| GT \| LT]` | The same expiry, as an absolute Unix time (seconds / milliseconds) instead of a relative one, with the same `NX` / `XX` / `GT` / `LT` conditions; an absolute time already past deletes the key at once and answers `1`, as in Redis; a time too large to convert to milliseconds is an error |
 | `TTL key`, `PTTL key` | Remaining TTL (`-2` missing, `-1` no expiry) |
@@ -3455,4 +3459,33 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       `NOAUTH`-gated, queued inside `MULTI`, `GET` answers
       during a `CLIENT PAUSE ... WRITE` while `SET` waits,
       and `COMMAND` lists it. Next: `SLOWLOG`, the next
+      uncovered admin family.
+- [x] `SLOWLOG GET` / `LEN` / `RESET` / `HELP` (0.140.0):
+      the slow log, timed around dispatch so what is measured
+      is execution only — no network or reply time, a queued
+      command timed when `EXEC` runs it. A command taking at
+      least `slowlog-log-slower-than` microseconds (default
+      10000, `0` records everything, negative disables) is
+      recorded as `[id, timestamp, duration-us, argv,
+      client-addr, client-name]`, the six-element form Redis
+      used before 8.10, keeping the newest `slowlog-max-len`
+      entries (default 128, `0` records nothing); both are
+      `CONFIG` parameters now, and a lowered max-len drops
+      the oldest entries at once. The stored argv is capped
+      at 32 arguments, each truncated to 128 bytes with a
+      `... (N more bytes)` suffix, as in Redis, and ids
+      increase for the life of the process across `RESET`.
+      The running connection's address and name ride in
+      per-command context installed by `ctx_begin`, only
+      while the log is on. Not recorded, stated plainly:
+      `SLOWLOG` itself, the per-client family and
+      transaction control (handled outside dispatch), the
+      blocking commands (their wait is not execution), and
+      AOF replay; a command applied from the replication
+      link is recorded on the replica with the primary's
+      address. Per-node admin state: never AOF-logged or
+      replicated, not persisted, `NOAUTH`-gated, queued
+      inside `MULTI`, `GET`/`LEN`/`HELP` answer during a
+      `CLIENT PAUSE ... WRITE` while `RESET` waits, and
+      `COMMAND` lists it. Next: `LATENCY`, the next
       uncovered admin family.
