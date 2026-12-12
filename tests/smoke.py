@@ -898,6 +898,37 @@ def main():
         check("unknown cmd", c.cmd("NOPE"), ("error", "ERR unknown command"))
         check("FLUSHALL", c.cmd("FLUSHALL"), "OK")
         check("DBSIZE after flush", c.cmd("DBSIZE"), 0)
+        # FLUSHDB: one database here, so it clears everything just
+        # like FLUSHALL. Both take an optional ASYNC/SYNC token;
+        # anything else is a syntax error and flushes nothing.
+        check("SET flushdb:a", c.cmd("SET", "flushdb:a", "1"), "OK")
+        check("HSET flushdb:h", c.cmd("HSET", "flushdb:h", "f", "v"), 1)
+        check("RPUSH flushdb:l", c.cmd("RPUSH", "flushdb:l", "x"), 1)
+        check("FLUSHDB bogus option", c.cmd("FLUSHDB", "BOGUS"),
+              ("error", "ERR syntax error"))
+        check("FLUSHDB extra arg", c.cmd("FLUSHDB", "ASYNC", "extra"),
+              ("error", "ERR syntax error"))
+        check("FLUSHALL bogus option", c.cmd("FLUSHALL", "BOGUS"),
+              ("error", "ERR syntax error"))
+        check("DBSIZE after rejected flushes", c.cmd("DBSIZE"), 3)
+        check("flushdb lowercase sync", c.cmd("flushdb", "sync"), "OK")
+        check("DBSIZE after FLUSHDB", c.cmd("DBSIZE"), 0)
+        check("GET after FLUSHDB", c.cmd("GET", "flushdb:a"), None)
+        check("TYPE after FLUSHDB", c.cmd("TYPE", "flushdb:h"), "none")
+        check("FLUSHDB empty", c.cmd("FLUSHDB"), "OK")
+        check("SET flushall:async", c.cmd("SET", "flushall:async", "1"), "OK")
+        check("FLUSHALL async lowercase", c.cmd("FLUSHALL", "async"), "OK")
+        check("DBSIZE after FLUSHALL ASYNC", c.cmd("DBSIZE"), 0)
+        check("COMMAND lists FLUSHDB", "FLUSHDB" in c.cmd("COMMAND"), True)
+        # FLUSHDB invalidates a WATCH even on a key that never
+        # existed, through the same flush generation as FLUSHALL.
+        check("WATCH flushdb:never", c.cmd("WATCH", "flushdb:never"), "OK")
+        check("SET flushdb:x", c.cmd("SET", "flushdb:x", "1"), "OK")
+        check("FLUSHDB watch", c.cmd("FLUSHDB"), "OK")
+        check("MULTI flushdb watch", c.cmd("MULTI"), "OK")
+        check("MULTI flushdb SET queued", c.cmd("SET", "flushdb:y", "2"), "QUEUED")
+        check("EXEC flushdb watch aborts", c.cmd("EXEC"), None)
+        check("DBSIZE after FLUSHDB watch", c.cmd("DBSIZE"), 0)
         check("SET after flush", c.cmd("SET", "after", "flush"), "OK")
         # Many concurrent clients at once: exercises the epoll loop with
         # dozens of ready fds in a single epoll_wait batch, and the
@@ -6594,7 +6625,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.123.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.124.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

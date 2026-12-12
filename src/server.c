@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.123.0"
+#define CINDER_VERSION "0.124.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -7184,7 +7184,27 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         free(scores);
         return 0;
     }
-    if (strcasecmp(cmd, "FLUSHALL") == 0) {
+    if (strcasecmp(cmd, "FLUSHALL") == 0 ||
+        strcasecmp(cmd, "FLUSHDB") == 0) {
+        /* FLUSHDB [ASYNC | SYNC] / FLUSHALL [ASYNC | SYNC] — delete
+           every key and answer OK, as in Redis. cinder has only one
+           database, so the two commands do the same thing here (in
+           Redis FLUSHDB clears the selected database and FLUSHALL
+           clears them all). The optional ASYNC/SYNC token is
+           validated as Redis validates it — anything else, or any
+           further argument, is a syntax error and flushes nothing —
+           but the flush itself is always synchronous: there is no
+           lazy-free thread to hand the old dataset to, the same
+           honesty UNLINK already documents. A flush is a mutation
+           even on an empty dataset (Redis dirties the dataset and
+           propagates it regardless), so it is always AOF-logged and
+           replicated under its own name, and store_flush bumps the
+           flush generation so it invalidates every WATCH, even one
+           on a key that never existed. */
+        if (argc > 2 ||
+            (argc == 2 && strcasecmp(argv[1], "ASYNC") != 0 &&
+                          strcasecmp(argv[1], "SYNC") != 0))
+            return dbuf_error(reply, "syntax error"), 0;
         store_flush(g_store);
         dbuf_simple(reply, "OK");
         return 1;
@@ -7276,7 +7296,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "ZREVRANGEBYSCORE", "ZRANGEBYLEX", "ZREVRANGEBYLEX", "ZLEXCOUNT", "ZCOUNT", "ZREM",
             "ZREMRANGEBYSCORE", "ZREMRANGEBYRANK", "ZREMRANGEBYLEX",
             "ZRANK", "ZREVRANK", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZMPOP", "BZMPOP", "BZPOPMIN", "BZPOPMAX", "ZRANDMEMBER", "ZSCAN",
-            "KEYS", "SCAN", "FLUSHALL", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
+            "KEYS", "SCAN", "FLUSHALL", "FLUSHDB", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
             "LASTSAVE",
             "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH",
             "SYNC", "PSYNC", "REPLICAOF"};

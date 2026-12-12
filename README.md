@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.123.0.
+Version 0.124.0.
 
 ## Why
 
@@ -209,7 +209,8 @@ OK
 | `ZSCAN key cursor [MATCH pattern] [COUNT n] [WITHSCORES]` | Cursor-based iteration over a sorted set's members, in (score, member) order: start at cursor `0`, repeat with the returned cursor until it comes back `0`; each call returns the next cursor and an array of matching members; `MATCH` filters member names with the same glob as `KEYS`, `COUNT` (default 10) is a hint for how many matching members to return per call, `WITHSCORES` interleaves each score after its member |
 | `KEYS pattern` | Glob match (`*` and `?`) |
 | `SCAN cursor [MATCH pattern] [COUNT n]` | Cursor-based keyspace iteration: start at cursor `0`, repeat with the returned cursor until it comes back `0`; `MATCH` filters with the same glob as `KEYS`, `COUNT` (default 10) is a hint for how many matching keys to return per call |
-| `FLUSHALL`, `DBSIZE`, `INFO` | Admin / introspection |
+| `FLUSHDB [ASYNC \| SYNC]`, `FLUSHALL [ASYNC \| SYNC]` | Delete every key and answer `OK` — cinder has only one database, so the two do the same thing here (in Redis `FLUSHDB` clears the selected database, `FLUSHALL` clears them all). The optional `ASYNC`/`SYNC` token is validated as Redis validates it (anything else, or any further argument, is a syntax error and flushes nothing), but the flush itself is always synchronous: there is no lazy-free thread to hand the old dataset to. A flush counts as a mutation even on an empty dataset, so it is always AOF-logged and replicated under its own name, and it invalidates every `WATCH`, even one on a key that never existed |
+| `DBSIZE`, `INFO` | Admin / introspection |
 | `COMMAND`, `SAVE` | `COMMAND` lists supported commands; `SAVE` writes a snapshot of the dataset to `dump.rdb` and forces the AOF to disk |
 | `BGSAVE` | Snapshot the dataset to `dump.rdb` in the background: the event loop serializes the store to memory and a worker thread writes the file, so the server keeps answering commands while it saves; answers `Background saving started`, a second `BGSAVE` while one is in progress is an error, and `INFO` reports `bgsave_in_progress`, `last_bgsave_status`, and `rdb_last_save_time` (epoch seconds of the last successful `SAVE` or `BGSAVE`, `0` until one lands) |
 | `LASTSAVE` | Epoch seconds of the last successful `SAVE` or `BGSAVE` (`0` when no save has landed yet in this process) — the same value `INFO` reports as `rdb_last_save_time`; read-only, so it is safe to run on a replica |
@@ -2941,3 +2942,25 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       and runs at `EXEC`, as in Redis. `COMMAND` lists it. Next:
       keep auditing the other families — `FLUSHDB` /
       `RANDOMKEY` (generic) are still missing.
+- [x] `FLUSHDB` (0.124.0): the generic audit's next missing
+      ordinary command — `FLUSHALL` existed, its per-database
+      twin did not. `FLUSHDB [ASYNC | SYNC]` deletes every key
+      and answers `OK`, exactly as `FLUSHALL` does here, since
+      cinder has only one database (in Redis `FLUSHDB` clears
+      the selected database and `FLUSHALL` clears them all).
+      The audit also fixed `FLUSHALL`'s argument checking: it
+      used to accept and ignore any arguments, so `FLUSHALL
+      BOGUS` flushed; now both commands validate the optional
+      `ASYNC`/`SYNC` token as Redis does — anything else, or
+      any further argument, is a syntax error and flushes
+      nothing. The flush itself is always synchronous even
+      under `ASYNC`: there is no lazy-free thread to hand the
+      old dataset to, the same honesty `UNLINK` documents. A
+      flush is a mutation even on an empty dataset, so it is
+      always AOF-logged and replicated under its own name
+      (replay and replicas run the same handler), and it
+      invalidates every `WATCH` through the flush generation,
+      even a watch on a key that never existed. Inside `MULTI`
+      it queues and runs at `EXEC`, as in Redis. `COMMAND`
+      lists it. Next: keep auditing the other families —
+      `RANDOMKEY` (generic) is still missing.
