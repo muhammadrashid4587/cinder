@@ -42,7 +42,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.132.0"
+#define CINDER_VERSION "0.133.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -8344,7 +8344,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "KEYS", "SCAN", "FLUSHALL", "FLUSHDB", "RANDOMKEY", "SORT", "SORT_RO", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
             "LASTSAVE",
             "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH", "SELECT", "RESET",
-            "AUTH", "HELLO",
+            "AUTH", "HELLO", "CLIENT",
             "SYNC", "PSYNC", "REPLICAOF"};
         dbuf_array_header(reply, (long long)(sizeof(names) / sizeof(names[0])));
         for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
@@ -8450,6 +8450,17 @@ typedef struct Client {
     size_t inlen;
     Dbuf out;
     int dead;
+    char *name;         /* CLIENT SETNAME / HELLO SETNAME label,
+                           NULL when unnamed (CLIENT GETNAME is nil);
+                           never contains spaces or newlines, so it
+                           can ride in a CLIENT INFO/LIST line */
+    char *lib_name;     /* CLIENT SETINFO lib-name, NULL when unset */
+    char *lib_ver;      /* CLIENT SETINFO lib-ver, NULL when unset */
+    long long connected_ms; /* accept/connect time, for CLIENT INFO age */
+    long long last_cmd_ms;  /* last command time, for CLIENT INFO idle */
+    char last_cmd[32];  /* last command name, lowercased and sanitized
+                           to [a-z0-9_-] for CLIENT INFO's cmd= field;
+                           empty until the first command */
     int authenticated;  /* AUTH state: 1 from connect when no
                            --requirepass is set, else only after a
                            successful AUTH (or HELLO ... AUTH);
@@ -8521,6 +8532,8 @@ static void client_add(int fd) {
     memset(c, 0, sizeof(*c));
     c->fd = fd;
     c->gen = ++g_client_gen;
+    c->connected_ms = now_ms();
+    c->last_cmd_ms = c->connected_ms;
     c->authenticated = g_requirepass == NULL;
     /* Register with epoll for reads; EPOLLOUT is added by
        client_sync_interest when the client has output pending or its
@@ -8669,6 +8682,9 @@ static void client_remove(size_t idx) {
         epoll_ctl(g_epollfd, EPOLL_CTL_DEL, g_clients[idx].fd, NULL);
     close(g_clients[idx].fd);
     free(g_clients[idx].out.data);
+    free(g_clients[idx].name);
+    free(g_clients[idx].lib_name);
+    free(g_clients[idx].lib_ver);
     /* A client that disconnects mid-transaction drops its queue with
        it: nothing queued ever executes. */
     multi_clear(&g_clients[idx]);
@@ -9576,7 +9592,7 @@ static void gen_replid(char out[41]) {
     out[40] = '\0';
 }
 
-/* ---------- AUTH / HELLO ----------
+/* ---------- AUTH / HELLO / CLIENT ----------
  * Per-client state, handled here rather than in dispatch (dispatch
  * has no client), and never AOF-logged or replicated. With
  * --requirepass set, a connection starts unauthenticated and the
@@ -9588,7 +9604,11 @@ static void gen_replid(char out[41]) {
  * succeeds while the one-argument AUTH is Redis's "called without
  * any password configured" error. Inside MULTI both commands queue
  * and run at EXEC (handle_exec special-cases them, like UNWATCH),
- * so a queued AUTH takes effect only when the transaction runs. */
+ * so a queued AUTH takes effect only when the transaction runs.
+ * CLIENT is the same kind of per-client state (id, name, lib info,
+ * the connection table itself), so it lives here too, queues inside
+ * MULTI the same way, and is gated by NOAUTH like everything else
+ * that is not AUTH/HELLO/QUIT/RESET. */
 
 /* Constant-time password compare: the loop always runs over the
    longer string and never exits early on a mismatch, so the reply
@@ -9641,11 +9661,37 @@ static void handle_auth(Client *c, char **argv, int argc, Dbuf *reply) {
     dbuf_simple(reply, "OK");
 }
 
+/* A CLIENT SETNAME / SETINFO label (and HELLO's SETNAME): no spaces,
+   newlines, or other control characters, as in Redis, so the label
+   can ride unquoted in a CLIENT INFO/LIST line. The empty string is
+   valid and clears the label. Returns 0, or -1 on allocation
+   failure (the old label is kept then). */
+static int client_label_valid(const char *value) {
+    for (const unsigned char *p = (const unsigned char *)value; *p; p++)
+        if (*p <= ' ' || *p == 127) return 0;
+    return 1;
+}
+
+static int client_set_label(char **dst, const char *value) {
+    if (!*value) {
+        free(*dst);
+        *dst = NULL;
+        return 0;
+    }
+    char *copy = strdup(value);
+    if (!copy) return -1;
+    free(*dst);
+    *dst = copy;
+    return 0;
+}
+
 /* HELLO [protover [AUTH username password] [SETNAME name]]: the
    handshake RESP clients open with. cinder speaks RESP2 only, so
    protover 3 (or anything but 2) is NOPROTO, and the reply is the
-   flat key/value array RESP2 uses for the map. SETNAME is accepted
-   and ignored: there is no CLIENT command to read it back with. */
+   flat key/value array RESP2 uses for the map. SETNAME stores the
+   connection name CLIENT GETNAME/INFO/LIST read back; it is applied
+   only once the handshake itself succeeds, so a NOAUTH or WRONGPASS
+   HELLO names nothing. */
 static void handle_hello(Client *c, char **argv, int argc, Dbuf *reply) {
     long long protover = 2;
     if (argc >= 2) {
@@ -9660,13 +9706,14 @@ static void handle_hello(Client *c, char **argv, int argc, Dbuf *reply) {
             return;
         }
     }
-    const char *user = NULL, *pass = NULL;
+    const char *user = NULL, *pass = NULL, *setname = NULL;
     for (int i = 2; i < argc; i++) {
         if (strcasecmp(argv[i], "AUTH") == 0 && i + 2 < argc) {
             user = argv[i + 1];
             pass = argv[i + 2];
             i += 2;
         } else if (strcasecmp(argv[i], "SETNAME") == 0 && i + 1 < argc) {
+            setname = argv[i + 1];
             i++;
         } else {
             dbuf_error(reply, "syntax error");
@@ -9682,6 +9729,17 @@ static void handle_hello(Client *c, char **argv, int argc, Dbuf *reply) {
     if (!c->authenticated) {
         dbuf_putf(reply, "-NOAUTH Authentication required.\r\n");
         return;
+    }
+    if (setname) {
+        if (!client_label_valid(setname)) {
+            dbuf_error(reply, "Client names cannot contain spaces, "
+                              "newlines or special characters.");
+            return;
+        }
+        if (client_set_label(&c->name, setname) < 0) {
+            dbuf_error(reply, "ERR out of memory");
+            return;
+        }
     }
     dbuf_array_header(reply, 14);
     dbuf_bulk(reply, "server", 6);
@@ -9699,6 +9757,231 @@ static void handle_hello(Client *c, char **argv, int argc, Dbuf *reply) {
     dbuf_bulk(reply, role, strlen(role));
     dbuf_bulk(reply, "modules", 7);
     dbuf_array_header(reply, 0);
+}
+
+/* One CLIENT INFO/LIST line for a connection, in Redis's
+   space-separated key=value form, carrying only fields cinder
+   really tracks: the connection id (the same generation HELLO
+   reports), peer/local addresses, fd, name, age and idle seconds,
+   flags (M = our link to a primary, S = a replica connection,
+   B = parked on a blocking command, x = inside MULTI, d = a
+   watched key changed, N = none of those), the one database,
+   the MULTI queue length (-1 outside MULTI), buffered input and
+   output bytes, epoll interest as events, the last command, the
+   one user, RESP2, and the CLIENT SETINFO labels. Fields Redis
+   reports that cinder does not track (argv-mem, tot-mem, the
+   pub/sub counters, ...) are omitted rather than invented.
+   No trailing newline; CLIENT LIST adds one per line. */
+static void client_info_line(Client *cl, Dbuf *out) {
+    char addr[80] = "?", laddr[80] = "?";
+    struct sockaddr_in peer;
+    socklen_t plen = sizeof(peer);
+    char ip[64];
+    if (getpeername(cl->fd, (struct sockaddr *)&peer, &plen) == 0 &&
+        inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip)))
+        snprintf(addr, sizeof(addr), "%s:%d", ip, ntohs(peer.sin_port));
+    plen = sizeof(peer);
+    if (getsockname(cl->fd, (struct sockaddr *)&peer, &plen) == 0 &&
+        inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip)))
+        snprintf(laddr, sizeof(laddr), "%s:%d", ip, ntohs(peer.sin_port));
+    char flags[8];
+    size_t fi = 0;
+    if (cl->is_repl_link) flags[fi++] = 'M';
+    if (cl->is_replica) flags[fi++] = 'S';
+    if (cl->xread_block || cl->xreadgroup_block || cl->mpop_block)
+        flags[fi++] = 'B';
+    if (cl->in_multi) flags[fi++] = 'x';
+    if (watch_dirty(cl)) flags[fi++] = 'd';
+    if (fi == 0) flags[fi++] = 'N';
+    flags[fi] = '\0';
+    char events[4];
+    size_t ei = 0;
+    if (cl->epoll_events & EPOLLIN) events[ei++] = 'r';
+    if ((cl->epoll_events & EPOLLOUT) || cl->out.len > 0)
+        events[ei++] = 'w';
+    if (ei == 0) events[ei++] = '-';
+    events[ei] = '\0';
+    long long now = now_ms();
+    long long age = (now - cl->connected_ms) / 1000;
+    long long idle = (now - cl->last_cmd_ms) / 1000;
+    if (age < 0) age = 0;
+    if (idle < 0) idle = 0;
+    dbuf_putf(out,
+              "id=%llu addr=%s laddr=%s fd=%d name=%s age=%lld "
+              "idle=%lld flags=%s db=0 multi=%lld qbuf=%zu obl=%zu "
+              "events=%s cmd=%s user=default resp=2 lib-name=%s "
+              "lib-ver=%s",
+              cl->gen, addr, laddr, cl->fd,
+              cl->name ? cl->name : "", age, idle, flags,
+              cl->in_multi ? (long long)cl->queue_len : -1,
+              cl->inlen, cl->out.len, events,
+              cl->last_cmd[0] ? cl->last_cmd : "NULL",
+              cl->lib_name ? cl->lib_name : "",
+              cl->lib_ver ? cl->lib_ver : "");
+}
+
+/* CLIENT ID|INFO|LIST|SETNAME|GETNAME|SETINFO|HELP, as in Redis:
+   inspect and label connections. Per-client state, so it is handled
+   here rather than in dispatch, queues inside MULTI and runs at
+   EXEC, and is never AOF-logged or replicated. CLIENT LIST takes
+   Redis's [TYPE normal|master|replica|pubsub] and [ID id ...]
+   filters (both may appear; pubsub matches nothing, cinder has no
+   pub/sub). KILL, PAUSE/UNPAUSE, TRACKING and friends are not
+   implemented yet and answer the unknown-subcommand error, which
+   CLIENT HELP states rather than hiding. */
+static void handle_client(Client *c, char **argv, int argc, Dbuf *reply) {
+    if (argc < 2) {
+        dbuf_error(reply, "wrong number of arguments for 'client' command");
+        return;
+    }
+    const char *sub = argv[1];
+    if (strcasecmp(sub, "HELP") == 0 && argc == 2) {
+        static const char *help[] = {
+            "CLIENT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+            "ID",
+            "    Return the ID of the current connection.",
+            "INFO",
+            "    Return information about the current connection.",
+            "LIST [TYPE <normal|master|replica|pubsub>] [ID <id> [<id> ...]]",
+            "    Return information about connections, one per line.",
+            "SETNAME <name>",
+            "    Set the name of the current connection (empty clears it).",
+            "GETNAME",
+            "    Return the name of the current connection, or nil.",
+            "SETINFO <lib-name|lib-ver> <value>",
+            "    Set a client library attribute of the current connection.",
+            "HELP",
+            "    Return this help.",
+            "KILL, PAUSE, UNPAUSE, TRACKING and the other Redis CLIENT",
+            "    subcommands are not implemented yet.",
+        };
+        dbuf_array_header(reply, (long long)(sizeof(help) / sizeof(help[0])));
+        for (size_t i = 0; i < sizeof(help) / sizeof(help[0]); i++)
+            dbuf_bulk(reply, help[i], strlen(help[i]));
+        return;
+    }
+    if (strcasecmp(sub, "ID") == 0 && argc == 2) {
+        dbuf_int(reply, (long long)c->gen);
+        return;
+    }
+    if (strcasecmp(sub, "GETNAME") == 0 && argc == 2) {
+        if (c->name) dbuf_bulk(reply, c->name, strlen(c->name));
+        else dbuf_null(reply);
+        return;
+    }
+    if (strcasecmp(sub, "SETNAME") == 0 && argc == 3) {
+        if (!client_label_valid(argv[2])) {
+            dbuf_error(reply, "Client names cannot contain spaces, "
+                              "newlines or special characters.");
+            return;
+        }
+        if (client_set_label(&c->name, argv[2]) < 0) {
+            dbuf_error(reply, "ERR out of memory");
+            return;
+        }
+        dbuf_simple(reply, "OK");
+        return;
+    }
+    if (strcasecmp(sub, "SETINFO") == 0 && argc == 4) {
+        char **dst;
+        if (strcasecmp(argv[2], "lib-name") == 0) dst = &c->lib_name;
+        else if (strcasecmp(argv[2], "lib-ver") == 0) dst = &c->lib_ver;
+        else {
+            /* Echo the attribute only when it is safe to put on an
+               error line; a label with spaces/newlines would break
+               the RESP framing of the reply itself. */
+            if (client_label_valid(argv[2]) && strlen(argv[2]) < 64)
+                dbuf_putf(reply, "-ERR Unrecognized CLIENT SETINFO "
+                                 "attribute '%s'\r\n", argv[2]);
+            else
+                dbuf_error(reply, "Unrecognized CLIENT SETINFO attribute");
+            return;
+        }
+        if (!client_label_valid(argv[3])) {
+            dbuf_error(reply, "lib-name/lib-ver cannot contain spaces, "
+                              "newlines or special characters.");
+            return;
+        }
+        if (client_set_label(dst, argv[3]) < 0) {
+            dbuf_error(reply, "ERR out of memory");
+            return;
+        }
+        dbuf_simple(reply, "OK");
+        return;
+    }
+    if (strcasecmp(sub, "INFO") == 0 && argc == 2) {
+        Dbuf line = {0};
+        client_info_line(c, &line);
+        dbuf_bulk(reply, line.data ? line.data : "", line.len);
+        free(line.data);
+        return;
+    }
+    if (strcasecmp(sub, "LIST") == 0) {
+        /* TYPE filter: 0 = all, 1 = normal, 2 = master (our link
+           to a primary), 3 = replica, 4 = pubsub (none exist). */
+        int type = 0;
+        long long *ids = NULL;
+        size_t nids = 0;
+        const char *err = NULL;
+        for (int i = 2; i < argc && !err; i++) {
+            if (strcasecmp(argv[i], "TYPE") == 0) {
+                if (i + 1 >= argc) { err = "syntax error"; break; }
+                const char *t = argv[++i];
+                if (strcasecmp(t, "normal") == 0) type = 1;
+                else if (strcasecmp(t, "master") == 0) type = 2;
+                else if (strcasecmp(t, "replica") == 0) type = 3;
+                else if (strcasecmp(t, "pubsub") == 0) type = 4;
+                else if (client_label_valid(t) && strlen(t) < 64) {
+                    dbuf_putf(reply, "-ERR Unknown client type '%s'\r\n", t);
+                    free(ids);
+                    return;
+                } else err = "syntax error";
+            } else if (strcasecmp(argv[i], "ID") == 0) {
+                if (i + 1 >= argc) { err = "syntax error"; break; }
+                /* IDs run until the next TYPE/ID keyword or the end. */
+                while (i + 1 < argc &&
+                       strcasecmp(argv[i + 1], "TYPE") != 0 &&
+                       strcasecmp(argv[i + 1], "ID") != 0) {
+                    long long id;
+                    if (!parse_ll(argv[i + 1], &id)) {
+                        err = "Client ID must be a number";
+                        break;
+                    }
+                    long long *nids_buf = realloc(
+                        ids, (nids + 1) * sizeof(long long));
+                    if (!nids_buf) { err = "ERR out of memory"; break; }
+                    ids = nids_buf;
+                    ids[nids++] = id;
+                    i++;
+                }
+            } else err = "syntax error";
+        }
+        if (err) {
+            free(ids);
+            dbuf_error(reply, err);
+            return;
+        }
+        Dbuf lines = {0};
+        for (size_t i = 0; i < g_nclients; i++) {
+            Client *cl = &g_clients[i];
+            int cl_type = cl->is_repl_link ? 2 : cl->is_replica ? 3 : 1;
+            if (type && type != cl_type) continue;
+            if (nids) {
+                size_t k;
+                for (k = 0; k < nids; k++)
+                    if (ids[k] == (long long)cl->gen) break;
+                if (k == nids) continue;
+            }
+            client_info_line(cl, &lines);
+            dbuf_put(&lines, "\n", 1);
+        }
+        free(ids);
+        dbuf_bulk(reply, lines.data ? lines.data : "", lines.len);
+        free(lines.data);
+        return;
+    }
+    dbuf_error(reply, "Unknown subcommand or wrong number of arguments "
+                      "for 'CLIENT'. Try CLIENT HELP.");
 }
 
 /* Execute a queued MULTI/EXEC transaction: run every queued command
@@ -9749,17 +10032,22 @@ static void handle_exec(Client *c, int *shutdown_out) {
             continue;
         }
         if (strcasecmp(q->argv[0], "AUTH") == 0 ||
-            strcasecmp(q->argv[0], "HELLO") == 0) {
-            /* AUTH/HELLO queue inside MULTI too and run at EXEC, as
-               in Redis: they are per-client state dispatch cannot
-               touch, so they run here and are never AOF-logged. A
-               queued AUTH therefore authenticates only from EXEC
-               on, and a wrong one is an error element in the array
-               while the rest of the queue still runs. */
+            strcasecmp(q->argv[0], "HELLO") == 0 ||
+            strcasecmp(q->argv[0], "CLIENT") == 0) {
+            /* AUTH/HELLO/CLIENT queue inside MULTI too and run at
+               EXEC, as in Redis: they are per-client state dispatch
+               cannot touch, so they run here and are never
+               AOF-logged. A queued AUTH therefore authenticates only
+               from EXEC on, a queued CLIENT SETNAME names the
+               connection only from EXEC on, and a wrong one is an
+               error element in the array while the rest of the
+               queue still runs. */
             if (strcasecmp(q->argv[0], "AUTH") == 0)
                 handle_auth(c, q->argv, q->argc, &sub);
-            else
+            else if (strcasecmp(q->argv[0], "HELLO") == 0)
                 handle_hello(c, q->argv, q->argc, &sub);
+            else
+                handle_client(c, q->argv, q->argc, &sub);
             dbuf_put(&reply, sub.data, sub.len);
             free(sub.data);
             continue;
@@ -10534,6 +10822,24 @@ int main(int argc, char **argv) {
                         break;
                     }
                     g_commands_processed++;
+                    /* CLIENT INFO's idle/cmd: stamp every command
+                       this connection sends (the replication link's
+                       streamed commands included), with the name
+                       lowercased and sanitized so a crafted command
+                       name cannot break the INFO line's fields. */
+                    c->last_cmd_ms = now_ms();
+                    {
+                        size_t li = 0;
+                        for (const char *p = cargv[0]; *p &&
+                             li < sizeof(c->last_cmd) - 1; p++, li++) {
+                            unsigned char ch =
+                                (unsigned char)tolower((unsigned char)*p);
+                            c->last_cmd[li] =
+                                (isalnum(ch) || ch == '_' || ch == '-')
+                                    ? (char)ch : '_';
+                        }
+                        c->last_cmd[li] = '\0';
+                    }
                     const char *raw = c->inbuf + off;
                     size_t rawlen = consumed;
                     if (c->is_repl_link) {
@@ -10669,9 +10975,9 @@ int main(int argc, char **argv) {
                            they are per-client state, not store
                            operations, and they are never AOF-logged or
                            replicated — only the commands EXEC runs are.
-                           AUTH/HELLO are the same kind of per-client
-                           state; inside MULTI they queued above and
-                           run at EXEC. */
+                           AUTH/HELLO/CLIENT are the same kind of
+                           per-client state; inside MULTI they queued
+                           above and run at EXEC. */
                         if (strcasecmp(cargv[0], "AUTH") == 0) {
                             Dbuf reply = {0};
                             handle_auth(c, cargv, cargc, &reply);
@@ -10680,6 +10986,16 @@ int main(int argc, char **argv) {
                         } else if (strcasecmp(cargv[0], "HELLO") == 0) {
                             Dbuf reply = {0};
                             handle_hello(c, cargv, cargc, &reply);
+                            client_reply(c, &reply, 0);
+                            free(reply.data);
+                        } else if (strcasecmp(cargv[0], "CLIENT") == 0) {
+                            /* Per-client state like AUTH/HELLO;
+                               inside MULTI it queued above and runs
+                               at EXEC. The NOAUTH gate above already
+                               refused it on an unauthenticated
+                               connection, as in Redis. */
+                            Dbuf reply = {0};
+                            handle_client(c, cargv, cargc, &reply);
                             client_reply(c, &reply, 0);
                             free(reply.data);
                         } else if (strcasecmp(cargv[0], "MULTI") == 0) {
@@ -10762,12 +11078,14 @@ int main(int argc, char **argv) {
                                state drops back to the connect state
                                (unauthenticated under --requirepass),
                                which is what makes RESET safe for a
-                               pooled connection handed back. Redis
-                               also drops the selected database,
-                               client tracking, and the RESP protocol
-                               version; cinder has one database, no
-                               tracking, and RESP2 only, so there is
-                               nothing else to drop. It runs at once even inside
+                               pooled connection handed back. The
+                               CLIENT SETNAME/SETINFO labels drop too,
+                               as in Redis. Redis also drops the
+                               selected database, client tracking, and
+                               the RESP protocol version; cinder has
+                               one database, no tracking, and RESP2
+                               only, so there is nothing else to drop.
+                               It runs at once even inside
                                MULTI (see the queue exemption above)
                                and is never AOF-logged or replicated:
                                it is per-client state, not a store
@@ -10782,6 +11100,12 @@ int main(int argc, char **argv) {
                                 watch_clear(c);
                                 c->in_multi = 0;
                                 c->authenticated = g_requirepass == NULL;
+                                free(c->name);
+                                c->name = NULL;
+                                free(c->lib_name);
+                                c->lib_name = NULL;
+                                free(c->lib_ver);
+                                c->lib_ver = NULL;
                                 dbuf_simple(&reply, "RESET");
                             }
                             client_reply(c, &reply, 0);
@@ -10924,6 +11248,9 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < g_nclients; i++) {
         close(g_clients[i].fd);
         free(g_clients[i].out.data);
+        free(g_clients[i].name);
+        free(g_clients[i].lib_name);
+        free(g_clients[i].lib_ver);
     }
     free(g_clients);
     free(g_backlog);

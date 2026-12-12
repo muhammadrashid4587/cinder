@@ -1056,6 +1056,133 @@ def main():
             c2.close()
         check("DEL reset:other", c.cmd("DEL", "reset:other"), 1)
         check("DBSIZE after SELECT/RESET", c.cmd("DBSIZE"), 0)
+        # CLIENT: id/name/lib-info labels and the connection table,
+        # as in Redis. HELLO SETNAME lands in the same name (proved
+        # in the AUTH section below); RESET drops the labels.
+        def client_fields(line):
+            return dict(tok.split("=", 1) for tok in line.split())
+        cid = c.cmd("CLIENT", "ID")
+        check("CLIENT ID positive int", isinstance(cid, int) and cid > 0,
+              True)
+        check("CLIENT GETNAME unnamed", c.cmd("CLIENT", "GETNAME"), None)
+        check("CLIENT SETNAME", c.cmd("CLIENT", "SETNAME", "worker-1"),
+              "OK")
+        check("CLIENT GETNAME", c.cmd("client", "getname"), "worker-1")
+        check("CLIENT SETNAME bad name",
+              c.cmd("CLIENT", "SETNAME", "bad name"),
+              ("error", "ERR Client names cannot contain spaces, "
+                        "newlines or special characters."))
+        check("CLIENT GETNAME after bad SETNAME",
+              c.cmd("CLIENT", "GETNAME"), "worker-1")
+        check("CLIENT SETNAME empty clears",
+              c.cmd("CLIENT", "SETNAME", ""), "OK")
+        check("CLIENT GETNAME cleared", c.cmd("CLIENT", "GETNAME"), None)
+        check("CLIENT SETNAME again",
+              c.cmd("CLIENT", "SETNAME", "worker-1"), "OK")
+        check("CLIENT SETINFO lib-name",
+              c.cmd("CLIENT", "SETINFO", "lib-name", "testlib"), "OK")
+        check("CLIENT SETINFO lib-ver",
+              c.cmd("CLIENT", "SETINFO", "lib-ver", "1.2.3"), "OK")
+        check("CLIENT SETINFO unknown attr",
+              c.cmd("CLIENT", "SETINFO", "lib-foo", "x"),
+              ("error", "ERR Unrecognized CLIENT SETINFO attribute "
+                        "'lib-foo'"))
+        check("CLIENT SETINFO bad value",
+              c.cmd("CLIENT", "SETINFO", "lib-name", "bad value"),
+              ("error", "ERR lib-name/lib-ver cannot contain spaces, "
+                        "newlines or special characters."))
+        cinfo = client_fields(c.cmd("CLIENT", "INFO"))
+        check("CLIENT INFO id", cinfo.get("id"), str(cid))
+        check("CLIENT INFO name", cinfo.get("name"), "worker-1")
+        check("CLIENT INFO lib-name", cinfo.get("lib-name"), "testlib")
+        check("CLIENT INFO lib-ver", cinfo.get("lib-ver"), "1.2.3")
+        check("CLIENT INFO db", cinfo.get("db"), "0")
+        check("CLIENT INFO flags", cinfo.get("flags"), "N")
+        check("CLIENT INFO multi", cinfo.get("multi"), "-1")
+        check("CLIENT INFO cmd", cinfo.get("cmd"), "client")
+        check("CLIENT INFO user", cinfo.get("user"), "default")
+        check("CLIENT INFO resp", cinfo.get("resp"), "2")
+        check("CLIENT INFO addr",
+              cinfo.get("addr", "").startswith("127.0.0.1:"), True)
+        check("CLIENT INFO age/idle numeric",
+              cinfo.get("age", "").isdigit()
+              and cinfo.get("idle", "").isdigit(), True)
+        clist = c.cmd("CLIENT", "LIST")
+        check("CLIENT LIST has self",
+              f"id={cid} " in clist and "name=worker-1" in clist, True)
+        check("CLIENT LIST TYPE normal has self",
+              f"id={cid} " in c.cmd("CLIENT", "LIST", "TYPE", "normal"),
+              True)
+        check("CLIENT LIST TYPE replica lacks self",
+              f"id={cid} " in c.cmd("CLIENT", "LIST", "TYPE", "replica"),
+              False)
+        check("CLIENT LIST TYPE pubsub empty",
+              c.cmd("CLIENT", "LIST", "TYPE", "pubsub"), "")
+        by_id = c.cmd("CLIENT", "LIST", "ID", str(cid))
+        check("CLIENT LIST ID self one line",
+              by_id.count("\n"), 1)
+        check("CLIENT LIST ID self fields",
+              client_fields(by_id).get("name"), "worker-1")
+        check("CLIENT LIST ID unknown empty",
+              c.cmd("CLIENT", "LIST", "ID", "999999999"), "")
+        check("CLIENT LIST TYPE bogus",
+              c.cmd("CLIENT", "LIST", "TYPE", "bogus"),
+              ("error", "ERR Unknown client type 'bogus'"))
+        check("CLIENT LIST ID not a number",
+              c.cmd("CLIENT", "LIST", "ID", "x"),
+              ("error", "ERR Client ID must be a number"))
+        check("CLIENT LIST syntax",
+              c.cmd("CLIENT", "LIST", "FOO"),
+              ("error", "ERR syntax error"))
+        check("CLIENT no subcommand", c.cmd("CLIENT"),
+              ("error", "ERR wrong number of arguments for 'client' "
+                        "command"))
+        unknown_client = ("error", "ERR Unknown subcommand or wrong "
+                                   "number of arguments for 'CLIENT'. "
+                                   "Try CLIENT HELP.")
+        check("CLIENT unknown subcommand", c.cmd("CLIENT", "KILL"),
+              unknown_client)
+        check("CLIENT ID extra arg", c.cmd("CLIENT", "ID", "x"),
+              unknown_client)
+        chelp = c.cmd("CLIENT", "HELP")
+        check("CLIENT HELP lists ID",
+              any(line.startswith("ID") for line in chelp), True)
+        check("COMMAND lists CLIENT", "CLIENT" in c.cmd("COMMAND"), True)
+        # A second connection has its own id and name; LIST sees both.
+        c2 = Client(PORT)
+        try:
+            cid2 = c2.cmd("CLIENT", "ID")
+            check("CLIENT ID distinct", cid2 != cid, True)
+            check("CLIENT SETNAME other",
+                  c2.cmd("CLIENT", "SETNAME", "other-2"), "OK")
+            both = c.cmd("CLIENT", "LIST", "ID", str(cid), str(cid2))
+            check("CLIENT LIST ID both lines", both.count("\n"), 2)
+            check("CLIENT LIST ID both names",
+                  "name=worker-1" in both and "name=other-2" in both,
+                  True)
+        finally:
+            c2.close()
+        # Inside MULTI, CLIENT queues and runs at EXEC: the SETNAME
+        # lands only when the transaction runs.
+        check("MULTI client", c.cmd("MULTI"), "OK")
+        check("MULTI CLIENT SETNAME queued",
+              c.cmd("CLIENT", "SETNAME", "queued-name"), "QUEUED")
+        check("MULTI CLIENT GETNAME queued",
+              c.cmd("CLIENT", "GETNAME"), "QUEUED")
+        check("MULTI CLIENT ID queued", c.cmd("CLIENT", "ID"), "QUEUED")
+        check("EXEC client", c.cmd("EXEC"),
+              ["OK", "queued-name", cid])
+        check("CLIENT GETNAME after EXEC", c.cmd("CLIENT", "GETNAME"),
+              "queued-name")
+        # RESET drops the name and lib labels with the rest of the
+        # connection state.
+        check("RESET clears client labels", c.cmd("RESET"), "RESET")
+        check("CLIENT GETNAME after RESET", c.cmd("CLIENT", "GETNAME"),
+              None)
+        rinfo = client_fields(c.cmd("CLIENT", "INFO"))
+        check("CLIENT INFO lib-name after RESET",
+              rinfo.get("lib-name"), "")
+        check("CLIENT INFO lib-ver after RESET", rinfo.get("lib-ver"), "")
         # SORT: numeric ascending by default over lists, sets, and
         # sorted sets (by member, not score); ALPHA is bytewise,
         # DESC reverses, LIMIT slices the ordered result, and
@@ -7494,7 +7621,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.132.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.133.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -8061,6 +8188,7 @@ def main():
         check("auth MULTI gated", a.cmd("MULTI"), noauth)
         check("auth COMMAND gated", a.cmd("COMMAND"), noauth)
         check("auth INFO gated", a.cmd("INFO"), noauth)
+        check("auth CLIENT gated", a.cmd("CLIENT", "ID"), noauth)
         check("auth PSYNC gated", a.cmd("PSYNC", "?", "-1"), noauth)
         check("auth HELLO bare gated", a.cmd("HELLO"), noauth)
         check("auth HELLO 3 NOPROTO", a.cmd("HELLO", "3"),
@@ -8104,6 +8232,18 @@ def main():
         check("auth HELLO role", fields.get("role"), "master")
         check("auth HELLO modules", fields.get("modules"), [])
         check("auth PING after HELLO AUTH", a2.cmd("PING"), "PONG")
+        # HELLO SETNAME stored the name CLIENT reads back, and the
+        # HELLO id is the CLIENT ID.
+        check("auth HELLO SETNAME stored",
+              a2.cmd("CLIENT", "GETNAME"), "tester")
+        check("auth HELLO id is CLIENT ID",
+              a2.cmd("CLIENT", "ID"), fields.get("id"))
+        check("auth HELLO bad SETNAME",
+              a2.cmd("HELLO", "2", "SETNAME", "bad name"),
+              ("error", "ERR Client names cannot contain spaces, "
+                        "newlines or special characters."))
+        check("auth GETNAME after bad HELLO SETNAME",
+              a2.cmd("CLIENT", "GETNAME"), "tester")
         a2.close()
         # QUIT is allowed unauthenticated.
         aq = Client(7785)
