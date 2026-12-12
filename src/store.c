@@ -2,6 +2,7 @@
 #include "store.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -340,6 +341,9 @@ typedef struct zslNode {
     char *member; /* owned by the node */
     double score;
     struct zslNode *backward;
+    int nlevel; /* levels allocated in level[] below, kept so
+                   MEMORY USAGE can account the node's real size
+                   instead of guessing its random height */
     zslLevel level[]; /* sized to the node's level */
 } zslNode;
 
@@ -387,6 +391,7 @@ static zslNode *zsl_create_node(int level, double score,
     }
     n->score = score;
     n->backward = NULL;
+    n->nlevel = level;
     return n;
 }
 
@@ -2541,6 +2546,109 @@ int store_type(Store *s, const char *key) {
 
 const Entry *store_entry(Store *s, const char *key) {
     return store_find(s, key, NULL);
+}
+
+/* Bytes of one owned NUL-terminated string allocation. */
+static unsigned long long mem_str(const char *str) {
+    return str ? (unsigned long long)strlen(str) + 1 : 0;
+}
+
+/* MEMORY USAGE's accounting: the requested bytes of every
+   allocation the key owns — the entry and its key string, the
+   value's container struct and its capacity arrays (spare
+   capacity included, it is allocated whether used or not), the
+   index dicts set/hash/zset values carry (bucket arrays plus one
+   entry per member/field, whose key strings are borrowed from
+   the arrays and counted there, not twice), each skip-list node
+   at its real allocated height, and a stream's entries, groups,
+   consumers and pending list. What it does not count, stated in
+   the README: allocator rounding/fragmentation (cinder uses libc
+   malloc and tracks no per-allocation overhead), the shared
+   keyspace bucket array, and tombstones — none of those belong
+   to this key. Like store_entry it stamps no access, so asking
+   does not make a cold key look hot or reset OBJECT IDLETIME.
+   Returns -1 when the key is missing or expired. */
+long long store_memory_usage(Store *s, const char *key) {
+    Entry *e = store_find(s, key, NULL);
+    if (!e) return -1;
+    unsigned long long n = sizeof(Entry) + mem_str(e->key);
+    switch (e->type) {
+    case ENTRY_STRING:
+        n += (unsigned long long)e->value_len + 1;
+        break;
+    case ENTRY_LIST: {
+        List *l = e->list;
+        n += sizeof(List) + (unsigned long long)l->cap * sizeof(char *);
+        for (size_t i = 0; i < l->len; i++)
+            n += mem_str(l->items[(l->head + i) % l->cap]);
+        break;
+    }
+    case ENTRY_SET: {
+        Set *set = e->set;
+        n += sizeof(Set) + (unsigned long long)set->cap * sizeof(char *);
+        for (size_t i = 0; i < set->len; i++) n += mem_str(set->members[i]);
+        if (set->dict)
+            n += sizeof(sdict) +
+                 (unsigned long long)set->dict->cap * sizeof(sdictEntry *) +
+                 (unsigned long long)set->dict->count * sizeof(sdictEntry);
+        break;
+    }
+    case ENTRY_HASH: {
+        Hash *h = e->hash;
+        n += sizeof(Hash) +
+             (unsigned long long)h->cap * (2 * sizeof(char *) +
+                                           sizeof(long long));
+        for (size_t i = 0; i < h->len; i++)
+            n += mem_str(h->fields[i]) + mem_str(h->values[i]);
+        if (h->dict)
+            n += sizeof(hdict) +
+                 (unsigned long long)h->dict->cap * sizeof(hdictEntry *) +
+                 (unsigned long long)h->dict->count * sizeof(hdictEntry);
+        break;
+    }
+    case ENTRY_ZSET: {
+        ZSet *z = e->zset;
+        n += sizeof(ZSet);
+        if (z->sl) {
+            n += sizeof(zsl);
+            for (zslNode *node = z->sl->header; node;
+                 node = node->level[0].forward)
+                n += sizeof(zslNode) +
+                     (unsigned long long)node->nlevel * sizeof(zslLevel) +
+                     mem_str(node->member);
+        }
+        if (z->dict)
+            n += sizeof(zdict) +
+                 (unsigned long long)z->dict->cap * sizeof(zdictEntry *) +
+                 (unsigned long long)z->dict->count * sizeof(zdictEntry);
+        break;
+    }
+    case ENTRY_STREAM: {
+        Stream *st = e->stream;
+        n += sizeof(Stream) +
+             (unsigned long long)st->cap * sizeof(StreamEntry);
+        for (size_t i = 0; i < st->len; i++) {
+            StreamEntry *en = &st->entries[i];
+            n += (unsigned long long)en->cap * 2 * sizeof(char *);
+            for (size_t j = 0; j < en->nfields; j++)
+                n += mem_str(en->fields[j]) + mem_str(en->values[j]);
+        }
+        n += (unsigned long long)st->cap_groups * sizeof(StreamGroup);
+        for (size_t i = 0; i < st->ngroups; i++) {
+            StreamGroup *g = &st->groups[i];
+            n += mem_str(g->name) +
+                 (unsigned long long)g->cap_consumers *
+                     sizeof(StreamConsumer) +
+                 (unsigned long long)g->cap_pel * sizeof(StreamPending);
+            for (size_t j = 0; j < g->nconsumers; j++)
+                n += mem_str(g->consumers[j].name);
+            for (size_t j = 0; j < g->npel; j++)
+                n += mem_str(g->pel[j].consumer);
+        }
+        break;
+    }
+    }
+    return n > (unsigned long long)LLONG_MAX ? LLONG_MAX : (long long)n;
 }
 
 /* Push onto an existing list, or create the list when the key is missing. */

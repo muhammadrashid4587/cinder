@@ -443,6 +443,117 @@ def main():
         cw.close()
         check("OBJECT cleanup", c.cmd("DEL", "ostr", "olist", "oset", "ohash",
                                        "ozset", "ostream", "oidle", "owkey"), 8)
+        # MEMORY USAGE: exact requested bytes of the allocations a
+        # key owns, per type; nil when missing; SAMPLES accepted
+        # but the walk is exact, so every count answers the same.
+        check("MEMORY USAGE missing", c.cmd("MEMORY", "USAGE", "mnope"), None)
+        check("MEMORY USAGE missing SAMPLES",
+              c.cmd("MEMORY", "USAGE", "mnope", "SAMPLES", "0"), None)
+        check("SET mstr", c.cmd("SET", "mstr", "v" * 10), "OK")
+        mstr_usage = c.cmd("MEMORY", "USAGE", "mstr")
+        check("MEMORY USAGE string positive", mstr_usage > 10, True)
+        check("MEMORY USAGE SAMPLES 0 same",
+              c.cmd("MEMORY", "USAGE", "mstr", "SAMPLES", "0"), mstr_usage)
+        check("MEMORY USAGE SAMPLES 5 same",
+              c.cmd("MEMORY", "USAGE", "mstr", "samples", "5"), mstr_usage)
+        # Growing the value by exactly 100 bytes grows usage by
+        # exactly 100: same entry, same key, longer allocation.
+        check("SET mstr longer", c.cmd("SET", "mstr", "v" * 110), "OK")
+        check("MEMORY USAGE string delta",
+              c.cmd("MEMORY", "USAGE", "mstr") - mstr_usage, 100)
+        check("RPUSH mlist", c.cmd("RPUSH", "mlist", "a"), 1)
+        mlist_usage = c.cmd("MEMORY", "USAGE", "mlist")
+        check("RPUSH mlist more",
+              c.cmd("RPUSH", "mlist", *["x" * 50] * 20), 21)
+        check("MEMORY USAGE list grows",
+              c.cmd("MEMORY", "USAGE", "mlist") > mlist_usage + 1000, True)
+        check("SADD mset", c.cmd("SADD", "mset", "m"), 1)
+        mset_usage = c.cmd("MEMORY", "USAGE", "mset")
+        check("SADD mset more",
+              c.cmd("SADD", "mset", *[f"member-{i}" for i in range(50)]), 50)
+        check("MEMORY USAGE set grows",
+              c.cmd("MEMORY", "USAGE", "mset") > mset_usage, True)
+        check("HSET mhash", c.cmd("HSET", "mhash", "f", "v"), 1)
+        mhash_usage = c.cmd("MEMORY", "USAGE", "mhash")
+        check("HSET mhash more",
+              c.cmd("HSET", "mhash",
+                    *[x for i in range(50) for x in (f"f{i}", "v" * 20)]), 50)
+        check("MEMORY USAGE hash grows",
+              c.cmd("MEMORY", "USAGE", "mhash") > mhash_usage + 1000, True)
+        check("ZADD mzset", c.cmd("ZADD", "mzset", "1", "m"), 1)
+        mzset_usage = c.cmd("MEMORY", "USAGE", "mzset")
+        check("ZADD mzset more",
+              c.cmd("ZADD", "mzset",
+                    *[x for i in range(50) for x in (str(i), f"m{i}")]), 50)
+        check("MEMORY USAGE zset grows",
+              c.cmd("MEMORY", "USAGE", "mzset") > mzset_usage, True)
+        check("XADD mstream", c.cmd("XADD", "mstream", "1000-1", "f", "v"),
+              "1000-1")
+        mstream_usage = c.cmd("MEMORY", "USAGE", "mstream")
+        check("XADD mstream more",
+              c.cmd("XADD", "mstream", "1000-2", "f", "v" * 200), "1000-2")
+        check("MEMORY USAGE stream grows",
+              c.cmd("MEMORY", "USAGE", "mstream") > mstream_usage + 200, True)
+        mstream_usage = c.cmd("MEMORY", "USAGE", "mstream")
+        check("XGROUP CREATE mstream",
+              c.cmd("XGROUP", "CREATE", "mstream", "mg", "0"), "OK")
+        check("XGROUP CREATECONSUMER mstream",
+              c.cmd("XGROUP", "CREATECONSUMER", "mstream", "mg", "mc"), 1)
+        check("MEMORY USAGE stream group counted",
+              c.cmd("MEMORY", "USAGE", "mstream") > mstream_usage, True)
+        # Errors and the unsupported subcommands are honest, not
+        # invented reports.
+        check("MEMORY no args", c.cmd("MEMORY"),
+              ("error", "ERR wrong number of arguments for 'memory' command"))
+        check("MEMORY USAGE no key", c.cmd("MEMORY", "USAGE"),
+              ("error", "ERR wrong number of arguments for 'memory|usage' command"))
+        check("MEMORY USAGE SAMPLES no count",
+              c.cmd("MEMORY", "USAGE", "mstr", "SAMPLES"),
+              ("error", "ERR wrong number of arguments for 'memory|usage' command"))
+        check("MEMORY USAGE bad option",
+              c.cmd("MEMORY", "USAGE", "mstr", "BOGUS", "1"),
+              ("error", "ERR syntax error"))
+        check("MEMORY USAGE SAMPLES not a number",
+              c.cmd("MEMORY", "USAGE", "mstr", "SAMPLES", "x"),
+              ("error", "ERR value is not an integer or out of range"))
+        check("MEMORY USAGE SAMPLES negative",
+              c.cmd("MEMORY", "USAGE", "mstr", "SAMPLES", "-1"),
+              ("error", "ERR syntax error"))
+        check("MEMORY USAGE extra arg",
+              c.cmd("MEMORY", "USAGE", "mstr", "SAMPLES", "1", "extra"),
+              ("error", "ERR wrong number of arguments for 'memory|usage' command"))
+        check("MEMORY bad subcommand", c.cmd("MEMORY", "BOGUS"),
+              ("error", "ERR Unknown subcommand or wrong number of arguments for 'memory'. Try MEMORY HELP."))
+        check("MEMORY STATS unsupported", c.cmd("MEMORY", "STATS"),
+              ("error", "ERR MEMORY STATS is not supported: cinder keeps no allocator statistics and has no allocator to purge"))
+        check("MEMORY PURGE unsupported", c.cmd("MEMORY", "PURGE"),
+              ("error", "ERR MEMORY PURGE is not supported: cinder keeps no allocator statistics and has no allocator to purge"))
+        check("MEMORY HELP",
+              c.cmd("MEMORY", "HELP")[0].startswith("MEMORY <subcommand>"), True)
+        check("COMMAND lists MEMORY", "MEMORY" in c.cmd("COMMAND"), True)
+        # A read like OBJECT: it does not invalidate a WATCH, it
+        # queues inside MULTI, and it answers during a WRITE pause.
+        check("WATCH mstr", c.cmd("WATCH", "mstr"), "OK")
+        check("MULTI mstr", c.cmd("MULTI"), "OK")
+        check("queued mstr", c.cmd("SET", "mstr", "q"), "QUEUED")
+        check("MEMORY USAGE queued", c.cmd("MEMORY", "USAGE", "mstr"), "QUEUED")
+        mw = Client(PORT)
+        check("MEMORY USAGE watched key",
+              mw.cmd("MEMORY", "USAGE", "mstr") > 0, True)
+        exec_reply = c.cmd("EXEC")
+        check("EXEC after MEMORY runs first", exec_reply[0], "OK")
+        check("EXEC MEMORY USAGE element", exec_reply[1] > 0, True)
+        mw.close()
+        check("CLIENT PAUSE write for MEMORY",
+              c.cmd("CLIENT", "PAUSE", "10000", "WRITE"), "OK")
+        pause_start = time.time()
+        check("MEMORY USAGE during WRITE pause",
+              c.cmd("MEMORY", "USAGE", "mstr") > 0, True)
+        check("MEMORY USAGE not held by WRITE pause",
+              time.time() - pause_start < 2, True)
+        check("CLIENT UNPAUSE after MEMORY", c.cmd("CLIENT", "UNPAUSE"), "OK")
+        check("MEMORY cleanup", c.cmd("DEL", "mstr", "mlist", "mset", "mhash",
+                                       "mzset", "mstream"), 6)
         check("KEYS *", sorted(c.cmd("KEYS", "*")), ["counter", "name", "temp"])
         check("KEYS c*", c.cmd("KEYS", "c*"), ["counter"])
         # SCAN: cursor-based iteration with MATCH and COUNT. The helper
@@ -8552,7 +8663,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.137.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.138.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

@@ -42,7 +42,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.137.0"
+#define CINDER_VERSION "0.138.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -2714,6 +2714,91 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             return dbuf_error(reply, "OBJECT FREQ is not supported: cinder evicts by LRU, not LFU, so it tracks no access frequency"), 0;
         }
         return dbuf_error(reply, "Unknown subcommand or wrong number of arguments for 'object'. Try OBJECT HELP."), 0;
+    }
+    if (strcasecmp(cmd, "MEMORY") == 0) {
+        /* MEMORY USAGE key [SAMPLES count], or MEMORY HELP: how
+           many bytes a key owns, as in Redis. The count is the
+           requested size of every allocation belonging to the key
+           (store_memory_usage walks the real structures: entry,
+           key, container and capacity arrays, the set/hash/zset
+           index dicts, skip-list nodes at their allocated height,
+           stream entries, groups, consumers and pending entries),
+           not a sampled guess. SAMPLES is accepted and validated
+           for client compatibility but changes nothing: Redis
+           samples nested elements to estimate large aggregates,
+           cinder's values are flat and the walk is exact, so every
+           count (0 = all, as in Redis) answers the same number.
+           Allocator rounding/fragmentation, the shared keyspace
+           bucket array and tombstones are not counted — libc
+           malloc tracks no per-allocation overhead to report, and
+           the shared structures belong to no one key. STATS,
+           DOCTOR, MALLOC-STATS and PURGE are honest errors, not
+           invented reports: cinder keeps no allocator statistics
+           and has no allocator to purge. A missing key answers
+           nil, as in Redis. A read like OBJECT: never AOF-logged
+           or replicated, stamps no access (asking must not reset
+           OBJECT IDLETIME or make a cold key look hot to the LRU),
+           and invalidates no WATCH. */
+        if (argc == 2 && strcasecmp(argv[1], "HELP") == 0) {
+            static const char *help[] = {
+                "MEMORY <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+                "USAGE <key> [SAMPLES <count>]",
+                "    Return the number of bytes the key's allocations own.",
+                "    SAMPLES is accepted for compatibility; the walk is exact,",
+                "    so every count answers the same number.",
+                "STATS",
+                "    Not supported: cinder keeps no allocator statistics.",
+                "DOCTOR",
+                "    Not supported: cinder keeps no allocator statistics.",
+                "MALLOC-STATS",
+                "    Not supported: cinder keeps no allocator statistics.",
+                "PURGE",
+                "    Not supported: cinder has no allocator to purge.",
+                "HELP",
+                "    Return this help.",
+            };
+            dbuf_array_header(reply, (long long)(sizeof(help) / sizeof(help[0])));
+            for (size_t i = 0; i < sizeof(help) / sizeof(help[0]); i++)
+                dbuf_bulk(reply, help[i], strlen(help[i]));
+            return 0;
+        }
+        if (argc >= 2 && strcasecmp(argv[1], "USAGE") == 0) {
+            if (argc != 3 && argc != 5)
+                return dbuf_error(reply, "wrong number of arguments for 'memory|usage' command"), 0;
+            if (argc == 5) {
+                if (strcasecmp(argv[3], "SAMPLES") != 0)
+                    return dbuf_error(reply, "syntax error"), 0;
+                long long samples;
+                if (!parse_ll(argv[4], &samples))
+                    return dbuf_error(reply, "value is not an integer or out of range"), 0;
+                if (samples < 0)
+                    return dbuf_error(reply, "syntax error"), 0;
+            }
+            long long usage = store_memory_usage(g_store, argv[2]);
+            if (usage < 0) return dbuf_null(reply), 0;
+            dbuf_int(reply, usage);
+            return 0;
+        }
+        if (argc == 2 &&
+            (strcasecmp(argv[1], "STATS") == 0 ||
+             strcasecmp(argv[1], "DOCTOR") == 0 ||
+             strcasecmp(argv[1], "MALLOC-STATS") == 0 ||
+             strcasecmp(argv[1], "PURGE") == 0)) {
+            char msg[128];
+            char sub[32];
+            size_t li = 0;
+            for (const char *p = argv[1]; *p && li < sizeof(sub) - 1; p++)
+                sub[li++] = (char)toupper((unsigned char)*p);
+            sub[li] = '\0';
+            snprintf(msg, sizeof(msg),
+                     "MEMORY %s is not supported: cinder keeps no "
+                     "allocator statistics and has no allocator to purge",
+                     sub);
+            return dbuf_error(reply, msg), 0;
+        }
+        if (argc < 2)
+            return dbuf_error(reply, "wrong number of arguments for 'memory' command"), 0;
+        return dbuf_error(reply, "Unknown subcommand or wrong number of arguments for 'memory'. Try MEMORY HELP."), 0;
     }
     if (strcasecmp(cmd, "EXPIRE") == 0 || strcasecmp(cmd, "PEXPIRE") == 0 ||
         strcasecmp(cmd, "EXPIREAT") == 0 || strcasecmp(cmd, "PEXPIREAT") == 0) {
@@ -8333,7 +8418,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "MSET", "MGET", "GETDEL", "GETEX",
             "SETNX", "SETEX", "GETSET", "APPEND", "STRLEN",
             "GETRANGE", "SETRANGE", "SETBIT", "GETBIT", "BITCOUNT", "BITOP", "BITFIELD",
-            "DEL", "EXISTS", "TYPE", "RENAME", "RENAMENX", "COPY", "DUMP", "RESTORE", "MIGRATE", "UNLINK", "OBJECT", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "PERSIST", "INCR", "DECR",
+            "DEL", "EXISTS", "TYPE", "RENAME", "RENAMENX", "COPY", "DUMP", "RESTORE", "MIGRATE", "UNLINK", "OBJECT", "MEMORY", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "PERSIST", "INCR", "DECR",
             "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
             "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM", "LPOS", "LREM",
             "LMOVE", "BLMOVE", "RPOPLPUSH", "BRPOPLPUSH", "LMPOP", "BLMPOP", "BLPOP", "BRPOP",
@@ -8989,7 +9074,7 @@ static int command_runs_during_write_pause(char **argv, int argc) {
     static const char *readonly[] = {
         "PING", "ECHO", "QUIT", "SHUTDOWN", "GET", "MGET", "STRLEN",
         "GETRANGE", "GETBIT", "BITCOUNT", "EXISTS", "TYPE", "DUMP",
-        "OBJECT", "TTL", "PTTL", "LLEN", "LRANGE", "LINDEX", "LPOS",
+        "OBJECT", "MEMORY", "TTL", "PTTL", "LLEN", "LRANGE", "LINDEX", "LPOS",
         "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER",
         "SCARD", "SDIFF", "SINTER", "SINTERCARD", "SUNION",
         "PFCOUNT", "GEODIST", "GEOPOS", "GEOHASH", "GEOSEARCH",

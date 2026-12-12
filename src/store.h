@@ -447,6 +447,14 @@ int store_type(Store *s, const char *key);
    access. The caller must not modify or free the entry. */
 const Entry *store_entry(Store *s, const char *key);
 
+/* MEMORY USAGE: requested bytes of every allocation the key owns
+   (entry, key string, container and capacity arrays, index dicts,
+   skip-list nodes at their real height, stream entries/groups/
+   consumers/pending), excluding allocator rounding, the shared
+   keyspace buckets and tombstones. Stamps no access, like
+   store_entry. -1 when the key is missing or expired. */
+long long store_memory_usage(Store *s, const char *key);
+
 /* Push one element. Returns the new length, -1 = key holds a string,
    -2 = out of memory. Creates the list when the key is missing. */
 long long store_lpush(Store *s, const char *key, const char *elem);

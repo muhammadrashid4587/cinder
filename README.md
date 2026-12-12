@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.137.0.
+Version 0.138.0.
 
 ## Why
 
@@ -90,6 +90,9 @@ OK
 | `OBJECT IDLETIME key` | Whole seconds since the key was last read or written, from a wall-clock stamp kept next to the LRU clock (the LRU clock counts accesses, not seconds); `nil` when the key is missing. `OBJECT` itself is introspection and does not reset the idle time, or `IDLETIME` could never report anything |
 | `OBJECT REFCOUNT key`, `OBJECT FREQ key` | Not supported, and answered with an error rather than an invented number: cinder tracks no reference counts, and it evicts by LRU, not LFU, so there is no access frequency to report; `nil` when the key is missing |
 | `OBJECT HELP` | The subcommands above, as a list of lines |
+| `MEMORY USAGE key [SAMPLES count]` | Bytes the key's allocations own, as in Redis: the entry and key string, the container struct and its capacity arrays (spare capacity included), the index dicts a set/hash/zset carries, skip-list nodes at their real allocated height, and a stream's entries, groups, consumers, and pending list — an exact walk of the real structures, not a sampled estimate, so `SAMPLES` is accepted and validated for client compatibility but every count (including `0`, all) answers the same number; `nil` when the key is missing. Allocator rounding/fragmentation, the shared keyspace bucket array, and tombstones are not counted: libc `malloc` tracks no per-allocation overhead to report, and the shared structures belong to no one key. A read like `OBJECT`: never AOF-logged or replicated, it stamps no access (asking does not reset `OBJECT IDLETIME` or make a cold key look hot to the LRU), invalidates no `WATCH`, queues inside `MULTI`, and answers during a `CLIENT PAUSE ... WRITE` |
+| `MEMORY STATS`, `MEMORY DOCTOR`, `MEMORY MALLOC-STATS`, `MEMORY PURGE` | Not supported, and answered with an error rather than an invented report: cinder keeps no allocator statistics and has no allocator to purge |
+| `MEMORY HELP` | The subcommands above, as a list of lines |
 | `EXPIRE key s [NX \| XX \| GT \| LT]`, `PEXPIRE key ms [NX \| XX \| GT \| LT]` | Set a TTL, with the Redis 7 conditions: `NX` only when the key has no expiry, `XX` only when it has one, `GT` only when the new expiry is later than the current one, `LT` only when it is earlier (a key with no expiry counts as infinite, so `GT` never accepts it and `LT` always does); answers `1` when the expiry was set, `0` when the key is missing or the condition was not met, and a condition not met changes nothing, so it is not logged and does not invalidate a `WATCH` |
 | `EXPIREAT key unix-time-s [NX \| XX \| GT \| LT]`, `PEXPIREAT key unix-time-ms [NX \| XX \| GT \| LT]` | The same expiry, as an absolute Unix time (seconds / milliseconds) instead of a relative one, with the same `NX` / `XX` / `GT` / `LT` conditions; an absolute time already past deletes the key at once and answers `1`, as in Redis; a time too large to convert to milliseconds is an error |
 | `TTL key`, `PTTL key` | Remaining TTL (`-2` missing, `-1` no expiry) |
@@ -3387,3 +3390,32 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       replicated, `NOAUTH`-gated, queued inside `MULTI`.
       Next: the next command family the roadmap has not
       covered.
+- [x] `MEMORY USAGE` / `HELP` (0.138.0): the first of the
+      `MEMORY` family, next to `OBJECT`. `USAGE key [SAMPLES
+      count]` answers the requested bytes of every allocation
+      the key owns, walked exactly from the real structures in
+      the store — entry and key string, container and capacity
+      arrays (spare capacity included), the set/hash/zset index
+      dicts (bucket arrays plus per-member entries, borrowed
+      key strings counted once in the arrays), skip-list nodes
+      at their real allocated height (the node now records it,
+      instead of the walk guessing a random height), and a
+      stream's entries, groups, consumers, and pending list.
+      `SAMPLES` is accepted and validated for client
+      compatibility but changes nothing: Redis samples nested
+      elements to estimate large aggregates, cinder's values
+      are flat and the walk is exact, so `0` and `5` answer the
+      same number. The stated exclusions: allocator
+      rounding/fragmentation (libc `malloc` tracks no
+      per-allocation overhead), the shared keyspace bucket
+      array, and tombstones. `STATS`/`DOCTOR`/`MALLOC-STATS`/
+      `PURGE` are honest errors like `OBJECT REFCOUNT` — no
+      allocator statistics are kept and there is no allocator
+      to purge — listed as such in `MEMORY HELP`. A read like
+      `OBJECT`: `nil` for a missing key, never AOF-logged or
+      replicated, stamps no access (asking resets neither
+      `OBJECT IDLETIME` nor LRU heat), invalidates no `WATCH`,
+      `NOAUTH`-gated, queued inside `MULTI`, and on the
+      read-only list so it answers during a `CLIENT PAUSE
+      ... WRITE`. `COMMAND` lists it. Next: `CONFIG` or
+      `SLOWLOG`, the next uncovered admin family.
