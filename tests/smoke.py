@@ -1547,6 +1547,56 @@ def main():
         check("HEXISTS wrongtype", c.cmd("HEXISTS", "after", "f"), wrongtype)
         check("HSTRLEN wrongtype", c.cmd("HSTRLEN", "after", "f"), wrongtype)
         check("HGETALL wrongtype", c.cmd("HGETALL", "after"), wrongtype)
+        # HRANDFIELD. randhash holds a, b, c, d.
+        check("HSET randhash", c.cmd("HSET", "randhash", "a", "1", "b", "2",
+                                     "c", "3", "d", "4"), 4)
+        check("HRANDFIELD one in hash",
+              c.cmd("HRANDFIELD", "randhash") in ["a", "b", "c", "d"], True)
+        check("HRANDFIELD missing", c.cmd("HRANDFIELD", "ghosthash"), None)
+        check("HRANDFIELD missing count",
+              c.cmd("HRANDFIELD", "ghosthash", "2"), [])
+        check("HRANDFIELD missing withvalues",
+              c.cmd("HRANDFIELD", "ghosthash", "2", "WITHVALUES"), [])
+        check("HRANDFIELD all distinct",
+              sorted(c.cmd("HRANDFIELD", "randhash", "4")),
+              ["a", "b", "c", "d"])
+        check("HRANDFIELD over count",
+              sorted(c.cmd("HRANDFIELD", "randhash", "10")),
+              ["a", "b", "c", "d"])
+        check("HRANDFIELD zero", c.cmd("HRANDFIELD", "randhash", "0"), [])
+        check("HRANDFIELD zero withvalues",
+              c.cmd("HRANDFIELD", "randhash", "0", "WITHVALUES"), [])
+        got = c.cmd("HRANDFIELD", "randhash", "-5")
+        check("HRANDFIELD negative count len", len(got), 5)
+        check("HRANDFIELD negative count fields",
+              all(f in ["a", "b", "c", "d"] for f in got), True)
+        got = c.cmd("HRANDFIELD", "randhash", "4", "WITHVALUES")
+        check("HRANDFIELD withvalues pairs",
+              dict(zip(got[::2], got[1::2])),
+              {"a": "1", "b": "2", "c": "3", "d": "4"})
+        got = c.cmd("HRANDFIELD", "randhash", "-3", "withvalues")
+        check("HRANDFIELD negative withvalues len", len(got), 6)
+        check("HRANDFIELD negative withvalues pairs",
+              all(got[i + 1] == {"a": "1", "b": "2", "c": "3", "d": "4"}[got[i]]
+                  for i in range(0, len(got), 2)), True)
+        check("HRANDFIELD bad count", c.cmd("HRANDFIELD", "randhash", "xx"),
+              ("error", "ERR value is not an integer or out of range"))
+        check("HRANDFIELD withvalues no count",
+              c.cmd("HRANDFIELD", "randhash", "WITHVALUES"),
+              ("error", "ERR value is not an integer or out of range"))
+        check("HRANDFIELD bad option",
+              c.cmd("HRANDFIELD", "randhash", "2", "WITHSCORES"),
+              ("error", "ERR syntax error"))
+        check("HRANDFIELD wrong args", c.cmd("HRANDFIELD"),
+              ("error", "ERR wrong number of arguments for 'hrandfield' command"))
+        check("HRANDFIELD too many args",
+              c.cmd("HRANDFIELD", "randhash", "2", "WITHVALUES", "extra"),
+              ("error", "ERR wrong number of arguments for 'hrandfield' command"))
+        check("HRANDFIELD wrongtype", c.cmd("HRANDFIELD", "after"), wrongtype)
+        check("HRANDFIELD wrongtype count",
+              c.cmd("HRANDFIELD", "after", "2", "WITHVALUES"), wrongtype)
+        check("COMMAND lists HRANDFIELD",
+              "HRANDFIELD" in c.cmd("COMMAND"), True)
         check("GET hash wrongtype", c.cmd("GET", "myhash"), wrongtype)
         check("LPUSH hash wrongtype", c.cmd("LPUSH", "myhash", "x"), wrongtype)
         check("SADD hash wrongtype", c.cmd("SADD", "myhash", "x"), wrongtype)
@@ -1726,6 +1776,11 @@ def main():
         check("HEXISTS expired field", c.cmd("HEXISTS", "lazyhash", "fast"), 0)
         check("HSTRLEN expired field", c.cmd("HSTRLEN", "lazyhash", "fast"), 0)
         check("HSTRLEN live field", c.cmd("HSTRLEN", "lazyhash", "keep"), 1)
+        check("HRANDFIELD expired fields gone",
+              c.cmd("HRANDFIELD", "lazyhash", "10"), ["keep"])
+        check("HRANDFIELD expired withvalues",
+              c.cmd("HRANDFIELD", "lazyhash", "10", "WITHVALUES"),
+              ["keep", "3"])
         check("HKEYS after field expiry", c.cmd("HKEYS", "lazyhash"), ["keep"])
         check("HPEXPIRE last field", c.cmd("HPEXPIRE", "lazyhash", "120", "FIELDS", "1", "keep"), [1])
         time.sleep(0.2)
@@ -6486,7 +6541,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.120.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.121.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

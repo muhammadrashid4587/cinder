@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.120.0.
+Version 0.121.0.
 
 ## Why
 
@@ -147,6 +147,7 @@ OK
 | `HINCRBY key field increment` | Add to a field's integer value, creating the field and the key when missing; returns the new value; preserves the TTL; a zero increment on an existing field changes nothing and is not logged |
 | `HKEYS key` | All field names (insertion order; empty array when missing) |
 | `HVALS key` | All field values (insertion order; empty array when missing) |
+| `HRANDFIELD key [count [WITHVALUES]]` | Random field(s): bare answers one field (`nil` when missing), a positive `count` answers that many distinct fields (the whole hash when `count` is larger), a negative `count` answers `-count` fields sampled with replacement, and `0` an empty array; `WITHVALUES` (only after a count) interleaves each field's value, the flat `[field, value, ...]` layout `HGETALL` returns; expired fields are never picked; a read, so nothing is logged or replicated |
 | `HINCRBYFLOAT key field increment` | Add to a field's float value, creating the field and the key when missing; returns the new value; preserves the TTL; a non-float field is an error, an increment that would produce a non-finite result is an error, and a zero increment on an existing field changes nothing and is not logged |
 | `HSCAN key cursor [MATCH pattern] [COUNT n]` | Cursor-based iteration over a hash's fields: start at cursor `0`, repeat with the returned cursor until it comes back `0`; each call returns the next cursor and a flat `[field, value, ...]` array of matching pairs; `MATCH` filters field names with the same glob as `KEYS`, `COUNT` (default 10) is a hint for how many matching pairs to return per call |
 | `HEXPIRE key seconds [NX \| XX \| GT \| LT] FIELDS numfields field [field ...]`, `HPEXPIRE key ms [NX \| XX \| GT \| LT] FIELDS numfields field [field ...]` | Set a per-field expiry on one or more hash fields (seconds / milliseconds from now), with the `NX` / `XX` / `GT` / `LT` conditions (a field with no expiry counts as an infinite TTL for `GT` / `LT`); one integer reply per field: `1` the expiry was set, `0` the condition was not met, `-2` the key or the field does not exist, `2` the field was deleted at once (a zero TTL); a negative TTL is an error; overwriting a field with `HSET` clears its expiry, while `HINCRBY` / `HINCRBYFLOAT` keep it |
@@ -2872,3 +2873,27 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       auditing the other families — `HRANDFIELD` and the
       deprecated `HMSET` (hash), and `FLUSHDB` / `RANDOMKEY`
       (generic) are still missing.
+
+- [x] `HRANDFIELD` (0.121.0): the hash audit's next missing
+      ordinary command. `HRANDFIELD key [count [WITHVALUES]]`
+      answers one random field bare (`nil` for a missing key),
+      `count` distinct fields for a positive count (the whole
+      hash when the count is larger), `-count` fields sampled
+      with replacement for a negative count, and an empty array
+      for `0` or a missing key with a count, with `WRONGTYPE`
+      on a non-hash key, as in Redis. `WITHVALUES` interleaves
+      each picked field's value in the flat `[field, value, ...]`
+      layout `HGETALL` returns, and is only accepted after a
+      count — bare `HRANDFIELD key WITHVALUES` fails the integer
+      parse, as in Redis, and any other trailing token is a
+      syntax error. The store grew `store_hrandfield`, the hash
+      twin of `store_srandmember`: distinct sampling is a partial
+      Fisher-Yates shuffle over indexes into the hash's field
+      array, so no field comes back twice, and expired fields
+      are already purged by the usual lazy-expiry path, so they
+      are never picked. A read, so nothing is AOF-logged or
+      replicated, and it is safe to run on a replica; inside
+      `MULTI` it queues and runs at `EXEC`, as in Redis.
+      `COMMAND` lists it. Next: keep auditing the other
+      families — the deprecated `HMSET` (hash), and `FLUSHDB` /
+      `RANDOMKEY` (generic) are still missing.

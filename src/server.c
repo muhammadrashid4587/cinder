@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.120.0"
+#define CINDER_VERSION "0.121.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -5167,6 +5167,54 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         free(pairs);
         return 0;
     }
+    if (strcasecmp(cmd, "HRANDFIELD") == 0) {
+        if (argc != 2 && argc != 3 && argc != 4)
+            return dbuf_error(reply, "wrong number of arguments for 'hrandfield' command"), 0;
+        long long count = 0;
+        int have_count = argc >= 3;
+        int withvalues = 0;
+        if (have_count) {
+            /* WITHVALUES without a count lands here and fails the
+               integer parse, as in Redis: it is only accepted
+               after a count. */
+            if (!parse_ll(argv[2], &count))
+                return dbuf_error(reply, "value is not an integer or out of range"), 0;
+        }
+        if (argc == 4) {
+            if (strcasecmp(argv[3], "WITHVALUES") != 0)
+                return dbuf_error(reply, "syntax error"), 0;
+            withvalues = 1;
+        }
+        char **fields = NULL;
+        size_t n = 0;
+        /* A bare HRANDFIELD is one field, or nil when the key is
+           missing; it reuses the count path with count 1, as in
+           SRANDMEMBER. A read, so nothing is logged, nothing is
+           replicated, and no WATCH is invalidated. */
+        int rc = store_hrandfield(g_store, argv[1], have_count ? count : 1,
+                                  withvalues, &fields, &n);
+        if (rc == -1)
+            return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
+        if (rc == -2)
+            return dbuf_error(reply, "out of memory"), 0;
+        if (!have_count) {
+            if (n == 0) {
+                free(fields);
+                return dbuf_null(reply), 0;
+            }
+            dbuf_bulk(reply, fields[0], strlen(fields[0]));
+            free(fields[0]);
+            free(fields);
+            return 0;
+        }
+        dbuf_array_header(reply, (long long)n);
+        for (size_t i = 0; i < n; i++) {
+            dbuf_bulk(reply, fields[i], strlen(fields[i]));
+            free(fields[i]);
+        }
+        free(fields);
+        return 0;
+    }
     if (strcasecmp(cmd, "HMGET") == 0) {
         if (argc < 3) return dbuf_error(reply, "wrong number of arguments for 'hmget' command"), 0;
         int t = store_type(g_store, argv[1]);
@@ -7183,7 +7231,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "GEOSEARCH", "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER",
             "GEORADIUS_RO", "GEORADIUSBYMEMBER_RO",
             "HSET", "HGET", "HDEL", "HEXISTS", "HLEN", "HSTRLEN", "HGETALL",
-            "HMGET", "HSETNX", "HINCRBY", "HKEYS", "HVALS",
+            "HMGET", "HSETNX", "HINCRBY", "HKEYS", "HVALS", "HRANDFIELD",
             "HINCRBYFLOAT", "HSCAN",
             "HEXPIRE", "HPEXPIRE", "HEXPIREAT", "HPEXPIREAT",
             "HTTL", "HPTTL", "HPERSIST",

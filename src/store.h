@@ -595,6 +595,15 @@ long long store_hstrlen(Store *s, const char *key, const char *field);
    -1 = wrong type, -2 = out of memory. *out is a malloc'd array of
    malloc'd strings; the caller frees both. */
 int store_hgetall(Store *s, const char *key, char ***out, size_t *n_out);
+/* `count` random fields: count > 0 returns distinct fields (at most
+   the whole hash), count < 0 returns -count fields sampled with
+   replacement, count == 0 returns none. With `withvalues` the result
+   is the flat [field, value, ...] array HGETALL returns, so *n_out
+   counts strings, not fields. Returns 0 on success (out may be
+   empty), -1 = wrong type, -2 = out of memory. *out is a malloc'd
+   array of malloc'd strings; the caller frees both. */
+int store_hrandfield(Store *s, const char *key, long long count,
+                     int withvalues, char ***out, size_t *n_out);
 /* Add delta to a hash field's integer value, creating the field (with
    value delta) and the hash when missing. Returns 1 when the field
    is new, 0 when an existing field changed, 2 when nothing changed

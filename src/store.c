@@ -3338,6 +3338,92 @@ int store_hgetall(Store *s, const char *key, char ***out, size_t *n_out) {
     return 0;
 }
 
+/* `count` random fields, the hash twin of `store_srandmember`:
+   count > 0 returns distinct fields (at most the whole hash),
+   count < 0 returns -count fields sampled with replacement,
+   count == 0 returns none. Distinct sampling is a partial
+   Fisher-Yates shuffle over indexes into the hash's field array,
+   which is directly indexable like a set's member array, so no
+   field comes back twice and no retry loop is needed. With
+   `withvalues` each picked field is followed by its value, the
+   flat layout HGETALL returns. Expired fields are already gone:
+   store_find purges them before this runs. */
+int store_hrandfield(Store *s, const char *key, long long count,
+                     int withvalues, char ***out, size_t *n_out) {
+    *out = NULL;
+    *n_out = 0;
+    Entry *e = store_find(s, key, NULL);
+    if (!e) return 0;
+    if (e->type != ENTRY_HASH) return -1;
+    entry_access(s, e);
+    Hash *h = e->hash;
+    if (count == 0 || h->len == 0) return 0;
+    size_t n;
+    int with_replacement = count < 0;
+    if (with_replacement) {
+        /* -count, computed in unsigned arithmetic so LLONG_MIN does
+           not overflow; a huge count just fails the allocation
+           below and answers out of memory. */
+        unsigned long long want = (unsigned long long)(-(count + 1)) + 1;
+        n = want > (unsigned long long)SIZE_MAX ? SIZE_MAX : (size_t)want;
+    } else {
+        n = (size_t)count < h->len ? (size_t)count : h->len;
+    }
+    size_t stride = withvalues ? 2 : 1;
+    if (n > SIZE_MAX / stride) return -2;
+    char **res = malloc(n * stride * sizeof(char *));
+    if (!res) return -2;
+    size_t filled = 0;
+    if (with_replacement) {
+        for (size_t i = 0; i < n; i++) {
+            size_t idx = (size_t)rand() % h->len;
+            res[filled] = strdup(h->fields[idx]);
+            if (!res[filled]) goto oom;
+            filled++;
+            if (withvalues) {
+                res[filled] = strdup(h->values[idx]);
+                if (!res[filled]) goto oom;
+                filled++;
+            }
+        }
+    } else {
+        size_t *idx = malloc(h->len * sizeof(size_t));
+        if (!idx) {
+            free(res);
+            return -2;
+        }
+        for (size_t i = 0; i < h->len; i++) idx[i] = i;
+        for (size_t i = 0; i < n; i++) {
+            size_t j = i + (size_t)rand() % (h->len - i);
+            size_t tmp = idx[i];
+            idx[i] = idx[j];
+            idx[j] = tmp;
+            res[filled] = strdup(h->fields[idx[i]]);
+            if (!res[filled]) {
+                free(idx);
+                goto oom;
+            }
+            filled++;
+            if (withvalues) {
+                res[filled] = strdup(h->values[idx[i]]);
+                if (!res[filled]) {
+                    free(idx);
+                    goto oom;
+                }
+                filled++;
+            }
+        }
+        free(idx);
+    }
+    *out = res;
+    *n_out = filled;
+    return 0;
+oom:
+    for (size_t i = 0; i < filled; i++) free(res[i]);
+    free(res);
+    return -2;
+}
+
 int store_hincrby(Store *s, const char *key, const char *field,
                   long long delta, long long *out) {
     Entry *e = store_find(s, key, NULL);
