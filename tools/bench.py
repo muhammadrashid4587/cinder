@@ -128,8 +128,10 @@ def measure_pipe(client, op, n, depth):
 def run(port, n, depth, label):
     c = Client(port)
     try:
-        # Warm up and pre-populate the GET keys.
-        for i in range(1000):
+        # Warm up and pre-populate the GET keys the measured
+        # phases will actually read (i % 1000 for i < n), so a
+        # small --requests run does not pay for 2000 warmup SETs.
+        for i in range(min(1000, n)):
             c.cmd("SET", f"bench:get:{i}", "v" * 16)
             c.cmd("SET", f"bench:pget:{i}", "v" * 16)
         results = {}

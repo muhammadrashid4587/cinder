@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.130.0.
+Version 0.131.0.
 
 ## Why
 
@@ -217,6 +217,7 @@ OK
 | `SORT_RO key [BY pattern] [LIMIT offset count] [GET pattern ...] [ASC \| DESC] [ALPHA]` | The read-only variant of `SORT`, as in Redis: exactly the same sort — `BY`/`GET` patterns with hash fields, `BY nosort`, `LIMIT`, `ASC`/`DESC`, `ALPHA`, the same missing-key, `WRONGTYPE`, and scores errors — but `STORE` is refused (`STORE is not compatible with the read-only variant`), so it never writes, never logs to the AOF, and never replicates, and is safe to run on a replica. The refusal comes after the option list parses, so a malformed `SORT_RO` (a `STORE` with no destination, an unknown option) is the usual syntax error first |
 | `DUMP key` | Serialize the value at `key`, whatever type it holds, into a payload `RESTORE` can recreate it from (`nil` when missing), as in Redis. The payload is the snapshot value encoding — a hash field's expiry rides along, the key's TTL does not, `RESTORE` takes its own — with a format-version and CRC64 trailer, hex-encoded: cinder's command arguments are C strings with no lengths, so a raw binary payload would truncate at its first NUL byte in the AOF and on the replication stream, and hex keeps `RESTORE` an ordinary command that logs, replicates, and replays exactly. The trade is that the payload is cinder's own: a Redis `DUMP` payload does not `RESTORE` here, and vice versa. A read, so nothing is logged or replicated and no `WATCH` is invalidated |
 | `RESTORE key ttl payload [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ frequency]` | Recreate the value a `DUMP` payload carries at `key` and answer `OK`, as in Redis. `ttl` is in milliseconds, `0` for no expiry, or an absolute Unix time in milliseconds under `ABSTTL` (`0` still means no expiry; an absolute time already past restores a key that is already gone). An existing key without `REPLACE` is `BUSYKEY`, checked before the payload is looked at; with `REPLACE` it is overwritten whatever it held. The payload is parsed into a scratch store and adopted whole only when it parses exactly — counts non-empty where the type cannot be, no duplicates, stream IDs strictly increasing, nothing trailing — so a bad payload (`DUMP payload version or checksum are wrong`, or `Bad data format`) changes nothing, destination included, even with `REPLACE`. A hash field whose expiry already passed is dropped, and a payload whose every field has expired is `Bad data format` rather than an empty hash. `IDLETIME` backdates the idle stamp `OBJECT IDLETIME` reports (the logical LRU clock still stamps the key as just accessed); `FREQ` is refused, as `OBJECT FREQ` is, since cinder evicts by LRU, not LFU. A real restore invalidates a `WATCH` on the key and is AOF-logged and replicated rewritten in canonical form (absolute expiry, `REPLACE`, the payload as given), so a replay or a replica lands on the same expiry instant instead of re-arming a relative TTL |
+| `MIGRATE host port key destination-db timeout [COPY] [REPLACE] [AUTH password] [AUTH2 user password] [KEYS key [key ...]]` | Move keys to another cinder instance, as in Redis, building on `DUMP`/`RESTORE`: the key argument is one key, or `""` with `KEYS` naming them (duplicates migrate once, missing keys are skipped, and when none exists the answer is `NOKEY` and no connection is made). Each existing key is `RESTORE`d on the destination with its absolute expiry (`ABSTTL`, so the expiry instant survives the move), `REPLACE` only when asked, one key at a time in order, and the source key is deleted only after the destination answers `OK` for it, unless `COPY` keeps it. `AUTH`/`AUTH2` and `SELECT destination-db` are sent first, in that order — cinder has no `AUTH` and one database, so a cinder destination refuses an `AUTH` and any db but `0`, and the payload is cinder's own (see `DUMP`), so the destination has to be a cinder either way. A destination error (`BUSYKEY` without `REPLACE`, say) stops the migration at that key and is reported as `Target instance replied with error: ...`; keys already migrated stay migrated and deleted, the failed key and the ones after it stay here. A connect/read/write failure or an idle timeout (`timeout` bounds each connect, write, and read wait, in milliseconds; `0` waits indefinitely) is `IOERR`, with the same partial-progress rule. Synchronous on the event loop, as in Redis, so the loop stalls for the duration, and migrating to this same server times out because the loop cannot answer itself. The local mutation is exactly the deletions, so it is AOF-logged and replicated rewritten as `DEL` of the keys actually deleted — the AOF and replicas never re-run a `MIGRATE`, a `COPY` migration and a `NOKEY` log nothing, and a real deletion invalidates a `WATCH` on the key |
 | `DBSIZE`, `INFO` | Admin / introspection |
 | `COMMAND`, `SAVE` | `COMMAND` lists supported commands; `SAVE` writes a snapshot of the dataset to `dump.rdb` and forces the AOF to disk |
 | `BGSAVE` | Snapshot the dataset to `dump.rdb` in the background: the event loop serializes the store to memory and a worker thread writes the file, so the server keeps answering commands while it saves; answers `Background saving started`, a second `BGSAVE` while one is in progress is an error, and `INFO` reports `bgsave_in_progress`, `last_bgsave_status`, and `rdb_last_save_time` (epoch seconds of the last successful `SAVE` or `BGSAVE`, `0` until one lands) |
@@ -3147,5 +3148,48 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       re-arming a relative TTL, which the restart section of
       the smoke tests proves. `DUMP` is a read, safe on a
       replica; inside `MULTI` both queue and run at `EXEC`,
-      as in Redis. `COMMAND` lists both. Next: `MIGRATE`
-      (generic) is still missing — it builds on this payload.
+      as in Redis. `COMMAND` lists both.
+- [x] `MIGRATE` (0.131.0): move keys to another cinder
+      instance over a real socket, closing the generic family
+      `DUMP`/`RESTORE` opened. The full Redis syntax —
+      `MIGRATE host port key destination-db timeout [COPY]
+      [REPLACE] [AUTH password] [AUTH2 user password]
+      [KEYS key ...]`, the key either one key or `""` with
+      `KEYS` — with every existing key dumped up front
+      (deduplicated, missing keys skipped), so `NOKEY` needs
+      no connection at all. `AUTH`/`AUTH2` and `SELECT
+      destination-db` go to the destination first, in that
+      order; cinder has no `AUTH` and one database, so a
+      cinder destination refuses both an `AUTH` and a db
+      other than 0, and since the payload is cinder's own
+      the destination has to be a cinder either way — both
+      limits stated, not hidden. Keys are `RESTORE`d one at
+      a time, in order, with the absolute expiry (`ABSTTL`)
+      so the expiry instant survives the move, and the
+      source key is deleted only after the destination
+      answers `+OK` for it (`COPY` keeps it). A destination
+      error stops at that key as `Target instance replied
+      with error: ...` and a connect/read/write failure or
+      idle timeout is `IOERR`; either way keys already
+      migrated stay migrated and deleted and the rest stay
+      here, which the smoke tests prove against a second
+      server, including the partial-`BUSYKEY` case. The
+      local mutation is exactly the deletions, so
+      propagation rewrites the command as `DEL` of the keys
+      actually deleted — built before connecting, trimmed
+      to what landed — and the handler refuses to run from
+      the AOF or the replication stream, so a migration is
+      never replayed; `COPY`, `NOKEY`, and a failure before
+      any key landed log nothing. Synchronous on the event
+      loop, as in Redis: the loop stalls up to the timeout
+      per idle wait, and migrating to this same server
+      times out, since the loop cannot answer itself.
+      Inside `MULTI` it queues and runs at `EXEC`;
+      `COMMAND` lists it. The smoke tests also honor
+      `TMPDIR` for their scratch data dirs now, instead of
+      hardcoding `/tmp`, and `tools/bench.py` pre-populates
+      only the GET keys a run will read, so a small
+      `--requests` run no longer pays for 2000 warmup `SET`s. Next: `AUTH` with a `--requirepass`
+      option, so a destination can actually accept the
+      `AUTH`/`AUTH2` `MIGRATE` already forwards (and
+      `RESET` has auth state to drop).

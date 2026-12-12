@@ -15,7 +15,9 @@ import threading
 import time
 
 PORT = 7777
-DATA_DIR = "/tmp/cinder-smoke-data"
+TMPDIR = os.environ.get("TMPDIR") or "/tmp"
+os.makedirs(TMPDIR, exist_ok=True)
+DATA_DIR = os.path.join(TMPDIR, "cinder-smoke-data")
 BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cinder")
 
 FAILURES = []
@@ -1565,6 +1567,219 @@ def main():
                     "dstream", "dstream2", "dempty", "dempty2", "dtx",
                     "dtx2"), 23)
         check("DBSIZE after DUMP/RESTORE", c.cmd("DBSIZE"), 0)
+        # MIGRATE: move keys to a second cinder over a real socket,
+        # building on DUMP/RESTORE. The source key is deleted only
+        # after the destination answers +OK (COPY keeps it), the
+        # absolute expiry rides along, and propagation rewrites
+        # the command as the DEL it performed, so the AOF never
+        # re-runs a migration.
+        check("MIGRATE too few args", c.cmd("MIGRATE", "127.0.0.1", "7778"),
+              ("error", "ERR wrong number of arguments for 'migrate' command"))
+        check("MIGRATE bad port",
+              c.cmd("MIGRATE", "127.0.0.1", "99999", "k", "0", "5000"),
+              ("error", "ERR invalid port"))
+        check("MIGRATE db non-integer",
+              c.cmd("MIGRATE", "127.0.0.1", "7778", "k", "x", "5000"),
+              ("error", "ERR value is not an integer or out of range"))
+        check("MIGRATE db negative",
+              c.cmd("MIGRATE", "127.0.0.1", "7778", "k", "-1", "5000"),
+              ("error", "ERR DB index is out of range"))
+        check("MIGRATE timeout non-integer",
+              c.cmd("MIGRATE", "127.0.0.1", "7778", "k", "0", "soon"),
+              ("error", "ERR timeout is not an integer or out of range"))
+        check("MIGRATE timeout negative",
+              c.cmd("MIGRATE", "127.0.0.1", "7778", "k", "0", "-1"),
+              ("error", "ERR timeout is negative"))
+        check("MIGRATE unknown option",
+              c.cmd("MIGRATE", "127.0.0.1", "7778", "k", "0", "5000",
+                    "BOGUS"),
+              ("error", "ERR syntax error"))
+        check("MIGRATE empty key no KEYS",
+              c.cmd("MIGRATE", "127.0.0.1", "7778", "", "0", "5000"),
+              ("error", "ERR syntax error"))
+        check("MIGRATE key and KEYS",
+              c.cmd("MIGRATE", "127.0.0.1", "7778", "k", "0", "5000",
+                    "KEYS", "k"),
+              ("error", "ERR syntax error"))
+        check("MIGRATE KEYS no keys",
+              c.cmd("MIGRATE", "127.0.0.1", "7778", "", "0", "5000",
+                    "KEYS"),
+              ("error", "ERR syntax error"))
+        check("MIGRATE AUTH no password",
+              c.cmd("MIGRATE", "127.0.0.1", "7778", "k", "0", "5000",
+                    "AUTH"),
+              ("error", "ERR syntax error"))
+        check("MIGRATE AUTH and AUTH2",
+              c.cmd("MIGRATE", "127.0.0.1", "7778", "k", "0", "5000",
+                    "AUTH", "p", "AUTH2", "u", "p"),
+              ("error", "ERR syntax error"))
+        # NOKEY needs no connection: the port is unreachable and
+        # the answer is still NOKEY, for one key and for KEYS.
+        check("MIGRATE missing NOKEY",
+              c.cmd("MIGRATE", "127.0.0.1", "7799", "migghost", "0",
+                    "500"),
+              "NOKEY")
+        check("MIGRATE KEYS all missing NOKEY",
+              c.cmd("MIGRATE", "127.0.0.1", "7799", "", "0", "500",
+                    "KEYS", "migghost", "migghost2"),
+              "NOKEY")
+        mig_dest = start_server(
+            port=7778,
+            data_dir=os.path.join(TMPDIR, "cinder-smoke-migrate"))
+        try:
+            d = Client(7778)
+            # A plain move, TTL preserved as an absolute expiry.
+            check("SET mig1", c.cmd("SET", "mig1", "hello", "EX", "100"),
+                  "OK")
+            check("MIGRATE mig1",
+                  c.cmd("MIGRATE", "127.0.0.1", "7778", "mig1", "0",
+                        "5000"),
+                  "OK")
+            check("MIGRATE source gone", c.cmd("EXISTS", "mig1"), 0)
+            check("MIGRATE dest value", d.cmd("GET", "mig1"), "hello")
+            check("MIGRATE dest TTL ~", 99 <= d.cmd("TTL", "mig1") <= 100,
+                  True)
+            # COPY keeps the source; without REPLACE the second
+            # attempt is the destination's BUSYKEY, reported as a
+            # target error, and nothing moves; REPLACE overwrites.
+            check("SET mig2", c.cmd("SET", "mig2", "v1"), "OK")
+            check("MIGRATE COPY",
+                  c.cmd("MIGRATE", "127.0.0.1", "7778", "mig2", "0",
+                        "5000", "COPY"),
+                  "OK")
+            check("MIGRATE COPY source kept", c.cmd("GET", "mig2"), "v1")
+            check("MIGRATE COPY dest value", d.cmd("GET", "mig2"), "v1")
+            check("MIGRATE BUSYKEY",
+                  c.cmd("MIGRATE", "127.0.0.1", "7778", "mig2", "0",
+                        "5000"),
+                  ("error", "ERR Target instance replied with error: "
+                            "BUSYKEY Target key name already exists."))
+            check("MIGRATE BUSYKEY source kept", c.cmd("GET", "mig2"),
+                  "v1")
+            check("SET mig2 v2", c.cmd("SET", "mig2", "v2"), "OK")
+            check("MIGRATE REPLACE",
+                  c.cmd("MIGRATE", "127.0.0.1", "7778", "mig2", "0",
+                        "5000", "REPLACE"),
+                  "OK")
+            check("MIGRATE REPLACE source gone", c.cmd("EXISTS", "mig2"),
+                  0)
+            check("MIGRATE REPLACE dest value", d.cmd("GET", "mig2"),
+                  "v2")
+            # KEYS moves several types at once; missing keys are
+            # skipped and a duplicate migrates once.
+            check("RPUSH miglist", c.cmd("RPUSH", "miglist", "a", "b"), 2)
+            check("HSET mighash", c.cmd("HSET", "mighash", "f", "v"), 1)
+            check("SET migstr", c.cmd("SET", "migstr", "s"), "OK")
+            check("MIGRATE KEYS",
+                  c.cmd("MIGRATE", "127.0.0.1", "7778", "", "0", "5000",
+                        "KEYS", "miglist", "migghost", "migstr",
+                        "miglist", "mighash"),
+                  "OK")
+            check("MIGRATE KEYS sources gone",
+                  c.cmd("EXISTS", "miglist", "migstr", "mighash"), 0)
+            check("MIGRATE KEYS dest list",
+                  d.cmd("LRANGE", "miglist", 0, -1), ["a", "b"])
+            check("MIGRATE KEYS dest hash",
+                  d.cmd("HGETALL", "mighash"), ["f", "v"])
+            check("MIGRATE KEYS dest string", d.cmd("GET", "migstr"),
+                  "s")
+            # Partial progress: the key before the BUSYKEY stays
+            # migrated and deleted; the failed key and the one
+            # after it stay on the source.
+            check("SET migp1", c.cmd("SET", "migp1", "a"), "OK")
+            check("SET migp2", c.cmd("SET", "migp2", "b"), "OK")
+            check("SET migp3", c.cmd("SET", "migp3", "c"), "OK")
+            check("SET dest migp2", d.cmd("SET", "migp2", "existing"),
+                  "OK")
+            check("MIGRATE partial BUSYKEY",
+                  c.cmd("MIGRATE", "127.0.0.1", "7778", "", "0", "5000",
+                        "KEYS", "migp1", "migp2", "migp3"),
+                  ("error", "ERR Target instance replied with error: "
+                            "BUSYKEY Target key name already exists."))
+            check("MIGRATE partial first moved",
+                  (c.cmd("EXISTS", "migp1"), d.cmd("GET", "migp1")),
+                  (0, "a"))
+            check("MIGRATE partial failed kept",
+                  (c.cmd("GET", "migp2"), d.cmd("GET", "migp2")),
+                  ("b", "existing"))
+            check("MIGRATE partial rest kept",
+                  (c.cmd("GET", "migp3"), d.cmd("EXISTS", "migp3")),
+                  ("c", 0))
+            check("MIGRATE partial cleanup",
+                  c.cmd("DEL", "migp2", "migp3"), 2)
+            # AUTH is forwarded; a cinder destination has no AUTH
+            # and refuses it, and any db but 0, as a target error.
+            check("SET migauth", c.cmd("SET", "migauth", "v"), "OK")
+            check("MIGRATE AUTH refused by cinder dest",
+                  c.cmd("MIGRATE", "127.0.0.1", "7778", "migauth", "0",
+                        "5000", "AUTH", "secret"),
+                  ("error", "ERR Target instance replied with error: "
+                            "ERR unknown command"))
+            check("MIGRATE AUTH2 refused by cinder dest",
+                  c.cmd("MIGRATE", "127.0.0.1", "7778", "migauth", "0",
+                        "5000", "AUTH2", "user", "secret"),
+                  ("error", "ERR Target instance replied with error: "
+                            "ERR unknown command"))
+            check("MIGRATE db 1 refused by cinder dest",
+                  c.cmd("MIGRATE", "127.0.0.1", "7778", "migauth", "1",
+                        "5000"),
+                  ("error", "ERR Target instance replied with error: "
+                            "ERR DB index is out of range"))
+            check("MIGRATE refused source kept", c.cmd("GET", "migauth"),
+                  "v")
+            check("DEL migauth", c.cmd("DEL", "migauth"), 1)
+            # An unreachable destination is IOERR and keeps the
+            # source; migrating to this same server times out
+            # (the loop is busy migrating and cannot answer
+            # itself) and the server answers normally after.
+            check("SET migdown", c.cmd("SET", "migdown", "v"), "OK")
+            mig_down = c.cmd("MIGRATE", "127.0.0.1", "7799", "migdown",
+                             "0", "500")
+            check("MIGRATE connect IOERR",
+                  mig_down[0] == "error" and mig_down[1].startswith(
+                      "IOERR error connecting to the destination "
+                      "instance:"),
+                  True)
+            check("MIGRATE IOERR source kept", c.cmd("GET", "migdown"),
+                  "v")
+            check("MIGRATE to self times out",
+                  c.cmd("MIGRATE", "127.0.0.1", str(PORT), "migdown",
+                        "0", "200"),
+                  ("error", "IOERR error or timeout reading from the "
+                            "destination instance"))
+            check("MIGRATE self source kept", c.cmd("GET", "migdown"),
+                  "v")
+            check("PING after self MIGRATE", c.cmd("PING"), "PONG")
+            check("DEL migdown", c.cmd("DEL", "migdown"), 1)
+            # A real migration deletes locally, so it invalidates
+            # a WATCH on the key; inside MULTI it queues.
+            check("SET migwatch", c.cmd("SET", "migwatch", "v"), "OK")
+            cw = Client(PORT)
+            check("WATCH migwatch", c.cmd("WATCH", "migwatch"), "OK")
+            check("MULTI migrate watch", c.cmd("MULTI"), "OK")
+            check("queued migrate watch", c.cmd("SET", "migtx", "1"),
+                  "QUEUED")
+            check("MIGRATE watched key",
+                  cw.cmd("MIGRATE", "127.0.0.1", "7778", "migwatch",
+                         "0", "5000"),
+                  "OK")
+            check("EXEC migrate watch aborts", c.cmd("EXEC"), None)
+            cw.close()
+            check("SET migmulti", c.cmd("SET", "migmulti", "v"), "OK")
+            check("MULTI migrate", c.cmd("MULTI"), "OK")
+            check("MULTI MIGRATE queued",
+                  c.cmd("MIGRATE", "127.0.0.1", "7778", "migmulti",
+                        "0", "5000"),
+                  "QUEUED")
+            check("EXEC migrate", c.cmd("EXEC"), ["OK"])
+            check("MIGRATE multi dest", d.cmd("GET", "migmulti"), "v")
+            check("COMMAND lists MIGRATE",
+                  "MIGRATE" in c.cmd("COMMAND"), True)
+            d.close()
+        finally:
+            mig_dest.terminate()
+            mig_dest.wait(timeout=5)
+        check("DBSIZE after MIGRATE", c.cmd("DBSIZE"), 0)
         check("SET after flush", c.cmd("SET", "after", "flush"), "OK")
         # Many concurrent clients at once: exercises the epoll loop with
         # dozens of ready fds in a single epoll_wait batch, and the
@@ -6614,7 +6829,7 @@ def main():
     # everysec policy: writes reach the AOF immediately (only the fsync
     # is deferred), INFO reports the policy, and data survives a SIGKILL
     # + restart because the records are already in the file.
-    es_dir = "/tmp/cinder-smoke-everysec"
+    es_dir = os.path.join(TMPDIR, "cinder-smoke-everysec")
     proc = start_server(["--aof-fsync", "everysec"], data_dir=es_dir)
     try:
         c = Client(PORT)
@@ -6684,7 +6899,7 @@ def main():
             parts.append(f"${len(b)}\r\n".encode() + b + b"\r\n")
         return b"".join(parts)
 
-    al_dir = "/tmp/cinder-smoke-always"
+    al_dir = os.path.join(TMPDIR, "cinder-smoke-always")
     proc = start_server(data_dir=al_dir)
     try:
         c = Client(PORT)
@@ -6747,7 +6962,7 @@ def main():
     # onto a later client that reuses their fd, and must not leave
     # stale entries in the deferred queue — the drain drops a parked
     # reply whose client is gone, matched by fd and generation.
-    storm_dir = "/tmp/cinder-smoke-storm"
+    storm_dir = os.path.join(TMPDIR, "cinder-smoke-storm")
     proc = start_server(data_dir=storm_dir)
     try:
         # 32 clients pipeline five SETs each and close without
@@ -6810,7 +7025,7 @@ def main():
     # restart with the AOF deleted restores from the snapshot alone.
     # A key whose TTL passed before the save is not in the snapshot,
     # and a surviving TTL is preserved as an absolute expiry.
-    rdb_dir = "/tmp/cinder-smoke-rdb"
+    rdb_dir = os.path.join(TMPDIR, "cinder-smoke-rdb")
     proc = start_server(data_dir=rdb_dir)
     try:
         c = Client(PORT)
@@ -7029,7 +7244,7 @@ def main():
     # RDB checksum: a snapshot whose bytes were tampered with must
     # be rejected wholesale, not loaded with the corrupted value —
     # and a version 6 snapshot (no checksum) must still load.
-    crc_dir = "/tmp/cinder-smoke-rdb-crc"
+    crc_dir = os.path.join(TMPDIR, "cinder-smoke-rdb-crc")
     proc = start_server(data_dir=crc_dir)
     try:
         c = Client(PORT)
@@ -7069,7 +7284,7 @@ def main():
             proc.wait(timeout=5)
     # A hand-built version 6 snapshot (magic, version 6, one string
     # record, end marker, no checksum) still loads.
-    v6_dir = "/tmp/cinder-smoke-rdb-v6"
+    v6_dir = os.path.join(TMPDIR, "cinder-smoke-rdb-v6")
     shutil.rmtree(v6_dir, ignore_errors=True)
     os.makedirs(v6_dir)
     def rdb_str(b):
@@ -7098,7 +7313,7 @@ def main():
     # A SETID with ENTRIESREAD is logged with the full command, so
     # an AOF replay restores the counter a group had — including a
     # counter a group got without ever reading.
-    setid_dir = "/tmp/cinder-smoke-setid"
+    setid_dir = os.path.join(TMPDIR, "cinder-smoke-setid")
     proc = start_server(data_dir=setid_dir)
     try:
         c = Client(PORT)
@@ -7133,7 +7348,7 @@ def main():
     # worker thread writes dump.rdb, so the server stays responsive;
     # INFO reports the pool size and the save status, and a restart
     # with the AOF deleted restores from the background snapshot.
-    bg_dir = "/tmp/cinder-smoke-bgsave"
+    bg_dir = os.path.join(TMPDIR, "cinder-smoke-bgsave")
     proc = start_server(["--threads", "2"], data_dir=bg_dir)
     try:
         c = Client(PORT)
@@ -7254,7 +7469,7 @@ def main():
     # exits 0 with a Markdown table (one row per operation). A small
     # run here just proves the tool works end to end; the real
     # numbers vs Redis live in the README Benchmarks section.
-    bench_dir = "/tmp/cinder-smoke-bench"
+    bench_dir = os.path.join(TMPDIR, "cinder-smoke-bench")
     proc = start_server(data_dir=bench_dir)
     try:
         bench = subprocess.run(
@@ -7269,7 +7484,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.130.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.131.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -7280,8 +7495,8 @@ def main():
 
     # Replication: REPLICAOF streams a full sync, then live writes.
     # A key whose TTL passed before the sync is not in the dump.
-    repl_primary_dir = "/tmp/cinder-smoke-repl-primary"
-    repl_replica_dir = "/tmp/cinder-smoke-repl-replica"
+    repl_primary_dir = os.path.join(TMPDIR, "cinder-smoke-repl-primary")
+    repl_replica_dir = os.path.join(TMPDIR, "cinder-smoke-repl-replica")
     primary = start_server(data_dir=repl_primary_dir)
     replica = None
     try:
@@ -7547,8 +7762,8 @@ def main():
     # aged out of it gets a full resync instead — the FLUSHALL wipes a
     # key written directly to the replica, and the dump rebuilds the
     # whole dataset.
-    fb_primary_dir = "/tmp/cinder-smoke-fallback-primary"
-    fb_replica_dir = "/tmp/cinder-smoke-fallback-replica"
+    fb_primary_dir = os.path.join(TMPDIR, "cinder-smoke-fallback-primary")
+    fb_replica_dir = os.path.join(TMPDIR, "cinder-smoke-fallback-replica")
     fb_primary = start_server(["--repl-backlog-size", "128"],
                               port=7779, data_dir=fb_primary_dir)
     fb_replica = None
@@ -7614,8 +7829,8 @@ def main():
     # reports role:master; the old primary's later writes stop flowing.
     # Promotion forgets the stream position, so reattaching to the old
     # primary full-syncs and wipes writes made while promoted.
-    fo_primary_dir = "/tmp/cinder-smoke-failover-primary"
-    fo_replica_dir = "/tmp/cinder-smoke-failover-replica"
+    fo_primary_dir = os.path.join(TMPDIR, "cinder-smoke-failover-primary")
+    fo_replica_dir = os.path.join(TMPDIR, "cinder-smoke-failover-replica")
     fo_primary = start_server(port=7781, data_dir=fo_primary_dir)
     fo_replica = None
     try:
@@ -7818,7 +8033,7 @@ def main():
 
     # Unknown policy is a startup error, not a silent default.
     bad = subprocess.run(
-        [BIN, "--port", str(PORT), "--data-dir", "/tmp/cinder-smoke-bad",
+        [BIN, "--port", str(PORT), "--data-dir", os.path.join(TMPDIR, "cinder-smoke-bad"),
          "--aof-fsync", "bogus"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10,
     )
@@ -7827,7 +8042,7 @@ def main():
 
     # A thread count outside 1..32 is a startup error too.
     bad_threads = subprocess.run(
-        [BIN, "--port", str(PORT), "--data-dir", "/tmp/cinder-smoke-bad",
+        [BIN, "--port", str(PORT), "--data-dir", os.path.join(TMPDIR, "cinder-smoke-bad"),
          "--threads", "0"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10,
     )

@@ -19,6 +19,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -41,7 +42,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.130.0"
+#define CINDER_VERSION "0.131.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -52,6 +53,7 @@ static long long g_start_ms;
 static long long g_commands_processed;
 static size_t g_max_entries; /* 0 = unlimited */
 static int g_replaying;
+static int g_applying_replication; /* dispatching a streamed command */
 
 /* Replication offsets and backlog. The primary counts every byte of
    the live write stream it forwards (g_master_repl_offset) under its
@@ -1434,6 +1436,256 @@ static int collect_sunion(char **argv, int first, int argc,
     return 0;
 }
 
+/* ---------- MIGRATE destination connection ----------
+ * MIGRATE is the one dispatch command that opens a socket: it
+ * connects to the destination instance, AUTHs and SELECTs when
+ * asked, RESTOREs each key's DUMP payload there, and only then
+ * deletes the source key (unless COPY). Like real Redis it does
+ * this synchronously on the event loop, so the loop stalls for
+ * the duration — bounded by the caller's timeout, which is an
+ * idle timeout: each connect, write, and read wait gets the full
+ * timeout, and 0 waits indefinitely (as BLOCK 0 does). Migrating
+ * to this same server therefore times out: the loop is busy
+ * migrating and cannot answer itself. It must never run from
+ * the AOF or the replication stream — propagation rewrites a
+ * real migration as the DEL it performed locally, so neither
+ * ever carries MIGRATE; the handler refuses if one shows up. */
+
+typedef struct {
+    int fd;
+    long long timeout_ms; /* idle wait per operation; 0 = forever */
+    char *buf;            /* unread reply bytes */
+    size_t len, cap, pos;
+} MigConn;
+
+/* Wait until fd is ready for events. Returns 1 ready, 0 timed
+   out, -1 on error (errno set). */
+static int mig_wait(int fd, short events, long long timeout_ms) {
+    struct pollfd pfd = {.fd = fd, .events = events};
+    int t = timeout_ms == 0 ? -1
+            : timeout_ms > INT_MAX ? INT_MAX : (int)timeout_ms;
+    for (;;) {
+        int rc = poll(&pfd, 1, t);
+        if (rc > 0) return 1;
+        if (rc == 0) return 0;
+        if (errno != EINTR) return -1;
+    }
+}
+
+/* Connect to host:port (any address family getaddrinfo returns).
+   Returns the non-blocking fd, or -1 with *err_out a malloc'd
+   description (the caller frees it). */
+static int mig_connect(const char *host, int port, long long timeout_ms,
+                       char **err_out) {
+    char portbuf[16];
+    snprintf(portbuf, sizeof(portbuf), "%d", port);
+    struct addrinfo hints = {0};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(host, portbuf, &hints, &res);
+    if (gai != 0) {
+        *err_out = strdup(gai_strerror(gai));
+        return -1;
+    }
+    int last_err = ECONNREFUSED;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) { last_err = errno; continue; }
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            last_err = errno;
+            close(fd);
+            continue;
+        }
+        int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if (rc < 0 && errno == EINPROGRESS) {
+            int w = mig_wait(fd, POLLOUT, timeout_ms);
+            if (w == 0) {
+                last_err = ETIMEDOUT;
+                close(fd);
+                continue;
+            }
+            if (w < 0) {
+                last_err = errno;
+                close(fd);
+                continue;
+            }
+            int soerr = 0;
+            socklen_t slen = sizeof(soerr);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) < 0)
+                soerr = errno;
+            if (soerr != 0) {
+                last_err = soerr;
+                close(fd);
+                continue;
+            }
+            rc = 0;
+        }
+        if (rc == 0) {
+            freeaddrinfo(res);
+            return fd;
+        }
+        last_err = errno;
+        close(fd);
+    }
+    freeaddrinfo(res);
+    *err_out = strdup(strerror(last_err));
+    return -1;
+}
+
+/* Send all of data. Returns 0, or -1 on error/timeout. */
+static int mig_send_all(MigConn *m, const char *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(m->fd, data + off, len - off, MSG_NOSIGNAL);
+        if (n > 0) { off += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (mig_wait(m->fd, POLLOUT, m->timeout_ms) == 1) continue;
+            return -1;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+/* Pull more reply bytes into the buffer. Returns 1 when bytes
+   arrived, 0 on EOF, -1 on error/timeout. */
+static int mig_fill(MigConn *m) {
+    if (m->pos > 0) {
+        memmove(m->buf, m->buf + m->pos, m->len - m->pos);
+        m->len -= m->pos;
+        m->pos = 0;
+    }
+    if (m->len == m->cap) {
+        size_t ncap = m->cap ? m->cap * 2 : 4096;
+        char *nb = realloc(m->buf, ncap);
+        if (!nb) return -1;
+        m->buf = nb;
+        m->cap = ncap;
+    }
+    for (;;) {
+        ssize_t n = recv(m->fd, m->buf + m->len, m->cap - m->len, 0);
+        if (n > 0) { m->len += (size_t)n; return 1; }
+        if (n == 0) return 0;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (mig_wait(m->fd, POLLIN, m->timeout_ms) == 1) continue;
+            return -1;
+        }
+        return -1;
+    }
+}
+
+/* Read one CRLF-terminated line, malloc'd without the CRLF.
+   NULL on EOF, error, timeout, or an overlong line. */
+static char *mig_read_line(MigConn *m) {
+    for (;;) {
+        for (size_t i = m->pos; i + 1 < m->len; i++) {
+            if (m->buf[i] == '\r' && m->buf[i + 1] == '\n') {
+                size_t n = i - m->pos;
+                char *line = malloc(n + 1);
+                if (!line) return NULL;
+                memcpy(line, m->buf + m->pos, n);
+                line[n] = '\0';
+                m->pos = i + 2;
+                return line;
+            }
+        }
+        if (m->len - m->pos > 65536) return NULL; /* not a reply line */
+        if (mig_fill(m) != 1) return NULL;
+    }
+}
+
+/* Consume exactly n reply bytes. Returns 0, or -1. */
+static int mig_discard(MigConn *m, size_t n) {
+    while (n > 0) {
+        size_t have = m->len - m->pos;
+        if (have > 0) {
+            size_t take = have < n ? have : n;
+            m->pos += take;
+            n -= take;
+            continue;
+        }
+        if (mig_fill(m) != 1) return -1;
+    }
+    return 0;
+}
+
+/* Read one RESP reply. Returns 1 for a simple string (+text in
+   *text_out, malloc'd), 0 for an error reply (-text in
+   *text_out), and -1 for an I/O failure, a timeout, or a reply
+   that is not a simple/error string (a bulk or array reply is
+   consumed whole, then reported as -1: AUTH, SELECT, and RESTORE
+   all answer +OK or an error, so anything else means the peer
+   is not speaking the protocol MIGRATE expects). */
+static int mig_read_reply(MigConn *m, char **text_out, int depth) {
+    *text_out = NULL;
+    if (depth > 8) return -1;
+    char *line = mig_read_line(m);
+    if (!line) return -1;
+    char kind = line[0];
+    if (kind == '+' || kind == '-') {
+        *text_out = strdup(line + 1);
+        free(line);
+        if (!*text_out) return -1;
+        return kind == '+' ? 1 : 0;
+    }
+    long long n;
+    int ok = parse_ll(line + 1, &n);
+    free(line);
+    if (!ok) return -1;
+    if (kind == ':') return -1;
+    if (kind == '$') {
+        if (n == -1) return -1;
+        if (n < 0 || n > 512LL * 1024 * 1024) return -1;
+        if (mig_discard(m, (size_t)n + 2) < 0) return -1;
+        return -1;
+    }
+    if (kind == '*') {
+        if (n == -1) return -1;
+        if (n < 0 || n > 1048576) return -1;
+        for (long long i = 0; i < n; i++) {
+            char *sub = NULL;
+            if (mig_read_reply(m, &sub, depth + 1) < 0) {
+                free(sub);
+                return -1;
+            }
+            free(sub);
+        }
+        return -1;
+    }
+    return -1;
+}
+
+/* Send one command to the destination and require +OK. Returns
+   0 on +OK, 1 when the destination answered an error (*err_out
+   its text, malloc'd), -1 on an I/O failure or timeout, with
+   *writing set when the failure was on the send side. */
+static int mig_cmd(MigConn *m, char **argv, int argc,
+                   char **err_out, int *writing) {
+    *err_out = NULL;
+    *writing = 0;
+    Dbuf out = {0};
+    emit_resp_cmd(&out, argv, argc);
+    int rc = mig_send_all(m, out.data ? out.data : "", out.len);
+    free(out.data);
+    if (rc < 0) { *writing = 1; return -1; }
+    char *text = NULL;
+    rc = mig_read_reply(m, &text, 0);
+    if (rc == 1 && text && strcmp(text, "OK") == 0) {
+        free(text);
+        return 0;
+    }
+    if (rc == 0) {
+        *err_out = text;
+        return 1;
+    }
+    free(text);
+    return -1;
+}
+
 static int dispatch(char **argv, int argc, Dbuf *reply) {
     const char *cmd = argv[0];
 
@@ -2104,6 +2356,255 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         if (g_max_entries) store_evict_lru(g_store, g_max_entries);
         dbuf_simple(reply, "OK");
         return 1;
+    }
+    if (strcasecmp(cmd, "MIGRATE") == 0) {
+        /* MIGRATE host port key destination-db timeout [COPY]
+           [REPLACE] [AUTH password] [AUTH2 user password]
+           [KEYS key [key ...]]: move keys to another instance,
+           as in Redis, building on DUMP/RESTORE. The key is a
+           single key, or "" with KEYS naming the keys. Each
+           existing key's DUMP payload is RESTOREd on the
+           destination with its absolute expiry (ABSTTL, so the
+           expiry instant survives the move; 0 for no expiry),
+           REPLACE only when asked, and the source key is
+           deleted only after the destination answers +OK for
+           it, unless COPY keeps it. Keys are sent one at a
+           time, in order, and duplicates in KEYS migrate once;
+           missing keys are skipped, and when none of the named
+           keys exists the answer is +NOKEY and no connection
+           is made at all. AUTH/AUTH2 and SELECT destination-db
+           are sent to the destination first, in that order —
+           cinder has no AUTH and one database, so a cinder
+           destination refuses an AUTH and any db but 0, and
+           the payload is cinder's own (see DUMP), so the
+           destination has to be a cinder either way. A
+           destination error (BUSYKEY without REPLACE, say)
+           stops the migration at that key and is reported as
+           "Target instance replied with error: ..."; keys
+           already migrated stay migrated and deleted, the
+           failed key and the ones after it stay here. A
+           connect/read/write failure or an idle timeout is
+           IOERR, with the same partial-progress rule. The
+           local mutation is exactly the deletions, so
+           propagation rewrites the command as DEL of the keys
+           actually deleted (built before connecting, trimmed
+           to the keys that landed): the AOF and replicas
+           never re-run a MIGRATE, and a COPY migration, a
+           NOKEY, and a failure before any key landed mutate
+           nothing and log nothing. Synchronous on the event
+           loop, as in Redis, so the loop stalls up to the
+           timeout per idle wait; migrating to this same
+           server times out, since the loop cannot answer
+           itself. Inside MULTI it queues and runs at EXEC.
+           Refused during AOF replay and replication apply,
+           which a rewritten DEL never triggers. */
+        if (g_replaying || g_applying_replication)
+            return dbuf_error(reply, "MIGRATE cannot run from the AOF or the replication stream"), 0;
+        if (argc < 6)
+            return dbuf_error(reply, "wrong number of arguments for 'migrate' command"), 0;
+        long long port, dest_db, timeout_ms;
+        if (!parse_ll(argv[2], &port) || port <= 0 || port > 65535)
+            return dbuf_error(reply, "invalid port"), 0;
+        if (!parse_ll(argv[4], &dest_db))
+            return dbuf_error(reply, "value is not an integer or out of range"), 0;
+        if (dest_db < 0)
+            return dbuf_error(reply, "DB index is out of range"), 0;
+        if (!parse_ll(argv[5], &timeout_ms))
+            return dbuf_error(reply, "timeout is not an integer or out of range"), 0;
+        if (timeout_ms < 0)
+            return dbuf_error(reply, "timeout is negative"), 0;
+        int copy = 0, replace = 0;
+        const char *auth_user = NULL, *auth_pass = NULL;
+        int keys_at = -1;
+        for (int i = 6; i < argc; i++) {
+            if (strcasecmp(argv[i], "COPY") == 0) {
+                copy = 1;
+            } else if (strcasecmp(argv[i], "REPLACE") == 0) {
+                replace = 1;
+            } else if (strcasecmp(argv[i], "AUTH") == 0) {
+                if (auth_pass || i + 1 >= argc)
+                    return dbuf_error(reply, "syntax error"), 0;
+                auth_pass = argv[++i];
+            } else if (strcasecmp(argv[i], "AUTH2") == 0) {
+                if (auth_pass || i + 2 >= argc)
+                    return dbuf_error(reply, "syntax error"), 0;
+                auth_user = argv[i + 1];
+                auth_pass = argv[i + 2];
+                i += 2;
+            } else if (strcasecmp(argv[i], "KEYS") == 0) {
+                if (i + 1 >= argc)
+                    return dbuf_error(reply, "syntax error"), 0;
+                keys_at = i + 1;
+                break;
+            } else {
+                return dbuf_error(reply, "syntax error"), 0;
+            }
+        }
+        /* The key argument is either the one key, or "" with
+           KEYS naming them, as in Redis. */
+        if ((argv[3][0] == '\0') != (keys_at >= 0))
+            return dbuf_error(reply, "syntax error"), 0;
+        int nkeys = keys_at >= 0 ? argc - keys_at : 1;
+        char **keys = keys_at >= 0 ? argv + keys_at : argv + 3;
+
+        /* Dump every existing key first, deduplicated, so a
+           NOKEY answer needs no connection and a payload is
+           never taken from a key the destination then refuses
+           halfway through collecting. */
+        typedef struct { const char *key; char *payload;
+                         long long expire_at; } MigKey;
+        MigKey *items = calloc((size_t)nkeys, sizeof(MigKey));
+        if (!items) return dbuf_error(reply, "out of memory"), 0;
+        int nitems = 0;
+        for (int i = 0; i < nkeys; i++) {
+            int dup = 0;
+            for (int j = 0; j < nitems; j++)
+                if (strcmp(items[j].key, keys[i]) == 0) dup = 1;
+            if (dup) continue;
+            const Entry *e = store_entry(g_store, keys[i]);
+            if (!e) continue;
+            long long expire_at = e->expire_at;
+            char *payload = NULL;
+            size_t plen = 0;
+            int rc = rdb_dump(g_store, keys[i], &payload, &plen);
+            if (rc == 1) continue; /* expired hash fields only */
+            if (rc != 0) {
+                for (int j = 0; j < nitems; j++) free(items[j].payload);
+                free(items);
+                return dbuf_error(reply, "out of memory"), 0;
+            }
+            items[nitems].key = keys[i];
+            items[nitems].payload = payload;
+            items[nitems].expire_at = expire_at;
+            nitems++;
+        }
+        if (nitems == 0) {
+            free(items);
+            return dbuf_simple(reply, "NOKEY"), 0;
+        }
+        /* The DEL rewrite, built before connecting so an
+           out-of-memory failure sends nothing; trimmed below
+           to the keys actually deleted, in order. */
+        char **rargv = NULL;
+        if (!copy) {
+            rargv = calloc((size_t)nitems + 1, sizeof(char *));
+            if (rargv) {
+                rargv[0] = strdup("DEL");
+                if (!rargv[0]) { free(rargv); rargv = NULL; }
+            }
+            for (int i = 0; rargv && i < nitems; i++) {
+                rargv[i + 1] = strdup(items[i].key);
+                if (!rargv[i + 1]) {
+                    for (int j = 0; j <= i; j++) free(rargv[j]);
+                    free(rargv);
+                    rargv = NULL;
+                }
+            }
+            if (!rargv) {
+                for (int j = 0; j < nitems; j++) free(items[j].payload);
+                free(items);
+                return dbuf_error(reply, "out of memory"), 0;
+            }
+        }
+
+        int deleted = 0;
+        char *fail = NULL; /* malloc'd error reply line, no CRLF */
+        int fail_io = 0, fail_writing = 0;
+        char *conn_err = NULL;
+        int fd = mig_connect(argv[1], (int)port, timeout_ms, &conn_err);
+        if (fd < 0) {
+            Dbuf msg = {0};
+            dbuf_putf(&msg, "IOERR error connecting to the destination instance: %s",
+                      conn_err ? conn_err : "unknown error");
+            dbuf_put(&msg, "\0", 1); /* Dbuf is not terminated */
+            free(conn_err);
+            fail = msg.data;
+            fail_io = 1;
+        } else {
+            MigConn m = {.fd = fd, .timeout_ms = timeout_ms};
+            char dbbuf[32];
+            snprintf(dbbuf, sizeof(dbbuf), "%lld", dest_db);
+            /* AUTH (when asked), then SELECT, then one RESTORE
+               per key; stop at the first failure. */
+            for (int step = -2; step < nitems && !fail && !fail_io; step++) {
+                char ttlbuf[32];
+                char *av[7];
+                int ac;
+                if (step == -2) {
+                    if (!auth_pass) continue;
+                    av[0] = "AUTH";
+                    if (auth_user) {
+                        av[1] = (char *)auth_user;
+                        av[2] = (char *)auth_pass;
+                        ac = 3;
+                    } else {
+                        av[1] = (char *)auth_pass;
+                        ac = 2;
+                    }
+                } else if (step == -1) {
+                    av[0] = "SELECT";
+                    av[1] = dbbuf;
+                    ac = 2;
+                } else {
+                    snprintf(ttlbuf, sizeof(ttlbuf), "%lld",
+                             items[step].expire_at == -1
+                                 ? 0 : items[step].expire_at);
+                    av[0] = "RESTORE";
+                    av[1] = (char *)items[step].key;
+                    av[2] = ttlbuf;
+                    av[3] = items[step].payload;
+                    av[4] = "ABSTTL";
+                    av[5] = "REPLACE";
+                    ac = replace ? 6 : 5;
+                }
+                char *err = NULL;
+                int writing = 0;
+                int rc = mig_cmd(&m, av, ac, &err, &writing);
+                if (rc == 0) {
+                    if (step >= 0 && !copy) {
+                        store_del(g_store, items[step].key);
+                        deleted++;
+                    }
+                    continue;
+                }
+                if (rc == 1) {
+                    Dbuf msg = {0};
+                    dbuf_putf(&msg, "ERR Target instance replied with error: %s",
+                              err ? err : "");
+                    dbuf_put(&msg, "\0", 1);
+                    fail = msg.data;
+                } else {
+                    fail_io = 1;
+                    fail_writing = writing;
+                }
+                free(err);
+            }
+            free(m.buf);
+            close(fd);
+        }
+        for (int j = 0; j < nitems; j++) free(items[j].payload);
+        free(items);
+        if (rargv) {
+            if (deleted > 0) {
+                for (int i = deleted + 1; i <= nitems; i++) free(rargv[i]);
+                rewrite_set(rargv, deleted + 1);
+            } else {
+                for (int i = 0; i <= nitems; i++) free(rargv[i]);
+                free(rargv);
+            }
+        }
+        if (fail || fail_io) {
+            if (fail_io && !fail)
+                dbuf_putf(reply, "-IOERR error or timeout %s the destination instance\r\n",
+                          fail_writing ? "writing to" : "reading from");
+            else
+                dbuf_putf(reply, "-%s\r\n",
+                          fail ? fail : "ERR out of memory");
+            free(fail);
+            return deleted > 0 ? 1 : 0;
+        }
+        dbuf_simple(reply, "OK");
+        return deleted > 0 ? 1 : 0;
     }
     if (strcasecmp(cmd, "UNLINK") == 0) {
         /* UNLINK key [key ...]: delete keys, answering how many were
@@ -7810,7 +8311,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "MSET", "MGET", "GETDEL", "GETEX",
             "SETNX", "SETEX", "GETSET", "APPEND", "STRLEN",
             "GETRANGE", "SETRANGE", "SETBIT", "GETBIT", "BITCOUNT", "BITOP", "BITFIELD",
-            "DEL", "EXISTS", "TYPE", "RENAME", "RENAMENX", "COPY", "DUMP", "RESTORE", "UNLINK", "OBJECT", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "PERSIST", "INCR", "DECR",
+            "DEL", "EXISTS", "TYPE", "RENAME", "RENAMENX", "COPY", "DUMP", "RESTORE", "MIGRATE", "UNLINK", "OBJECT", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "PERSIST", "INCR", "DECR",
             "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
             "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM", "LPOS", "LREM",
             "LMOVE", "BLMOVE", "RPOPLPUSH", "BRPOPLPUSH", "LMPOP", "BLMPOP", "BLPOP", "BRPOP",
@@ -9839,7 +10340,9 @@ int main(int argc, char **argv) {
                            exception: while repl_syncing they are the
                            snapshot, not the stream. */
                         Dbuf reply = {0};
+                        g_applying_replication = 1;
                         int drc = dispatch(cargv, cargc, &reply);
+                        g_applying_replication = 0;
                         free(reply.data);
                         if (!c->repl_syncing)
                             g_slave_repl_offset += (long long)rawlen;
