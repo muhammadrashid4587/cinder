@@ -42,7 +42,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.135.0"
+#define CINDER_VERSION "0.136.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -8473,6 +8473,31 @@ typedef struct Client {
                            can ride in a CLIENT INFO/LIST line */
     char *lib_name;     /* CLIENT SETINFO lib-name, NULL when unset */
     char *lib_ver;      /* CLIENT SETINFO lib-ver, NULL when unset */
+    int no_evict;       /* CLIENT NO-EVICT: exempt from client
+                           eviction (cinder evicts no clients, so
+                           the flag is recorded and reported, and
+                           there is nothing to be exempt from) */
+    int no_touch;       /* CLIENT NO-TOUCH: this connection's
+                           accesses do not move keys' LRU/idle
+                           stamps (store.no_touch while it runs) */
+    int tracking;       /* CLIENT TRACKING ON: server-assisted
+                           client-side caching for this connection */
+    int tracking_bcast; /* broadcast mode: invalidate by prefix,
+                           no per-key read table */
+    int tracking_optin; /* track only after CLIENT CACHING YES */
+    int tracking_optout;/* track unless CLIENT CACHING NO */
+    int tracking_noloop;/* own writes do not invalidate own cache */
+    long long tracking_redir; /* generation of the connection
+                           invalidations are delivered to, 0 = this
+                           connection itself */
+    char **tracking_prefixes; /* BCAST prefixes ("" = everything) */
+    size_t tracking_prefix_len, tracking_prefix_cap;
+    char **tracked_keys; /* default mode: keys this connection
+                           read since tracking started (or since
+                           they were last invalidated) */
+    size_t tracked_len, tracked_cap;
+    int caching_next;   /* CLIENT CACHING YES/NO for the next data
+                           command: 1, 0, or -1 = not given */
     long long connected_ms; /* accept/connect time, for CLIENT INFO age */
     long long last_cmd_ms;  /* last command time, for CLIENT INFO idle */
     char last_cmd[32];  /* last command name, lowercased and sanitized
@@ -8557,6 +8582,7 @@ static void client_add(int fd) {
     c->connected_ms = now_ms();
     c->last_cmd_ms = c->connected_ms;
     c->authenticated = g_requirepass == NULL;
+    c->caching_next = -1;
     /* Register with epoll for reads; EPOLLOUT is added by
        client_sync_interest when the client has output pending or its
        outbound replication connect is still completing. */
@@ -8670,6 +8696,226 @@ static int watch_dirty(Client *c) {
     return 0;
 }
 
+/* ---------- CLIENT TRACKING / NO-EVICT / NO-TOUCH ----------
+ * Server-assisted client-side caching, as in Redis. In the
+ * default mode the keys a tracking connection reads are recorded
+ * (the store's on_access hook, gated to read-only data commands
+ * by ctx_begin below; misses count, a cached nil goes stale when
+ * the key is created), and when any of them really changes —
+ * written, deleted, expired, evicted (the store's on_change
+ * hook, the same real-change points that bump a key's WATCH
+ * version, so a no-op write invalidates nothing) — the connection
+ * is sent an invalidation message, ["invalidate", [key, ...]],
+ * and those keys leave its table until it reads them again. In
+ * BCAST mode there is no read table: every change to a key under
+ * one of the connection's prefixes invalidates. OPTIN/OPTOUT
+ * gate the recording per command through CLIENT CACHING YES/NO;
+ * NOLOOP keeps the connection's own writes from invalidating its
+ * own cache; REDIRECT delivers the messages to another
+ * connection instead. A FLUSHALL/FLUSHDB invalidates everything
+ * with ["invalidate", nil], as in Redis.
+ *
+ * Delivery is the one deviation, stated plainly: cinder speaks
+ * RESP2 only and has no pub/sub, so there is no
+ * __redis__:invalidate channel and no RESP3 push type — the
+ * message is a plain RESP array sent on the target connection
+ * itself (the tracking connection, or the REDIRECT target), and
+ * a client using tracking must be ready to read it between
+ * replies. If the REDIRECT target has gone away, the message
+ * falls back to the tracking connection rather than being
+ * dropped, so a cache is never left silently stale; CLIENT INFO
+ * flags that state R, as Redis does. Messages are queued while a
+ * command runs and flushed right after its reply, so a writer
+ * that also tracks reads its own +OK before its invalidation.
+ *
+ * NO-TOUCH rides the same per-command context: while a no-touch
+ * connection's command runs, store.no_touch keeps entry_access
+ * from moving LRU/idle stamps. NO-EVICT is a recorded flag only:
+ * Redis exempts the connection from client eviction under
+ * maxmemory-clients, and cinder has no client eviction to exempt
+ * it from. All of it is per-client state: never AOF-logged or
+ * replicated, NOAUTH-gated, queued inside MULTI, dropped by
+ * RESET and by disconnect. */
+
+static Client *g_ctx_client; /* connection whose command is running */
+static int g_record_tracking; /* its read lookups go in its table */
+static int g_tracking_clients; /* connections with tracking on */
+static char **g_changed_keys; /* keys changed by the running command */
+static size_t g_changed_len, g_changed_cap;
+static int g_changed_flush; /* the running command flushed the dataset */
+
+static void client_reply(Client *c, Dbuf *reply,
+                         unsigned long long target);
+
+static int str_list_contains(char **list, size_t len, const char *value) {
+    for (size_t i = 0; i < len; i++)
+        if (strcmp(list[i], value) == 0) return 1;
+    return 0;
+}
+
+static int str_list_add(char ***list, size_t *len, size_t *cap,
+                        const char *value) {
+    if (str_list_contains(*list, *len, value)) return 0;
+    if (*len == *cap) {
+        size_t ncap = *cap ? *cap * 2 : 8;
+        char **nl = realloc(*list, ncap * sizeof(char *));
+        if (!nl) return -1;
+        *list = nl;
+        *cap = ncap;
+    }
+    (*list)[*len] = strdup(value);
+    if (!(*list)[*len]) return -1;
+    (*len)++;
+    return 0;
+}
+
+static void str_list_clear(char ***list, size_t *len, size_t *cap) {
+    for (size_t i = 0; i < *len; i++) free((*list)[i]);
+    free(*list);
+    *list = NULL;
+    *len = 0;
+    *cap = 0;
+}
+
+static void str_list_remove(char **list, size_t *len, const char *value) {
+    for (size_t i = 0; i < *len; i++) {
+        if (strcmp(list[i], value) == 0) {
+            free(list[i]);
+            list[i] = list[--(*len)];
+            return;
+        }
+    }
+}
+
+/* Drop a connection's whole tracking state (TRACKING OFF, RESET,
+   disconnect). */
+static void tracking_clear(Client *c) {
+    if (c->tracking) g_tracking_clients--;
+    c->tracking = 0;
+    c->tracking_bcast = 0;
+    c->tracking_optin = 0;
+    c->tracking_optout = 0;
+    c->tracking_noloop = 0;
+    c->tracking_redir = 0;
+    c->caching_next = -1;
+    str_list_clear(&c->tracking_prefixes, &c->tracking_prefix_len,
+                   &c->tracking_prefix_cap);
+    str_list_clear(&c->tracked_keys, &c->tracked_len, &c->tracked_cap);
+}
+
+/* Store hooks (installed in main). They only record names; the
+   invalidation messages go out in flush_invalidations, after the
+   running command's reply. With no tracking connection they are
+   a single counter check, so the AOF replay and ordinary
+   commands pay nothing for them. */
+static void tracking_on_access(void *arg, const char *key) {
+    (void)arg;
+    Client *c = g_ctx_client;
+    if (!c || !c->tracking || c->tracking_bcast || !g_record_tracking)
+        return;
+    str_list_add(&c->tracked_keys, &c->tracked_len, &c->tracked_cap, key);
+}
+
+static void tracking_on_change(void *arg, const char *key) {
+    (void)arg;
+    if (!g_tracking_clients || g_changed_flush) return;
+    str_list_add(&g_changed_keys, &g_changed_len, &g_changed_cap, key);
+}
+
+static void tracking_on_flush(void *arg) {
+    (void)arg;
+    if (!g_tracking_clients) return;
+    str_list_clear(&g_changed_keys, &g_changed_len, &g_changed_cap);
+    g_changed_flush = 1;
+}
+
+/* Send the invalidations the command that just ran earned.
+   origin_gen is the connection that ran it (0 for the expiry
+   scan): a NOLOOP tracking connection is skipped for its own
+   writes, and its keys stay in its table for the next writer. */
+static void flush_invalidations(unsigned long long origin_gen) {
+    if (!g_changed_flush && g_changed_len == 0) return;
+    for (size_t i = 0; i < g_nclients; i++) {
+        Client *cl = &g_clients[i];
+        if (!cl->tracking || cl->dead) continue;
+        Dbuf msg = {0};
+        if (g_changed_flush) {
+            dbuf_array_header(&msg, 2);
+            dbuf_bulk(&msg, "invalidate", 10);
+            dbuf_null_array(&msg);
+            str_list_clear(&cl->tracked_keys, &cl->tracked_len,
+                           &cl->tracked_cap);
+        } else {
+            /* Collect first: removing from the tracked table
+               while walking the changed list is fine, but the
+               message needs the count up front. */
+            const char **hit = NULL;
+            size_t nhit = 0, cap = 0;
+            for (size_t k = 0; k < g_changed_len; k++) {
+                const char *key = g_changed_keys[k];
+                if (cl->tracking_noloop && cl->gen == origin_gen)
+                    continue;
+                int match;
+                if (cl->tracking_bcast) {
+                    match = 0;
+                    for (size_t p = 0; p < cl->tracking_prefix_len; p++) {
+                        const char *pre = cl->tracking_prefixes[p];
+                        if (strncmp(key, pre, strlen(pre)) == 0) {
+                            match = 1;
+                            break;
+                        }
+                    }
+                } else {
+                    match = str_list_contains(cl->tracked_keys,
+                                              cl->tracked_len, key);
+                }
+                if (!match) continue;
+                if (nhit == cap) {
+                    size_t ncap = cap ? cap * 2 : 8;
+                    const char **nh = realloc(hit, ncap * sizeof(char *));
+                    if (!nh) break;
+                    hit = nh;
+                    cap = ncap;
+                }
+                hit[nhit++] = key;
+                if (!cl->tracking_bcast)
+                    str_list_remove(cl->tracked_keys, &cl->tracked_len,
+                                    key);
+            }
+            if (nhit) {
+                dbuf_array_header(&msg, 2);
+                dbuf_bulk(&msg, "invalidate", 10);
+                dbuf_array_header(&msg, (long long)nhit);
+                for (size_t k = 0; k < nhit; k++)
+                    dbuf_bulk(&msg, hit[k], strlen(hit[k]));
+            }
+            free(hit);
+        }
+        if (msg.len) {
+            Client *target = cl;
+            if (cl->tracking_redir) {
+                target = NULL;
+                for (size_t j = 0; j < g_nclients; j++) {
+                    Client *t = &g_clients[j];
+                    if ((long long)t->gen == cl->tracking_redir &&
+                        !t->dead && !t->is_replica && !t->is_repl_link) {
+                        target = t;
+                        break;
+                    }
+                }
+                /* Target gone: fall back to the tracking
+                   connection itself rather than dropping the
+                   invalidation and leaving its cache stale. */
+                if (!target) target = cl;
+            }
+            client_reply(target, &msg, 0);
+        }
+        free(msg.data);
+    }
+    str_list_clear(&g_changed_keys, &g_changed_len, &g_changed_cap);
+    g_changed_flush = 0;
+}
+
 /* ---------- CLIENT PAUSE / UNPAUSE ----------
  * CLIENT PAUSE <timeout-ms> [WRITE|ALL] holds commands from normal
  * clients unexecuted until the timeout passes or CLIENT UNPAUSE
@@ -8775,6 +9021,51 @@ static int command_pause_held(Client *c, char **argv, int argc) {
     return 1;
 }
 
+/* Does this command's key lookups go into the running
+   connection's tracking table: a read-only data command (the
+   WRITE-pause list, minus the admin/connection commands and the
+   key-name listings, whose replies are not cached values), with
+   OPTIN/OPTOUT gating through CLIENT CACHING. SORT/GEORADIUS
+   without STORE and a bare GETEX already read as read-only
+   there; GETEX with a TTL option is a write and records
+   nothing, as in Redis. */
+static int command_records_tracking(Client *c, char **argv, int argc) {
+    if (!c->tracking || c->tracking_bcast) return 0;
+    if (c->tracking_optin && c->caching_next != 1) return 0;
+    if (c->tracking_optout && c->caching_next == 0) return 0;
+    static const char *not_data[] = {
+        "PING", "ECHO", "QUIT", "SHUTDOWN", "KEYS", "SCAN",
+        "RANDOMKEY", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
+        "LASTSAVE", "MULTI", "DISCARD", "WATCH", "UNWATCH",
+        "SELECT", "RESET", "AUTH", "HELLO", "CLIENT", "SYNC",
+        "PSYNC", "REPLICAOF", "EXEC",
+    };
+    for (size_t i = 0; i < sizeof(not_data) / sizeof(not_data[0]); i++)
+        if (strcasecmp(argv[0], not_data[i]) == 0) return 0;
+    return command_runs_during_write_pause(argv, argc);
+}
+
+/* Start running one command for a connection: install its
+   NO-TOUCH flag in the store and decide whether its read
+   lookups are tracked. ctx_end clears both and consumes the
+   CLIENT CACHING flag, which applies to one data command —
+   CLIENT/admin commands in between do not consume it. */
+static void ctx_begin(Client *c, char **argv, int argc) {
+    g_ctx_client = c;
+    g_store->no_touch = c ? c->no_touch : 0;
+    g_record_tracking = c && argv ? command_records_tracking(c, argv, argc)
+                                   : 0;
+}
+
+static void ctx_end(Client *c, char **argv, int argc) {
+    if (c && argv && strcasecmp(argv[0], "CLIENT") != 0 &&
+        command_runs_during_write_pause(argv, argc))
+        c->caching_next = -1;
+    g_ctx_client = NULL;
+    g_record_tracking = 0;
+    g_store->no_touch = 0;
+}
+
 /* Recompute a client's epoll interest from its current state and
    update the registration only when it changed. Called once per loop
    iteration for every client, before epoll_wait: the poll() loop this
@@ -8821,6 +9112,7 @@ static void client_remove(size_t idx) {
        it: nothing queued ever executes. */
     multi_clear(&g_clients[idx]);
     watch_clear(&g_clients[idx]);
+    tracking_clear(&g_clients[idx]);
     /* ... and a client that disconnects while parked on XREAD or
        XREADGROUP BLOCK drops its parked request with it. */
     if (g_clients[idx].xread_block) {
@@ -9897,7 +10189,9 @@ static void handle_hello(Client *c, char **argv, int argc, Dbuf *reply) {
    reports), peer/local addresses, fd, name, age and idle seconds,
    flags (M = our link to a primary, S = a replica connection,
    B = parked on a blocking command, x = inside MULTI, d = a
-   watched key changed, N = none of those), the one database,
+   watched key changed, e = CLIENT NO-EVICT, t = CLIENT
+   TRACKING, T = CLIENT NO-TOUCH, R = the tracking REDIRECT
+   target is gone, N = none of those), the one database,
    the MULTI queue length (-1 outside MULTI), buffered input and
    output bytes, epoll interest as events, the last command, the
    one user, RESP2, and the CLIENT SETINFO labels. Fields Redis
@@ -9925,7 +10219,7 @@ static void client_info_line(Client *cl, Dbuf *out) {
     char addr[80], laddr[80];
     client_sock_addr(cl, 0, addr, sizeof(addr));
     client_sock_addr(cl, 1, laddr, sizeof(laddr));
-    char flags[8];
+    char flags[16];
     size_t fi = 0;
     if (cl->is_repl_link) flags[fi++] = 'M';
     if (cl->is_replica) flags[fi++] = 'S';
@@ -9933,6 +10227,17 @@ static void client_info_line(Client *cl, Dbuf *out) {
         flags[fi++] = 'B';
     if (cl->in_multi) flags[fi++] = 'x';
     if (watch_dirty(cl)) flags[fi++] = 'd';
+    if (cl->no_evict) flags[fi++] = 'e';
+    if (cl->tracking) flags[fi++] = 't';
+    if (cl->no_touch) flags[fi++] = 'T';
+    if (cl->tracking && cl->tracking_redir) {
+        int found = 0;
+        for (size_t j = 0; j < g_nclients; j++)
+            if ((long long)g_clients[j].gen == cl->tracking_redir &&
+                !g_clients[j].dead)
+                found = 1;
+        if (!found) flags[fi++] = 'R';
+    }
     if (fi == 0) flags[fi++] = 'N';
     flags[fi] = '\0';
     char events[4];
@@ -9951,18 +10256,21 @@ static void client_info_line(Client *cl, Dbuf *out) {
               "id=%llu addr=%s laddr=%s fd=%d name=%s age=%lld "
               "idle=%lld flags=%s db=0 multi=%lld qbuf=%zu obl=%zu "
               "events=%s cmd=%s user=default resp=2 lib-name=%s "
-              "lib-ver=%s",
+              "lib-ver=%s redir=%lld",
               cl->gen, addr, laddr, cl->fd,
               cl->name ? cl->name : "", age, idle, flags,
               cl->in_multi ? (long long)cl->queue_len : -1,
               cl->inlen, cl->out.len, events,
               cl->last_cmd[0] ? cl->last_cmd : "NULL",
               cl->lib_name ? cl->lib_name : "",
-              cl->lib_ver ? cl->lib_ver : "");
+              cl->lib_ver ? cl->lib_ver : "",
+              cl->tracking && cl->tracking_redir ? cl->tracking_redir
+                                                  : -1);
 }
 
 /* CLIENT ID|INFO|LIST|SETNAME|GETNAME|SETINFO|KILL|PAUSE|UNPAUSE|
-   HELP, as in Redis: inspect and label connections, terminate
+   TRACKING|TRACKINGINFO|GETREDIR|CACHING|NO-EVICT|NO-TOUCH|HELP,
+   as in Redis: inspect and label connections, terminate
    them, and hold or resume their commands (PAUSE/UNPAUSE, whose
    mechanics live with the pause helpers above). Per-
    client state, so it is handled here rather than in dispatch,
@@ -9984,9 +10292,11 @@ static void client_info_line(Client *cl, Dbuf *out) {
    end of the loop iteration, dropping its MULTI queue, WATCH set,
    and any parked blocking request with it, exactly as a disconnect
    does; a connection already dead (killed earlier in the same
-   iteration, say) is not counted again. TRACKING and friends are
-   not implemented yet and answer the unknown-subcommand error,
-   which CLIENT HELP states rather than hiding. */
+   iteration, say) is not counted again. TRACKING and friends
+   are the client-side-caching state described with the tracking
+   helpers above. REPLY and UNBLOCK are not implemented and
+   answer the unknown-subcommand error, which CLIENT HELP
+   states rather than hiding. */
 static void handle_client(Client *c, char **argv, int argc, Dbuf *reply) {
     if (argc < 2) {
         dbuf_error(reply, "wrong number of arguments for 'client' command");
@@ -10020,10 +10330,22 @@ static void handle_client(Client *c, char **argv, int argc, Dbuf *reply) {
             "    (WRITE suspends only write commands).",
             "UNPAUSE",
             "    Resume commands suspended by CLIENT PAUSE.",
+            "TRACKING <ON|OFF> [REDIRECT <id>] [BCAST]",
+            "         [PREFIX <prefix> [...]] [OPTIN] [OPTOUT] [NOLOOP]",
+            "    Control server-assisted client-side caching.",
+            "TRACKINGINFO",
+            "    Report tracking status for the current connection.",
+            "GETREDIR",
+            "    Return the client ID tracking is redirected to, or -1.",
+            "CACHING <YES|NO>",
+            "    Track (or not) the keys in the next read command.",
+            "NO-EVICT <ON|OFF>",
+            "    Protect the current connection from client eviction.",
+            "NO-TOUCH <ON|OFF>",
+            "    Do not touch LRU/idle stamps of accessed keys.",
             "HELP",
             "    Return this help.",
-            "TRACKING and the other Redis CLIENT subcommands are",
-            "    not implemented yet.",
+            "REPLY and UNBLOCK are not implemented yet.",
         };
         dbuf_array_header(reply, (long long)(sizeof(help) / sizeof(help[0])));
         for (size_t i = 0; i < sizeof(help) / sizeof(help[0]); i++)
@@ -10256,6 +10578,156 @@ static void handle_client(Client *c, char **argv, int argc, Dbuf *reply) {
         dbuf_int(reply, killed);
         return;
     }
+    if ((strcasecmp(sub, "NO-EVICT") == 0 ||
+         strcasecmp(sub, "NO-TOUCH") == 0) && argc == 3) {
+        int *flag = strcasecmp(sub, "NO-EVICT") == 0 ? &c->no_evict
+                                                     : &c->no_touch;
+        if (strcasecmp(argv[2], "ON") == 0) *flag = 1;
+        else if (strcasecmp(argv[2], "OFF") == 0) *flag = 0;
+        else {
+            dbuf_error(reply, "syntax error");
+            return;
+        }
+        dbuf_simple(reply, "OK");
+        return;
+    }
+    if (strcasecmp(sub, "GETREDIR") == 0 && argc == 2) {
+        dbuf_int(reply, c->tracking && c->tracking_redir
+                            ? c->tracking_redir : -1);
+        return;
+    }
+    if (strcasecmp(sub, "CACHING") == 0 && argc == 3) {
+        if (!c->tracking || (!c->tracking_optin && !c->tracking_optout)) {
+            dbuf_error(reply, "CLIENT CACHING can be called only when "
+                              "the client is in OPTIN or OPTOUT mode");
+            return;
+        }
+        if (strcasecmp(argv[2], "YES") == 0) c->caching_next = 1;
+        else if (strcasecmp(argv[2], "NO") == 0) c->caching_next = 0;
+        else {
+            dbuf_error(reply, "syntax error");
+            return;
+        }
+        dbuf_simple(reply, "OK");
+        return;
+    }
+    if (strcasecmp(sub, "TRACKINGINFO") == 0 && argc == 2) {
+        dbuf_array_header(reply, 6);
+        dbuf_bulk(reply, "flags", 5);
+        int nflags = 1 + c->tracking_bcast + c->tracking_optin +
+                     c->tracking_optout + c->tracking_noloop;
+        dbuf_array_header(reply, nflags);
+        const char *onoff = c->tracking ? "on" : "off";
+        dbuf_bulk(reply, onoff, strlen(onoff));
+        if (c->tracking_bcast) dbuf_bulk(reply, "bcast", 5);
+        if (c->tracking_optin) dbuf_bulk(reply, "optin", 5);
+        if (c->tracking_optout) dbuf_bulk(reply, "optout", 6);
+        if (c->tracking_noloop) dbuf_bulk(reply, "noloop", 6);
+        dbuf_bulk(reply, "redirect", 8);
+        dbuf_int(reply, c->tracking && c->tracking_redir
+                            ? c->tracking_redir : -1);
+        dbuf_bulk(reply, "prefixes", 8);
+        dbuf_array_header(reply, (long long)c->tracking_prefix_len);
+        for (size_t i = 0; i < c->tracking_prefix_len; i++)
+            dbuf_bulk(reply, c->tracking_prefixes[i],
+                      strlen(c->tracking_prefixes[i]));
+        return;
+    }
+    if (strcasecmp(sub, "TRACKING") == 0 && argc >= 3) {
+        if (strcasecmp(argv[2], "OFF") == 0) {
+            if (argc != 3) {
+                dbuf_error(reply, "syntax error");
+                return;
+            }
+            tracking_clear(c);
+            dbuf_simple(reply, "OK");
+            return;
+        }
+        if (strcasecmp(argv[2], "ON") != 0) {
+            dbuf_error(reply, "syntax error");
+            return;
+        }
+        /* Parse into locals first: a malformed TRACKING ON leaves
+           the connection's current tracking state alone. */
+        long long redir = 0;
+        int bcast = 0, optin = 0, optout = 0, noloop = 0;
+        char **prefixes = NULL;
+        size_t nprefix = 0, capprefix = 0;
+        const char *err = NULL;
+        for (int i = 3; i < argc && !err; i++) {
+            if (strcasecmp(argv[i], "REDIRECT") == 0) {
+                if (i + 1 >= argc || !parse_ll(argv[i + 1], &redir) ||
+                    redir <= 0)
+                    err = "syntax error";
+                else i++;
+            } else if (strcasecmp(argv[i], "BCAST") == 0) {
+                bcast = 1;
+            } else if (strcasecmp(argv[i], "OPTIN") == 0) {
+                optin = 1;
+            } else if (strcasecmp(argv[i], "OPTOUT") == 0) {
+                optout = 1;
+            } else if (strcasecmp(argv[i], "NOLOOP") == 0) {
+                noloop = 1;
+            } else if (strcasecmp(argv[i], "PREFIX") == 0) {
+                if (i + 1 >= argc) err = "syntax error";
+                else if (str_list_add(&prefixes, &nprefix, &capprefix,
+                                      argv[++i]) < 0)
+                    err = "ERR out of memory";
+            } else err = "syntax error";
+        }
+        if (!err && optin && optout)
+            err = "You can't specify both OPTIN and OPTOUT";
+        if (!err && bcast && (optin || optout))
+            err = "OPTIN or OPTOUT options are not compatible with BCAST";
+        if (!err && nprefix && !bcast)
+            err = "PREFIX option requires BCAST mode to be enabled";
+        if (!err && redir) {
+            /* The target must be a live normal connection now;
+               if it goes away later, delivery falls back to this
+               connection (see flush_invalidations). Redirecting
+               to itself is just no redirect. */
+            if (redir == (long long)c->gen) {
+                redir = 0;
+            } else {
+                int found = 0;
+                for (size_t j = 0; j < g_nclients; j++) {
+                    Client *t = &g_clients[j];
+                    if ((long long)t->gen == redir && !t->dead &&
+                        !t->is_replica && !t->is_repl_link)
+                        found = 1;
+                }
+                if (!found)
+                    err = "The client ID you want redirect to does "
+                          "not exist";
+            }
+        }
+        if (err) {
+            str_list_clear(&prefixes, &nprefix, &capprefix);
+            dbuf_error(reply, err);
+            return;
+        }
+        if (bcast && nprefix == 0 &&
+            str_list_add(&prefixes, &nprefix, &capprefix, "") < 0) {
+            str_list_clear(&prefixes, &nprefix, &capprefix);
+            dbuf_error(reply, "ERR out of memory");
+            return;
+        }
+        /* Re-issuing TRACKING ON replaces the options and drops
+           the recorded table, as a fresh start. */
+        tracking_clear(c);
+        c->tracking = 1;
+        g_tracking_clients++;
+        c->tracking_bcast = bcast;
+        c->tracking_optin = optin;
+        c->tracking_optout = optout;
+        c->tracking_noloop = noloop;
+        c->tracking_redir = redir;
+        c->tracking_prefixes = prefixes;
+        c->tracking_prefix_len = nprefix;
+        c->tracking_prefix_cap = capprefix;
+        dbuf_simple(reply, "OK");
+        return;
+    }
     if (strcasecmp(sub, "PAUSE") == 0 && (argc == 3 || argc == 4)) {
         long long timeout;
         if (!parse_ll(argv[2], &timeout)) {
@@ -10370,7 +10842,9 @@ static void handle_exec(Client *c, int *shutdown_out) {
             free(sub.data);
             continue;
         }
+        ctx_begin(c, q->argv, q->argc);
         int drc = dispatch(q->argv, q->argc, &sub);
+        ctx_end(c, q->argv, q->argc);
         if (drc == 1 && !g_replaying) {
             last_seq = propagate_command(q->argv, q->argc, NULL, 0);
         }
@@ -10610,6 +11084,7 @@ static void mpop_blocked_check(void) {
         if (!c->mpop_block) continue;
         MpopBlock *b = c->mpop_block;
         Dbuf reply = {0};
+        ctx_begin(c, NULL, 0);
         int rc = mpop_try(b, 1, &reply);
         if (rc == 0 && b->deadline_ms >= 0 && now >= b->deadline_ms) {
             if (b->is_move) dbuf_null(&reply);
@@ -10619,10 +11094,14 @@ static void mpop_blocked_check(void) {
             mpop_block_free(b);
             free(b);
             c->mpop_block = NULL;
+            flush_invalidations(c->gen);
+            ctx_end(c, NULL, 0);
             continue;
         }
         if (rc == 0) {
             free(reply.data);
+            flush_invalidations(c->gen);
+            ctx_end(c, NULL, 0);
             continue;
         }
         unsigned long long aof_seq = 0;
@@ -10642,6 +11121,8 @@ static void mpop_blocked_check(void) {
         mpop_block_free(b);
         free(b);
         c->mpop_block = NULL;
+        flush_invalidations(c->gen);
+        ctx_end(c, NULL, 0);
     }
 }
 
@@ -10662,6 +11143,7 @@ static void xread_blocked_check(void) {
         if (c->xread_block) {
             XReadArgs *a = c->xread_block;
             Dbuf reply = {0};
+            ctx_begin(c, NULL, 0);
             if (a->deadline_ms >= 0 && now >= a->deadline_ms) {
                 dbuf_null_array(&reply);
                 client_reply(c, &reply, 0);
@@ -10669,12 +11151,16 @@ static void xread_blocked_check(void) {
                 xread_args_free(a);
                 free(a);
                 c->xread_block = NULL;
+                flush_invalidations(c->gen);
+                ctx_end(c, NULL, 0);
                 continue;
             }
             int rc = xread_collect(&reply, a);
             if (rc == 0) {
                 /* Still nothing: stay parked. */
                 free(reply.data);
+                flush_invalidations(c->gen);
+                ctx_end(c, NULL, 0);
                 continue;
             }
             if (rc == -1)
@@ -10686,11 +11172,14 @@ static void xread_blocked_check(void) {
             xread_args_free(a);
             free(a);
             c->xread_block = NULL;
+            flush_invalidations(c->gen);
+            ctx_end(c, NULL, 0);
             continue;
         }
         if (!c->xreadgroup_block) continue;
         XReadGroupBlock *b = c->xreadgroup_block;
         Dbuf reply = {0};
+        ctx_begin(c, NULL, 0);
         if (b->args.deadline_ms >= 0 && now >= b->args.deadline_ms) {
             dbuf_null_array(&reply);
             client_reply(c, &reply, 0);
@@ -10698,6 +11187,8 @@ static void xread_blocked_check(void) {
             xreadgroup_block_free(b);
             free(b);
             c->xreadgroup_block = NULL;
+            flush_invalidations(c->gen);
+            ctx_end(c, NULL, 0);
             continue;
         }
         int changed = 0;
@@ -10705,6 +11196,8 @@ static void xread_blocked_check(void) {
         if (rc == 0) {
             /* Still nothing: stay parked. */
             free(reply.data);
+            flush_invalidations(c->gen);
+            ctx_end(c, NULL, 0);
             continue;
         }
         unsigned long long aof_seq = 0;
@@ -10724,6 +11217,8 @@ static void xread_blocked_check(void) {
         xreadgroup_block_free(b);
         free(b);
         c->xreadgroup_block = NULL;
+        flush_invalidations(c->gen);
+        ctx_end(c, NULL, 0);
     }
 }
 
@@ -10840,6 +11335,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cinder: out of memory\n");
         return 1;
     }
+    /* CLIENT TRACKING hooks: record read lookups and real key
+       changes while commands run (see the tracking helpers).
+       Inert until a connection turns tracking on, so the
+       snapshot load and AOF replay below pay nothing. */
+    g_store->on_access = tracking_on_access;
+    g_store->on_change = tracking_on_change;
+    g_store->on_flush = tracking_on_flush;
     g_start_ms = now_ms();
 
     /* The worker pool starts before the AOF replay: a background save
@@ -11241,6 +11743,12 @@ int main(int argc, char **argv) {
                     }
                     const char *raw = c->inbuf + off;
                     size_t rawlen = consumed;
+                    /* Per-command context for CLIENT NO-TOUCH /
+                       TRACKING: the store hooks read it while
+                       this command runs, whichever branch below
+                       runs it (dispatch, EXEC, a blocking
+                       handler, the replication link). */
+                    ctx_begin(c, cargv, cargc);
                     if (c->is_repl_link) {
                         /* A command streamed from the primary: apply
                            it, log it to our own AOF, and forward it
@@ -11490,11 +11998,12 @@ int main(int argc, char **argv) {
                                which is what makes RESET safe for a
                                pooled connection handed back. The
                                CLIENT SETNAME/SETINFO labels drop too,
-                               as in Redis. Redis also drops the
-                               selected database, client tracking, and
+                               as in Redis, and so do client tracking
+                               and the NO-EVICT/NO-TOUCH flags. Redis
+                               also drops the selected database and
                                the RESP protocol version; cinder has
-                               one database, no tracking, and RESP2
-                               only, so there is nothing else to drop.
+                               one database and RESP2 only, so there
+                               is nothing else to drop.
                                It runs at once even inside
                                MULTI (see the queue exemption above)
                                and is never AOF-logged or replicated:
@@ -11516,6 +12025,9 @@ int main(int argc, char **argv) {
                                 c->lib_name = NULL;
                                 free(c->lib_ver);
                                 c->lib_ver = NULL;
+                                tracking_clear(c);
+                                c->no_evict = 0;
+                                c->no_touch = 0;
                                 dbuf_simple(&reply, "RESET");
                             }
                             client_reply(c, &reply, 0);
@@ -11571,6 +12083,11 @@ int main(int argc, char **argv) {
                             if (drc == 3) shutdown = 1;
                         }
                     }
+                    /* Invalidations go out after this command's
+                       reply, so a tracking writer reads its own
+                       reply first. */
+                    flush_invalidations(c->gen);
+                    ctx_end(c, cargv, cargc);
                     for (int k = 0; k < cargc; k++) free(cargv[k]);
                     free(cargv);
                     off += consumed;
@@ -11619,7 +12136,12 @@ int main(int argc, char **argv) {
         /* `always` AOF policy: wake the flush thread for the appends
            made this iteration, now that the burst is fully appended. */
         aof_kick();
-        if ((++loop % 100) == 0) store_expire_scan(g_store, 20);
+        if ((++loop % 100) == 0) {
+            store_expire_scan(g_store, 20);
+            /* Keys the scan expired invalidate tracked caches
+               like any other deletion. */
+            flush_invalidations(0);
+        }
     }
 
     printf("\ncinder: shutting down, %zu keys in memory\n", store_size(g_store));
@@ -11661,6 +12183,7 @@ int main(int argc, char **argv) {
         free(g_clients[i].name);
         free(g_clients[i].lib_name);
         free(g_clients[i].lib_ver);
+        tracking_clear(&g_clients[i]);
     }
     free(g_clients);
     free(g_backlog);

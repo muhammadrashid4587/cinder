@@ -681,6 +681,7 @@ static void entry_free(Entry *e) {
    a different version afterwards. */
 static void store_tombstone_note(Store *s, const char *key) {
     unsigned long long ver = ++s->mod_seq;
+    if (s->on_change) s->on_change(s->hook_arg, key);
     for (size_t i = 0; i < s->tombs_len; i++) {
         if (s->tombs[i].key && strcmp(s->tombs[i].key, key) == 0) {
             s->tombs[i].version = ver;
@@ -1127,6 +1128,11 @@ static void store_resize(Store *s) {
    a missing key. */
 static Entry *store_find_hashed(Store *s, const char *key, unsigned long h,
                                 Entry ***prev_out) {
+    /* CLIENT TRACKING records the keys a read command looks up,
+       misses included: a cached nil is stale the moment the key
+       is created. The server's hook decides whether this lookup
+       counts (only read commands from a tracking client do). */
+    if (s->on_access) s->on_access(s->hook_arg, key);
     size_t idx = h % s->cap;
     Entry **prev = &s->buckets[idx];
     Entry *e = *prev;
@@ -1160,6 +1166,7 @@ static Entry *store_find(Store *s, const char *key, Entry ***prev_out) {
    HSET of an identical value) does not touch the version. */
 static void entry_touch(Store *s, Entry *e) {
     e->version = ++s->mod_seq;
+    if (s->on_change) s->on_change(s->hook_arg, e->key);
 }
 
 /* Stamp an entry as accessed: the logical clock moves (approximate
@@ -1168,6 +1175,11 @@ static void entry_touch(Store *s, Entry *e) {
    two stamps always move together; every site that used to write
    last_access directly calls this instead. */
 static void entry_access(Store *s, Entry *e) {
+    /* CLIENT NO-TOUCH: this command's accesses do not move the
+       stamps, so a monitoring scan cannot make cold keys look
+       hot. A brand-new entry (never stamped) still gets its
+       creation stamp, or it would be born idle and evict first. */
+    if (s->no_touch && e->last_access_ms != 0) return;
     e->last_access = ++s->clock;
     e->last_access_ms = now_ms();
 }
@@ -1233,7 +1245,7 @@ int store_set_len(Store *s, const char *key, const char *value, size_t vlen,
     e->type = ENTRY_STRING;
     e->expire_at = expire_at;
     entry_access(s, e);
-    e->version = ++s->mod_seq;
+    entry_touch(s, e);
     size_t idx = h % s->cap;
     e->next = s->buckets[idx];
     s->buckets[idx] = e;
@@ -1324,7 +1336,7 @@ int store_incr(Store *s, const char *key, long long delta, long long *out) {
         e->type = ENTRY_STRING;
         e->expire_at = -1;
         entry_access(s, e);
-        e->version = ++s->mod_seq;
+        entry_touch(s, e);
         size_t idx = hash_key(key) % s->cap;
         e->next = s->buckets[idx];
         s->buckets[idx] = e;
@@ -1367,7 +1379,7 @@ long long store_append(Store *s, const char *key, const char *value) {
     e->type = ENTRY_STRING;
     e->expire_at = -1;
     entry_access(s, e);
-    e->version = ++s->mod_seq;
+    entry_touch(s, e);
     size_t idx = hash_key(key) % s->cap;
     e->next = s->buckets[idx];
     s->buckets[idx] = e;
@@ -1457,7 +1469,7 @@ long long store_setrange(Store *s, const char *key, long long offset,
     e->type = ENTRY_STRING;
     e->expire_at = -1;
     entry_access(s, e);
-    e->version = ++s->mod_seq;
+    entry_touch(s, e);
     size_t idx = hash_key(key) % s->cap;
     e->next = s->buckets[idx];
     s->buckets[idx] = e;
@@ -1533,7 +1545,7 @@ int store_setbit(Store *s, const char *key, long long offset, int value,
     e->type = ENTRY_STRING;
     e->expire_at = -1;
     entry_access(s, e);
-    e->version = ++s->mod_seq;
+    entry_touch(s, e);
     size_t idx = hash_key(key) % s->cap;
     e->next = s->buckets[idx];
     s->buckets[idx] = e;
@@ -1844,7 +1856,7 @@ int store_bitfield(Store *s, const char *key, const BitfieldOp *ops, int nops,
             e->type = ENTRY_STRING;
             e->expire_at = -1;
             entry_access(s, e);
-            e->version = ++s->mod_seq;
+            entry_touch(s, e);
             size_t idx = hash_key(key) % s->cap;
             e->next = s->buckets[idx];
             s->buckets[idx] = e;
@@ -2153,7 +2165,7 @@ int store_copy(Store *s, const char *src, const char *dst, int replace) {
     entry_access(s, ne);
     /* A fresh version, so a WATCH on the destination sees the
        change; the source is untouched, so a WATCH on it does not. */
-    ne->version = ++s->mod_seq;
+    entry_touch(s, ne);
     return 1;
 }
 
@@ -2187,7 +2199,7 @@ int store_adopt(Store *s, Store *src, const char *src_key,
     if (idle_ms >= 0) e->last_access_ms = now_ms() - idle_ms;
     /* A fresh version, so a WATCH on the destination sees the
        change even when it replaced an identical value. */
-    e->version = ++s->mod_seq;
+    entry_touch(s, e);
     return 0;
 }
 
@@ -2276,6 +2288,7 @@ void store_flush(Store *s) {
        already invalidates every watch. */
     store_tombstones_clear(s);
     s->flush_seq++;
+    if (s->on_flush) s->on_flush(s->hook_arg);
 }
 
 unsigned long long store_key_version(Store *s, const char *key) {
@@ -2556,7 +2569,7 @@ static long long store_list_push(Store *s, const char *key, const char *elem,
     e->type = ENTRY_LIST;
     e->expire_at = -1;
     entry_access(s, e);
-    e->version = ++s->mod_seq;
+    entry_touch(s, e);
     if (!(at_head ? list_push_head(e->list, elem)
                   : list_push_tail(e->list, elem))) {
         entry_free(e);
@@ -3024,7 +3037,7 @@ long long store_sadd(Store *s, const char *key, const char *member) {
     e->type = ENTRY_SET;
     e->expire_at = -1;
     entry_access(s, e);
-    e->version = ++s->mod_seq;
+    entry_touch(s, e);
     if (set_add(e->set, member) < 0) {
         entry_free(e);
         return -2;
@@ -3330,7 +3343,7 @@ long long store_hset(Store *s, const char *key, const char *field,
     e->type = ENTRY_HASH;
     e->expire_at = -1;
     entry_access(s, e);
-    e->version = ++s->mod_seq;
+    entry_touch(s, e);
     if (hash_put(e->hash, field, value, 1, NULL) < 0) {
         entry_free(e);
         return -2;
@@ -3754,7 +3767,7 @@ long long store_zadd(Store *s, const char *key, const char *member,
     e->type = ENTRY_ZSET;
     e->expire_at = -1;
     entry_access(s, e);
-    e->version = ++s->mod_seq;
+    entry_touch(s, e);
     if (zset_put(e->zset, member, score) < 0) {
         entry_free(e);
         return -2;
@@ -4365,7 +4378,7 @@ int store_zincrby(Store *s, const char *key, const char *member,
     e->type = ENTRY_ZSET;
     e->expire_at = -1;
     entry_access(s, e);
-    e->version = ++s->mod_seq;
+    entry_touch(s, e);
     if (zset_put(e->zset, member, incr) < 0) {
         entry_free(e);
         return -2;
@@ -5364,7 +5377,7 @@ int store_xadd(Store *s, const char *key, const char *id,
         e->type = ENTRY_STREAM;
         e->expire_at = -1;
         entry_access(s, e);
-        e->version = ++s->mod_seq;
+        entry_touch(s, e);
         size_t idx = hash_key(key) % s->cap;
         e->next = s->buckets[idx];
         s->buckets[idx] = e;
@@ -5909,7 +5922,7 @@ int store_xgroup_create(Store *s, const char *key, const char *group,
         e->type = ENTRY_STREAM;
         e->expire_at = -1;
         entry_access(s, e);
-        e->version = ++s->mod_seq;
+        entry_touch(s, e);
         size_t idx = hash_key(key) % s->cap;
         e->next = s->buckets[idx];
         s->buckets[idx] = e;
@@ -6816,7 +6829,7 @@ int store_stream_ensure(Store *s, const char *key) {
     e->type = ENTRY_STREAM;
     e->expire_at = -1;
     entry_access(s, e);
-    e->version = ++s->mod_seq;
+    entry_touch(s, e);
     size_t idx = hash_key(key) % s->cap;
     e->next = s->buckets[idx];
     s->buckets[idx] = e;

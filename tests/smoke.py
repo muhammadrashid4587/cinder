@@ -1510,6 +1510,281 @@ def main():
             except Exception:
                 pass
             v.close()
+        # CLIENT TRACKING / NO-EVICT / NO-TOUCH: server-assisted
+        # client-side caching. Default mode records the keys a
+        # tracking connection reads (misses too) and sends
+        # ["invalidate", [key, ...]] when one really changes;
+        # BCAST invalidates by prefix with no read table;
+        # OPTIN/OPTOUT gate recording through CLIENT CACHING;
+        # NOLOOP spares the writer's own cache; REDIRECT delivers
+        # to another connection. RESP2 has no push type and there
+        # is no pub/sub channel, so the message is a plain array
+        # on the target connection.
+        t = Client(PORT)
+        try:
+            check("CLIENT HELP lists TRACKING",
+                  any(line.startswith("TRACKING")
+                      for line in c.cmd("CLIENT", "HELP")), True)
+            check("CLIENT HELP lists NO-EVICT",
+                  any(line.startswith("NO-EVICT")
+                      for line in c.cmd("CLIENT", "HELP")), True)
+            check("CLIENT HELP lists NO-TOUCH",
+                  any(line.startswith("NO-TOUCH")
+                      for line in c.cmd("CLIENT", "HELP")), True)
+            check("CLIENT REPLY still unknown",
+                  c.cmd("CLIENT", "REPLY", "OFF"), unknown_client)
+            check("TRACKINGINFO off", t.cmd("CLIENT", "TRACKINGINFO"),
+                  ["flags", ["off"], "redirect", -1, "prefixes", []])
+            check("GETREDIR off", t.cmd("CLIENT", "GETREDIR"), -1)
+            check("CACHING without OPTIN",
+                  t.cmd("CLIENT", "CACHING", "YES"),
+                  ("error", "ERR CLIENT CACHING can be called only when "
+                            "the client is in OPTIN or OPTOUT mode"))
+            check("TRACKING no arg", t.cmd("CLIENT", "TRACKING"),
+                  unknown_client)
+            check("TRACKING bogus", t.cmd("CLIENT", "TRACKING", "MAYBE"),
+                  ("error", "ERR syntax error"))
+            check("TRACKING PREFIX without BCAST",
+                  t.cmd("CLIENT", "TRACKING", "ON", "PREFIX", "tr:"),
+                  ("error", "ERR PREFIX option requires BCAST mode to "
+                            "be enabled"))
+            check("TRACKING OPTIN OPTOUT",
+                  t.cmd("CLIENT", "TRACKING", "ON", "OPTIN", "OPTOUT"),
+                  ("error", "ERR You can't specify both OPTIN and OPTOUT"))
+            check("TRACKING BCAST OPTIN",
+                  t.cmd("CLIENT", "TRACKING", "ON", "BCAST", "OPTIN"),
+                  ("error", "ERR OPTIN or OPTOUT options are not "
+                            "compatible with BCAST"))
+            check("TRACKING REDIRECT missing client",
+                  t.cmd("CLIENT", "TRACKING", "ON", "REDIRECT", "999999"),
+                  ("error", "ERR The client ID you want redirect to "
+                            "does not exist"))
+            check("TRACKING REDIRECT not a number",
+                  t.cmd("CLIENT", "TRACKING", "ON", "REDIRECT", "x"),
+                  ("error", "ERR syntax error"))
+            check("TRACKING OFF extra arg",
+                  t.cmd("CLIENT", "TRACKING", "OFF", "x"),
+                  ("error", "ERR syntax error"))
+            # Default mode: reads are recorded, changes invalidate.
+            check("SET tr:k", c.cmd("SET", "tr:k", "v1"), "OK")
+            check("TRACKING ON", t.cmd("CLIENT", "TRACKING", "ON"), "OK")
+            check("TRACKINGINFO on", t.cmd("CLIENT", "TRACKINGINFO"),
+                  ["flags", ["on"], "redirect", -1, "prefixes", []])
+            check("tracking flag in INFO",
+                  "t" in client_fields(
+                      t.cmd("CLIENT", "INFO"))["flags"], True)
+            check("GET tr:k tracked", t.cmd("GET", "tr:k"), "v1")
+            check("GET tr:missing tracked", t.cmd("GET", "tr:missing"),
+                  None)
+            check("SET tr:other untracked",
+                  c.cmd("SET", "tr:other", "x"), "OK")
+            check("no invalidation for untracked", no_reply(t), True)
+            check("SET tr:k by other", c.cmd("SET", "tr:k", "v2"), "OK")
+            check("invalidate tr:k", t._read_reply(),
+                  ["invalidate", ["tr:k"]])
+            check("SET tr:missing by other",
+                  c.cmd("SET", "tr:missing", "x"), "OK")
+            check("invalidate tr:missing", t._read_reply(),
+                  ["invalidate", ["tr:missing"]])
+            # Once invalidated, a key leaves the table until re-read.
+            check("SET tr:k again", c.cmd("SET", "tr:k", "v3"), "OK")
+            check("no second invalidation without re-read",
+                  no_reply(t), True)
+            check("re-read tr:k", t.cmd("GET", "tr:k"), "v3")
+            check("DEL tr:k", c.cmd("DEL", "tr:k"), 1)
+            check("invalidate on DEL", t._read_reply(),
+                  ["invalidate", ["tr:k"]])
+            # A no-op write changes nothing and invalidates nothing.
+            check("SADD tr:s", c.cmd("SADD", "tr:s", "m"), 1)
+            check("SMEMBERS tr:s tracked", t.cmd("SMEMBERS", "tr:s"),
+                  ["m"])
+            check("SADD same member no-op",
+                  c.cmd("SADD", "tr:s", "m"), 0)
+            check("no invalidation for no-op", no_reply(t), True)
+            # Own write without NOLOOP invalidates after the reply.
+            check("own SET tr:s member", t.cmd("SADD", "tr:s", "n"), 1)
+            check("invalidate own write", t._read_reply(),
+                  ["invalidate", ["tr:s"]])
+            # Expiry invalidates (lazy purge on the next access).
+            check("SET tr:exp", c.cmd("SET", "tr:exp", "v", "PX", "300"),
+                  "OK")
+            check("GET tr:exp tracked", t.cmd("GET", "tr:exp"), "v")
+            time.sleep(0.45)
+            check("GET tr:exp expired", c.cmd("GET", "tr:exp"), None)
+            check("invalidate on expiry", t._read_reply(),
+                  ["invalidate", ["tr:exp"]])
+            # FLUSHDB invalidates everything with a nil key list.
+            check("GET tr:other tracked", t.cmd("GET", "tr:other"), "x")
+            check("FLUSHDB tracking", c.cmd("FLUSHDB"), "OK")
+            check("invalidate flush", t._read_reply(),
+                  ["invalidate", None])
+            check("TRACKING OFF", t.cmd("CLIENT", "TRACKING", "OFF"),
+                  "OK")
+            check("SET after TRACKING OFF", c.cmd("SET", "tr:k", "v"),
+                  "OK")
+            check("no invalidation after OFF", no_reply(t), True)
+            # NOLOOP: own writes spare the cache, others do not.
+            check("TRACKING ON NOLOOP",
+                  t.cmd("CLIENT", "TRACKING", "ON", "NOLOOP"), "OK")
+            check("TRACKINGINFO noloop", t.cmd("CLIENT", "TRACKINGINFO"),
+                  ["flags", ["on", "noloop"], "redirect", -1,
+                   "prefixes", []])
+            check("GET tr:k noloop", t.cmd("GET", "tr:k"), "v")
+            check("own SET noloop", t.cmd("SET", "tr:k", "mine"), "OK")
+            check("no invalidation own write noloop", no_reply(t), True)
+            check("other SET noloop", c.cmd("SET", "tr:k", "theirs"),
+                  "OK")
+            check("invalidate other write noloop", t._read_reply(),
+                  ["invalidate", ["tr:k"]])
+            # BCAST: prefix invalidation with no read table.
+            check("TRACKING ON BCAST PREFIX",
+                  t.cmd("CLIENT", "TRACKING", "ON", "BCAST",
+                        "PREFIX", "tr:"), "OK")
+            check("TRACKINGINFO bcast", t.cmd("CLIENT", "TRACKINGINFO"),
+                  ["flags", ["on", "bcast"], "redirect", -1,
+                   "prefixes", ["tr:"]])
+            check("SET tr:bcast unread", c.cmd("SET", "tr:bcast", "1"),
+                  "OK")
+            check("invalidate bcast", t._read_reply(),
+                  ["invalidate", ["tr:bcast"]])
+            check("SET zz:bcast", c.cmd("SET", "zz:bcast", "1"), "OK")
+            check("no invalidation outside prefix", no_reply(t), True)
+            check("TRACKING ON BCAST default prefix",
+                  t.cmd("CLIENT", "TRACKING", "ON", "BCAST"), "OK")
+            check("TRACKINGINFO bcast default",
+                  t.cmd("CLIENT", "TRACKINGINFO"),
+                  ["flags", ["on", "bcast"], "redirect", -1,
+                   "prefixes", [""]])
+            check("SET zz:bcast again", c.cmd("SET", "zz:bcast", "2"),
+                  "OK")
+            check("invalidate bcast all", t._read_reply(),
+                  ["invalidate", ["zz:bcast"]])
+            # OPTIN: only reads after CLIENT CACHING YES record.
+            check("TRACKING ON OPTIN",
+                  t.cmd("CLIENT", "TRACKING", "ON", "OPTIN"), "OK")
+            check("GET tr:k optin uncached", t.cmd("GET", "tr:k"),
+                  "theirs")
+            check("SET tr:k optin", c.cmd("SET", "tr:k", "x"), "OK")
+            check("no invalidation optin uncached", no_reply(t), True)
+            check("CACHING YES", t.cmd("CLIENT", "CACHING", "YES"), "OK")
+            check("GET tr:k optin cached", t.cmd("GET", "tr:k"), "x")
+            check("GET tr:other optin after caching consumed",
+                  t.cmd("GET", "tr:other"), None)
+            check("SET tr:k optin cached", c.cmd("SET", "tr:k", "y"),
+                  "OK")
+            check("invalidate optin cached", t._read_reply(),
+                  ["invalidate", ["tr:k"]])
+            check("SET tr:other optin", c.cmd("SET", "tr:other", "z"),
+                  "OK")
+            check("no invalidation caching consumed", no_reply(t), True)
+            # OPTOUT: reads record unless CLIENT CACHING NO.
+            check("TRACKING ON OPTOUT",
+                  t.cmd("CLIENT", "TRACKING", "ON", "OPTOUT"), "OK")
+            check("CACHING NO", t.cmd("CLIENT", "CACHING", "NO"), "OK")
+            check("GET tr:k optout skipped", t.cmd("GET", "tr:k"), "y")
+            check("SET tr:k optout", c.cmd("SET", "tr:k", "1"), "OK")
+            check("no invalidation optout skipped", no_reply(t), True)
+            check("GET tr:k optout plain", t.cmd("GET", "tr:k"), "1")
+            check("SET tr:k optout plain", c.cmd("SET", "tr:k", "2"),
+                  "OK")
+            check("invalidate optout plain", t._read_reply(),
+                  ["invalidate", ["tr:k"]])
+            check("CACHING bogus", t.cmd("CLIENT", "CACHING", "MAYBE"),
+                  ("error", "ERR syntax error"))
+            # REDIRECT: messages land on the target connection.
+            redir = Client(PORT)
+            rid = redir.cmd("CLIENT", "ID")
+            check("TRACKING ON REDIRECT",
+                  t.cmd("CLIENT", "TRACKING", "ON", "REDIRECT",
+                        str(rid)), "OK")
+            check("GETREDIR", t.cmd("CLIENT", "GETREDIR"), rid)
+            check("GET tr:k redirect", t.cmd("GET", "tr:k"), "2")
+            check("SET tr:k redirect", c.cmd("SET", "tr:k", "3"), "OK")
+            check("invalidate on redirect target", redir._read_reply(),
+                  ["invalidate", ["tr:k"]])
+            check("no invalidation on tracking conn", no_reply(t), True)
+            # Target gone: delivery falls back to the tracking
+            # connection, flagged R in CLIENT INFO.
+            check("GET tr:k redirect again", t.cmd("GET", "tr:k"), "3")
+            redir.close()
+            time.sleep(0.3)
+            check("SET tr:k redirect gone", c.cmd("SET", "tr:k", "4"),
+                  "OK")
+            check("invalidate fallback to tracking conn",
+                  t._read_reply(), ["invalidate", ["tr:k"]])
+            check("redirect gone flag R",
+                  "R" in client_fields(
+                      t.cmd("CLIENT", "INFO"))["flags"], True)
+            check("TRACKING OFF redirect",
+                  t.cmd("CLIENT", "TRACKING", "OFF"), "OK")
+            # Inside MULTI, TRACKING queues and the queued read
+            # records at EXEC.
+            check("MULTI tracking", t.cmd("MULTI"), "OK")
+            check("MULTI TRACKING queued",
+                  t.cmd("CLIENT", "TRACKING", "ON"), "QUEUED")
+            check("MULTI GET queued", t.cmd("GET", "tr:k"), "QUEUED")
+            check("EXEC tracking", t.cmd("EXEC"), ["OK", "4"])
+            check("SET tr:k after EXEC", c.cmd("SET", "tr:k", "5"),
+                  "OK")
+            check("invalidate EXEC read", t._read_reply(),
+                  ["invalidate", ["tr:k"]])
+            check("TRACKING OFF multi",
+                  t.cmd("CLIENT", "TRACKING", "OFF"), "OK")
+            # NO-EVICT: recorded flag (cinder evicts no clients).
+            check("NO-EVICT ON", t.cmd("CLIENT", "NO-EVICT", "ON"), "OK")
+            check("no-evict flag e",
+                  "e" in client_fields(
+                      t.cmd("CLIENT", "INFO"))["flags"], True)
+            check("NO-EVICT bogus", t.cmd("CLIENT", "NO-EVICT", "MAYBE"),
+                  ("error", "ERR syntax error"))
+            check("NO-EVICT extra arg",
+                  t.cmd("CLIENT", "NO-EVICT", "ON", "x"), unknown_client)
+            check("NO-EVICT OFF", t.cmd("CLIENT", "NO-EVICT", "OFF"),
+                  "OK")
+            check("no-evict flag cleared",
+                  "e" in client_fields(
+                      t.cmd("CLIENT", "INFO"))["flags"], False)
+            # NO-TOUCH: accesses do not move the idle stamp, but a
+            # key created under it is not born idle.
+            check("SET nt:k", c.cmd("SET", "nt:k", "v"), "OK")
+            time.sleep(1.15)
+            check("NO-TOUCH ON", t.cmd("CLIENT", "NO-TOUCH", "ON"), "OK")
+            check("no-touch flag T",
+                  "T" in client_fields(
+                      t.cmd("CLIENT", "INFO"))["flags"], True)
+            check("GET nt:k no-touch", t.cmd("GET", "nt:k"), "v")
+            check("IDLETIME not reset by no-touch GET",
+                  c.cmd("OBJECT", "IDLETIME", "nt:k") >= 1, True)
+            check("SET nt:new no-touch", t.cmd("SET", "nt:new", "v"),
+                  "OK")
+            check("IDLETIME fresh under no-touch",
+                  c.cmd("OBJECT", "IDLETIME", "nt:new"), 0)
+            check("NO-TOUCH OFF", t.cmd("CLIENT", "NO-TOUCH", "OFF"),
+                  "OK")
+            check("GET nt:k touch", t.cmd("GET", "nt:k"), "v")
+            check("IDLETIME reset after NO-TOUCH OFF",
+                  c.cmd("OBJECT", "IDLETIME", "nt:k"), 0)
+            check("NO-TOUCH bogus", t.cmd("CLIENT", "NO-TOUCH", "MAYBE"),
+                  ("error", "ERR syntax error"))
+            # RESET drops tracking and both flags.
+            check("TRACKING ON before RESET",
+                  t.cmd("CLIENT", "TRACKING", "ON"), "OK")
+            check("NO-EVICT ON before RESET",
+                  t.cmd("CLIENT", "NO-EVICT", "ON"), "OK")
+            check("NO-TOUCH ON before RESET",
+                  t.cmd("CLIENT", "NO-TOUCH", "ON"), "OK")
+            check("RESET tracking", t.cmd("RESET"), "RESET")
+            check("TRACKINGINFO after RESET",
+                  t.cmd("CLIENT", "TRACKINGINFO"),
+                  ["flags", ["off"], "redirect", -1, "prefixes", []])
+            rflags = client_fields(t.cmd("CLIENT", "INFO"))["flags"]
+            check("flags after RESET",
+                  any(f in rflags for f in "etT"), False)
+            check("DEL tracking keys",
+                  c.cmd("DEL", "tr:k", "tr:missing", "tr:other", "tr:s",
+                        "tr:bcast", "zz:bcast", "nt:k", "nt:new"), 6)
+        finally:
+            t.close()
         # Inside MULTI, CLIENT queues and runs at EXEC: the SETNAME
         # lands only when the transaction runs.
         check("MULTI client", c.cmd("MULTI"), "OK")
@@ -7969,7 +8244,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.135.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.136.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

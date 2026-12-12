@@ -186,6 +186,19 @@ typedef struct Store {
     unsigned long long flush_seq; /* increments on every FLUSHALL, so
                                      a flush invalidates even a watch
                                      on a key that did not exist */
+    int no_touch; /* CLIENT NO-TOUCH context for the command now
+                     running: entry_access leaves the LRU/idle stamps
+                     of an already-stamped entry alone (a new entry
+                     still gets its creation stamp) */
+    /* Hooks the server installs for CLIENT TRACKING: on_access
+       fires for every key lookup (hit or miss), on_change for
+       every real change to a key (entry_touch, deletion), and
+       on_flush when the whole dataset is flushed. The hooks must
+       not touch the store; the server only records key names. */
+    void (*on_access)(void *arg, const char *key);
+    void (*on_change)(void *arg, const char *key);
+    void (*on_flush)(void *arg);
+    void *hook_arg;
     Tombstone *tombs; /* versions of recently deleted keys, so a
                          create-plus-delete round trip still
                          invalidates a WATCH (a missing key reads
