@@ -1140,13 +1140,17 @@ def main():
         unknown_client = ("error", "ERR Unknown subcommand or wrong "
                                    "number of arguments for 'CLIENT'. "
                                    "Try CLIENT HELP.")
-        check("CLIENT unknown subcommand", c.cmd("CLIENT", "KILL"),
+        check("CLIENT unknown subcommand", c.cmd("CLIENT", "TRACKING"),
               unknown_client)
+        check("CLIENT KILL bare syntax", c.cmd("CLIENT", "KILL"),
+              ("error", "ERR syntax error"))
         check("CLIENT ID extra arg", c.cmd("CLIENT", "ID", "x"),
               unknown_client)
         chelp = c.cmd("CLIENT", "HELP")
         check("CLIENT HELP lists ID",
               any(line.startswith("ID") for line in chelp), True)
+        check("CLIENT HELP lists KILL",
+              any(line.startswith("KILL") for line in chelp), True)
         check("COMMAND lists CLIENT", "CLIENT" in c.cmd("COMMAND"), True)
         # A second connection has its own id and name; LIST sees both.
         c2 = Client(PORT)
@@ -1162,6 +1166,182 @@ def main():
                   True)
         finally:
             c2.close()
+        # CLIENT KILL: terminate other connections by filter, as in
+        # Redis. Filters AND together, SKIPME defaults to yes in the
+        # filter form (the old ip:port form can kill the caller),
+        # and the answer is how many connections were terminated.
+        def expect_closed(name, cl):
+            try:
+                cl.cmd("PING")
+                closed = False
+            except (EOFError, ConnectionResetError, BrokenPipeError):
+                closed = True
+            check(name, closed, True)
+        victim = Client(PORT)
+        vid = victim.cmd("CLIENT", "ID")
+        vinfo = client_fields(victim.cmd("CLIENT", "INFO"))
+        check("CLIENT KILL unknown ID",
+              c.cmd("CLIENT", "KILL", "ID", "999999999"), 0)
+        check("CLIENT KILL ID type mismatch",
+              c.cmd("CLIENT", "KILL", "ID", str(vid), "TYPE", "replica"), 0)
+        check("CLIENT KILL ID user mismatch",
+              c.cmd("CLIENT", "KILL", "ID", str(vid), "USER", "nosuch"), 0)
+        check("CLIENT KILL ID addr mismatch",
+              c.cmd("CLIENT", "KILL", "ID", str(vid),
+                    "ADDR", "127.0.0.1:1"), 0)
+        check("CLIENT KILL ID laddr mismatch",
+              c.cmd("CLIENT", "KILL", "ID", str(vid),
+                    "LADDR", "127.0.0.1:1"), 0)
+        check("CLIENT KILL MAXAGE huge",
+              c.cmd("CLIENT", "KILL", "ID", str(vid),
+                    "MAXAGE", "999999"), 0)
+        check("CLIENT KILL victim alive after misses",
+              victim.cmd("PING"), "PONG")
+        check("CLIENT KILL ID not a number",
+              c.cmd("CLIENT", "KILL", "ID", "x"),
+              ("error", "ERR Client ID must be a number"))
+        check("CLIENT KILL TYPE bogus",
+              c.cmd("CLIENT", "KILL", "TYPE", "bogus"),
+              ("error", "ERR Unknown client type 'bogus'"))
+        check("CLIENT KILL SKIPME bogus",
+              c.cmd("CLIENT", "KILL", "SKIPME", "maybe"),
+              ("error", "ERR syntax error"))
+        check("CLIENT KILL MAXAGE negative",
+              c.cmd("CLIENT", "KILL", "MAXAGE", "-1"),
+              ("error", "ERR syntax error"))
+        check("CLIENT KILL unknown option",
+              c.cmd("CLIENT", "KILL", "FOO", "bar"),
+              ("error", "ERR syntax error"))
+        check("CLIENT KILL dangling option",
+              c.cmd("CLIENT", "KILL", "ID", str(vid), "TYPE"),
+              ("error", "ERR syntax error"))
+        check("CLIENT KILL victim alive after errors",
+              victim.cmd("PING"), "PONG")
+        # Every filter matching at once kills exactly the victim;
+        # the addr/laddr LIST prints are the ones KILL accepts.
+        check("CLIENT KILL all filters",
+              c.cmd("CLIENT", "KILL", "ID", str(vid), "TYPE", "normal",
+                    "USER", "default", "ADDR", vinfo["addr"],
+                    "LADDR", vinfo["laddr"], "MAXAGE", "999999",
+                    "SKIPME", "yes"), 0)
+        # (MAXAGE above is the one filter that cannot match a fresh
+        # connection; without it the same kill lands.)
+        check("CLIENT KILL all matching filters",
+              c.cmd("CLIENT", "KILL", "ID", str(vid), "TYPE", "normal",
+                    "USER", "default", "ADDR", vinfo["addr"],
+                    "LADDR", vinfo["laddr"]), 1)
+        expect_closed("CLIENT KILL victim closed", victim)
+        victim.close()
+        check("CLIENT LIST killed ID gone",
+              c.cmd("CLIENT", "LIST", "ID", str(vid)), "")
+        check("CLIENT KILL same ID again",
+              c.cmd("CLIENT", "KILL", "ID", str(vid)), 0)
+        # Old form: CLIENT KILL <ip:port>.
+        victim = Client(PORT)
+        vaddr = client_fields(victim.cmd("CLIENT", "INFO"))["addr"]
+        check("CLIENT KILL old form", c.cmd("CLIENT", "KILL", vaddr), 1)
+        expect_closed("CLIENT KILL old form closed", victim)
+        victim.close()
+        # TYPE pubsub matches nothing; TYPE normal kills the other
+        # normal connection and SKIPME (default yes) spares the caller.
+        victim = Client(PORT)
+        check("CLIENT KILL TYPE pubsub",
+              c.cmd("CLIENT", "KILL", "TYPE", "pubsub"), 0)
+        check("CLIENT KILL TYPE normal",
+              c.cmd("CLIENT", "KILL", "TYPE", "normal"), 1)
+        expect_closed("CLIENT KILL TYPE normal closed", victim)
+        victim.close()
+        check("CLIENT KILL caller spared by SKIPME", c.cmd("PING"), "PONG")
+        # MAXAGE 0: older than zero seconds is every connection
+        # that has existed at all; the caller is still skipped.
+        victim = Client(PORT)
+        victim.cmd("PING")
+        time.sleep(0.02)
+        check("CLIENT KILL MAXAGE 0",
+              c.cmd("CLIENT", "KILL", "MAXAGE", "0"), 1)
+        expect_closed("CLIENT KILL MAXAGE 0 closed", victim)
+        victim.close()
+        # A victim parked on a blocking command is dropped with its
+        # parked request, and the key it waited on stays usable.
+        victim = Client(PORT)
+        vid = victim.cmd("CLIENT", "ID")
+        blocked = {}
+        def blocked_victim():
+            try:
+                blocked["r"] = victim.cmd("BLPOP", "kill:empty", "0")
+            except (EOFError, ConnectionResetError, BrokenPipeError):
+                blocked["r"] = "closed"
+        bt = threading.Thread(target=blocked_victim)
+        bt.start()
+        time.sleep(0.3)
+        check("CLIENT KILL blocked victim",
+              c.cmd("CLIENT", "KILL", "ID", str(vid)), 1)
+        bt.join(timeout=6)
+        check("CLIENT KILL blocked victim released", bt.is_alive(), False)
+        check("CLIENT KILL blocked victim saw close",
+              blocked.get("r"), "closed")
+        victim.close()
+        check("RPUSH after blocked kill", c.cmd("RPUSH", "kill:empty", "x"), 1)
+        check("LPOP after blocked kill", c.cmd("LPOP", "kill:empty"), "x")
+        # A victim inside MULTI drops its queue with it: the queued
+        # SET never lands.
+        victim = Client(PORT)
+        vid = victim.cmd("CLIENT", "ID")
+        check("MULTI kill victim", victim.cmd("MULTI"), "OK")
+        check("MULTI kill victim queued",
+              victim.cmd("SET", "kill:queued", "1"), "QUEUED")
+        check("CLIENT KILL MULTI victim",
+              c.cmd("CLIENT", "KILL", "ID", str(vid)), 1)
+        expect_closed("CLIENT KILL MULTI victim closed", victim)
+        victim.close()
+        check("GET kill:queued never landed",
+              c.cmd("GET", "kill:queued"), None)
+        # Killing yourself: SKIPME yes (explicit or default) spares
+        # you; SKIPME no answers the count first, then closes, and
+        # commands pipelined behind the KILL never run.
+        sk = Client(PORT)
+        skid = sk.cmd("CLIENT", "ID")
+        check("CLIENT KILL self SKIPME yes",
+              sk.cmd("CLIENT", "KILL", "ID", str(skid), "SKIPME", "yes"), 0)
+        check("CLIENT KILL self alive", sk.cmd("PING"), "PONG")
+        sk.s.sendall(b"*6\r\n$6\r\nCLIENT\r\n$4\r\nKILL\r\n"
+                     b"$2\r\nID\r\n$" + str(len(str(skid))).encode() +
+                     b"\r\n" + str(skid).encode() +
+                     b"\r\n$6\r\nSKIPME\r\n$2\r\nno\r\n"
+                     b"*3\r\n$3\r\nSET\r\n$14\r\nkill:pipelined\r\n"
+                     b"$1\r\n1\r\n")
+        check("CLIENT KILL self SKIPME no count", sk._read_reply(), 1)
+        expect_closed("CLIENT KILL self closed", sk)
+        sk.close()
+        check("GET kill:pipelined never landed",
+              c.cmd("GET", "kill:pipelined"), None)
+        # The old form naming your own address kills you too.
+        sk = Client(PORT)
+        skaddr = client_fields(sk.cmd("CLIENT", "INFO"))["addr"]
+        check("CLIENT KILL old form self", sk.cmd("CLIENT", "KILL", skaddr), 1)
+        expect_closed("CLIENT KILL old form self closed", sk)
+        sk.close()
+        # Inside MULTI, KILL queues and runs at EXEC: a victim dies
+        # only then, and a self-kill answers the EXEC array first.
+        victim = Client(PORT)
+        vid = victim.cmd("CLIENT", "ID")
+        check("MULTI kill", c.cmd("MULTI"), "OK")
+        check("MULTI CLIENT KILL queued",
+              c.cmd("CLIENT", "KILL", "ID", str(vid)), "QUEUED")
+        check("CLIENT KILL victim alive before EXEC",
+              victim.cmd("PING"), "PONG")
+        check("EXEC kill", c.cmd("EXEC"), [1])
+        expect_closed("CLIENT KILL EXEC victim closed", victim)
+        victim.close()
+        sk = Client(PORT)
+        skid = sk.cmd("CLIENT", "ID")
+        check("MULTI self kill", sk.cmd("MULTI"), "OK")
+        check("MULTI self CLIENT KILL queued",
+              sk.cmd("CLIENT", "KILL", "ID", str(skid), "SKIPME", "no"),
+              "QUEUED")
+        check("EXEC self kill array", sk.cmd("EXEC"), [1])
+        expect_closed("CLIENT KILL EXEC self closed", sk)
+        sk.close()
         # Inside MULTI, CLIENT queues and runs at EXEC: the SETNAME
         # lands only when the transaction runs.
         check("MULTI client", c.cmd("MULTI"), "OK")
@@ -7621,7 +7801,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.133.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.134.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -8189,6 +8369,8 @@ def main():
         check("auth COMMAND gated", a.cmd("COMMAND"), noauth)
         check("auth INFO gated", a.cmd("INFO"), noauth)
         check("auth CLIENT gated", a.cmd("CLIENT", "ID"), noauth)
+        check("auth CLIENT KILL gated",
+              a.cmd("CLIENT", "KILL", "TYPE", "normal"), noauth)
         check("auth PSYNC gated", a.cmd("PSYNC", "?", "-1"), noauth)
         check("auth HELLO bare gated", a.cmd("HELLO"), noauth)
         check("auth HELLO 3 NOPROTO", a.cmd("HELLO", "3"),

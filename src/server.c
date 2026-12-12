@@ -42,7 +42,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.133.0"
+#define CINDER_VERSION "0.134.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -8450,6 +8450,12 @@ typedef struct Client {
     size_t inlen;
     Dbuf out;
     int dead;
+    int close_after_reply; /* CLIENT KILL matched this connection
+        itself (SKIPME no, or the old ip:port form): the kill count
+        still has to reach it, so the caller flushes the reply
+        (deferred_flush_client, like QUIT) and only then marks it
+        dead; marking it dead in handle_client would skip the batch
+        write and the count would never arrive */
     char *name;         /* CLIENT SETNAME / HELLO SETNAME label,
                            NULL when unnamed (CLIENT GETNAME is nil);
                            never contains spaces or newlines, so it
@@ -9772,18 +9778,27 @@ static void handle_hello(Client *c, char **argv, int argc, Dbuf *reply) {
    reports that cinder does not track (argv-mem, tot-mem, the
    pub/sub counters, ...) are omitted rather than invented.
    No trailing newline; CLIENT LIST adds one per line. */
-static void client_info_line(Client *cl, Dbuf *out) {
-    char addr[80] = "?", laddr[80] = "?";
-    struct sockaddr_in peer;
-    socklen_t plen = sizeof(peer);
+/* One end of a connection as "ip:port" ("?" when the socket has no
+   peer/local address to report): the addr=/laddr= fields of a CLIENT
+   INFO/LIST line, and what CLIENT KILL's ADDR/LADDR filters match
+   against, so the address LIST prints is exactly the address KILL
+   accepts. */
+static void client_sock_addr(Client *cl, int local, char *buf, size_t cap) {
+    struct sockaddr_in sa;
+    socklen_t slen = sizeof(sa);
     char ip[64];
-    if (getpeername(cl->fd, (struct sockaddr *)&peer, &plen) == 0 &&
-        inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip)))
-        snprintf(addr, sizeof(addr), "%s:%d", ip, ntohs(peer.sin_port));
-    plen = sizeof(peer);
-    if (getsockname(cl->fd, (struct sockaddr *)&peer, &plen) == 0 &&
-        inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip)))
-        snprintf(laddr, sizeof(laddr), "%s:%d", ip, ntohs(peer.sin_port));
+    int rc = local ? getsockname(cl->fd, (struct sockaddr *)&sa, &slen)
+                   : getpeername(cl->fd, (struct sockaddr *)&sa, &slen);
+    if (rc == 0 && inet_ntop(AF_INET, &sa.sin_addr, ip, sizeof(ip)))
+        snprintf(buf, cap, "%s:%d", ip, ntohs(sa.sin_port));
+    else
+        snprintf(buf, cap, "?");
+}
+
+static void client_info_line(Client *cl, Dbuf *out) {
+    char addr[80], laddr[80];
+    client_sock_addr(cl, 0, addr, sizeof(addr));
+    client_sock_addr(cl, 1, laddr, sizeof(laddr));
     char flags[8];
     size_t fi = 0;
     if (cl->is_repl_link) flags[fi++] = 'M';
@@ -9820,15 +9835,30 @@ static void client_info_line(Client *cl, Dbuf *out) {
               cl->lib_ver ? cl->lib_ver : "");
 }
 
-/* CLIENT ID|INFO|LIST|SETNAME|GETNAME|SETINFO|HELP, as in Redis:
-   inspect and label connections. Per-client state, so it is handled
-   here rather than in dispatch, queues inside MULTI and runs at
-   EXEC, and is never AOF-logged or replicated. CLIENT LIST takes
-   Redis's [TYPE normal|master|replica|pubsub] and [ID id ...]
-   filters (both may appear; pubsub matches nothing, cinder has no
-   pub/sub). KILL, PAUSE/UNPAUSE, TRACKING and friends are not
-   implemented yet and answer the unknown-subcommand error, which
-   CLIENT HELP states rather than hiding. */
+/* CLIENT ID|INFO|LIST|SETNAME|GETNAME|SETINFO|KILL|HELP, as in
+   Redis: inspect and label connections, and terminate them. Per-
+   client state, so it is handled here rather than in dispatch,
+   queues inside MULTI and runs at EXEC, and is never AOF-logged or
+   replicated. CLIENT LIST takes Redis's [TYPE
+   normal|master|replica|pubsub] and [ID id ...] filters (both may
+   appear; pubsub matches nothing, cinder has no pub/sub). CLIENT
+   KILL takes the old CLIENT KILL <ip:port> form (which can kill the
+   caller itself, as in Redis) and the filter form [ID id] [TYPE
+   normal|master|replica|pubsub] [USER username] [ADDR ip:port]
+   [LADDR ip:port] [SKIPME yes|no] [MAXAGE seconds], filters ANDed,
+   answering how many connections it terminated. SKIPME defaults to
+   yes in the filter form; with SKIPME no (or the old form naming
+   its own address) the caller is terminated too, after its reply
+   is flushed (close_after_reply). USER matches only "default", the
+   one user there is; MAXAGE matches connections older than that
+   many seconds; TYPE slave is accepted as replica, as in Redis's
+   old syntax. A killed connection is marked dead and swept at the
+   end of the loop iteration, dropping its MULTI queue, WATCH set,
+   and any parked blocking request with it, exactly as a disconnect
+   does; a connection already dead (killed earlier in the same
+   iteration, say) is not counted again. PAUSE/UNPAUSE, TRACKING and
+   friends are not implemented yet and answer the unknown-
+   subcommand error, which CLIENT HELP states rather than hiding. */
 static void handle_client(Client *c, char **argv, int argc, Dbuf *reply) {
     if (argc < 2) {
         dbuf_error(reply, "wrong number of arguments for 'client' command");
@@ -9850,9 +9880,16 @@ static void handle_client(Client *c, char **argv, int argc, Dbuf *reply) {
             "    Return the name of the current connection, or nil.",
             "SETINFO <lib-name|lib-ver> <value>",
             "    Set a client library attribute of the current connection.",
+            "KILL <ip:port>",
+            "    Kill the connection made from <ip:port>.",
+            "KILL [ID <id>] [TYPE <normal|master|replica|pubsub>]",
+            "     [USER <username>] [ADDR <ip:port>] [LADDR <ip:port>]",
+            "     [SKIPME <yes|no>] [MAXAGE <seconds>]",
+            "    Kill connections matching every filter given and return",
+            "    how many were killed (SKIPME defaults to yes).",
             "HELP",
             "    Return this help.",
-            "KILL, PAUSE, UNPAUSE, TRACKING and the other Redis CLIENT",
+            "PAUSE, UNPAUSE, TRACKING and the other Redis CLIENT",
             "    subcommands are not implemented yet.",
         };
         dbuf_array_header(reply, (long long)(sizeof(help) / sizeof(help[0])));
@@ -9980,6 +10017,112 @@ static void handle_client(Client *c, char **argv, int argc, Dbuf *reply) {
         free(lines.data);
         return;
     }
+    if (strcasecmp(sub, "KILL") == 0) {
+        if (argc < 3) {
+            dbuf_error(reply, "syntax error");
+            return;
+        }
+        /* Filters; every one given must match (AND). type uses the
+           LIST numbering: 0 = any, 1 = normal, 2 = master (our link
+           to a primary), 3 = replica, 4 = pubsub (none exist). */
+        long long id = 0;
+        int type = 0, skipme = 1;
+        const char *user = NULL, *addr = NULL, *laddr = NULL;
+        long long maxage = -1; /* seconds; -1 = no MAXAGE filter */
+        if (argc == 3) {
+            /* Old style CLIENT KILL <ip:port>: with this form the
+               caller can kill itself, as in Redis. */
+            addr = argv[2];
+            skipme = 0;
+        } else {
+            for (int i = 2; i < argc; i += 2) {
+                if (i + 1 >= argc) {
+                    dbuf_error(reply, "syntax error");
+                    return;
+                }
+                const char *opt = argv[i], *val = argv[i + 1];
+                if (strcasecmp(opt, "ID") == 0) {
+                    if (!parse_ll(val, &id) || id <= 0) {
+                        dbuf_error(reply, "Client ID must be a number");
+                        return;
+                    }
+                } else if (strcasecmp(opt, "TYPE") == 0) {
+                    if (strcasecmp(val, "normal") == 0) type = 1;
+                    else if (strcasecmp(val, "master") == 0) type = 2;
+                    else if (strcasecmp(val, "replica") == 0 ||
+                             strcasecmp(val, "slave") == 0) type = 3;
+                    else if (strcasecmp(val, "pubsub") == 0) type = 4;
+                    else if (client_label_valid(val) && strlen(val) < 64) {
+                        dbuf_putf(reply, "-ERR Unknown client type "
+                                         "'%s'\r\n", val);
+                        return;
+                    } else {
+                        dbuf_error(reply, "syntax error");
+                        return;
+                    }
+                } else if (strcasecmp(opt, "USER") == 0) {
+                    user = val;
+                } else if (strcasecmp(opt, "ADDR") == 0) {
+                    addr = val;
+                } else if (strcasecmp(opt, "LADDR") == 0) {
+                    laddr = val;
+                } else if (strcasecmp(opt, "SKIPME") == 0) {
+                    if (strcasecmp(val, "yes") == 0) skipme = 1;
+                    else if (strcasecmp(val, "no") == 0) skipme = 0;
+                    else {
+                        dbuf_error(reply, "syntax error");
+                        return;
+                    }
+                } else if (strcasecmp(opt, "MAXAGE") == 0) {
+                    if (!parse_ll(val, &maxage) || maxage < 0) {
+                        dbuf_error(reply, "syntax error");
+                        return;
+                    }
+                } else {
+                    dbuf_error(reply, "syntax error");
+                    return;
+                }
+            }
+        }
+        long long now = now_ms();
+        long long killed = 0;
+        for (size_t i = 0; i < g_nclients; i++) {
+            Client *cl = &g_clients[i];
+            if (cl->dead) continue; /* already going away */
+            if (cl == c && skipme) continue;
+            if (id && id != (long long)cl->gen) continue;
+            int cl_type = cl->is_repl_link ? 2 : cl->is_replica ? 3 : 1;
+            if (type && type != cl_type) continue;
+            /* One user, "default" (what CLIENT INFO reports for
+               every connection), so any other USER matches nothing. */
+            if (user && strcmp(user, "default") != 0) continue;
+            if (addr) {
+                char buf[80];
+                client_sock_addr(cl, 0, buf, sizeof(buf));
+                if (strcmp(buf, addr) != 0) continue;
+            }
+            if (laddr) {
+                char buf[80];
+                client_sock_addr(cl, 1, buf, sizeof(buf));
+                if (strcmp(buf, laddr) != 0) continue;
+            }
+            /* Older than maxage seconds, strictly: MAXAGE 0 kills
+               every connection that has existed for any time at
+               all. The division keeps a huge maxage from
+               overflowing a multiplication into a match. */
+            if (maxage >= 0) {
+                long long age_ms = now - cl->connected_ms;
+                if (age_ms / 1000 < maxage ||
+                    (age_ms / 1000 == maxage && age_ms % 1000 == 0))
+                    continue;
+            }
+            killed++;
+            if (cl == c) c->close_after_reply = 1;
+            else cl->dead = 1;
+        }
+        dbuf_int(reply, killed);
+        return;
+    }
     dbuf_error(reply, "Unknown subcommand or wrong number of arguments "
                       "for 'CLIENT'. Try CLIENT HELP.");
 }
@@ -10066,9 +10209,10 @@ static void handle_exec(Client *c, int *shutdown_out) {
     c->in_multi = 0;
     client_reply(c, &reply, last_seq);
     free(reply.data);
-    if (quit) {
-        /* QUIT behind parked replies: wait for the syncs and flush
-           the socket, or the client never sees the +OKs. */
+    if (quit || c->close_after_reply) {
+        /* QUIT (or a queued CLIENT KILL that matched this connection
+           itself) behind parked replies: wait for the syncs and
+           flush the socket, or the client never sees the array. */
         deferred_flush_client(c);
         c->dead = 1;
     }
@@ -10684,6 +10828,11 @@ int main(int argc, char **argv) {
             for (size_t i = 0; i < g_nclients; i++)
                 if (g_clients[i].fd == fd) { idx = i; break; }
             if (idx == g_nclients) continue;
+            /* Already dead this iteration (CLIENT KILL from another
+               connection, say): its ready event must not let it run
+               commands queued behind the kill. The sweep below
+               removes it. */
+            if (g_clients[idx].dead) continue;
             Client *c = &g_clients[idx];
             if (re & (EPOLLERR | EPOLLHUP)) { c->dead = 1; continue; }
             if ((c->xread_block || c->xreadgroup_block || c->mpop_block) &&
@@ -10998,6 +11147,17 @@ int main(int argc, char **argv) {
                             handle_client(c, cargv, cargc, &reply);
                             client_reply(c, &reply, 0);
                             free(reply.data);
+                            if (c->close_after_reply) {
+                                /* CLIENT KILL matched this
+                                   connection itself: the count
+                                   still has to reach it, so flush
+                                   (waiting out any parked replies,
+                                   like QUIT) before closing. The
+                                   dead mark also stops any pipelined
+                                   commands behind the KILL. */
+                                deferred_flush_client(c);
+                                c->dead = 1;
+                            }
                         } else if (strcasecmp(cargv[0], "MULTI") == 0) {
                             Dbuf reply = {0};
                             if (cargc != 1)
