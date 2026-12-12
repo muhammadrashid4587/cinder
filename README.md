@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.124.0.
+Version 0.125.0.
 
 ## Why
 
@@ -210,6 +210,7 @@ OK
 | `KEYS pattern` | Glob match (`*` and `?`) |
 | `SCAN cursor [MATCH pattern] [COUNT n]` | Cursor-based keyspace iteration: start at cursor `0`, repeat with the returned cursor until it comes back `0`; `MATCH` filters with the same glob as `KEYS`, `COUNT` (default 10) is a hint for how many matching keys to return per call |
 | `FLUSHDB [ASYNC \| SYNC]`, `FLUSHALL [ASYNC \| SYNC]` | Delete every key and answer `OK` — cinder has only one database, so the two do the same thing here (in Redis `FLUSHDB` clears the selected database, `FLUSHALL` clears them all). The optional `ASYNC`/`SYNC` token is validated as Redis validates it (anything else, or any further argument, is a syntax error and flushes nothing), but the flush itself is always synchronous: there is no lazy-free thread to hand the old dataset to. A flush counts as a mutation even on an empty dataset, so it is always AOF-logged and replicated under its own name, and it invalidates every `WATCH`, even one on a key that never existed |
+| `RANDOMKEY` | One live key chosen uniformly at random, whatever type it holds (`nil` when the dataset is empty); expired keys are never picked — they are purged lazily during the walk, as `KEYS` purges them, so a dataset of only expired keys also answers `nil`. The pick is reservoir sampling over the whole table (one pass, O(n)), so every live key is equally likely however the keys fall across buckets. A read, so nothing is AOF-logged or replicated and no `WATCH` is invalidated by the pick itself |
 | `DBSIZE`, `INFO` | Admin / introspection |
 | `COMMAND`, `SAVE` | `COMMAND` lists supported commands; `SAVE` writes a snapshot of the dataset to `dump.rdb` and forces the AOF to disk |
 | `BGSAVE` | Snapshot the dataset to `dump.rdb` in the background: the event loop serializes the store to memory and a worker thread writes the file, so the server keeps answering commands while it saves; answers `Background saving started`, a second `BGSAVE` while one is in progress is an error, and `INFO` reports `bgsave_in_progress`, `last_bgsave_status`, and `rdb_last_save_time` (epoch seconds of the last successful `SAVE` or `BGSAVE`, `0` until one lands) |
@@ -2964,3 +2965,25 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       it queues and runs at `EXEC`, as in Redis. `COMMAND`
       lists it. Next: keep auditing the other families —
       `RANDOMKEY` (generic) is still missing.
+- [x] `RANDOMKEY` (0.125.0): the generic audit's last missing
+      ordinary command. `RANDOMKEY` answers one live key chosen
+      uniformly at random, whatever type it holds, and `nil`
+      when the dataset is empty, as in Redis; any argument is
+      the usual wrong-argument error. The store grew
+      `store_randomkey`, which walks the whole table once and
+      reservoir-samples the live keys — keeping the n-th live
+      key with probability 1/n — so every live key is equally
+      likely however the keys fall across buckets, where picking
+      a random bucket first would favour keys in sparse buckets.
+      The walk purges expired keys and hashes emptied by field
+      expiry exactly as `store_keys_matching` does, so an expired
+      key is never picked and a dataset of only expired keys
+      answers `nil`; that lazy purge is the only state it can
+      move, the same one any read triggers. The pick itself
+      touches no version and stamps no access time, as with
+      `KEYS`. A read, so nothing is AOF-logged or replicated,
+      and it is safe to run on a replica; inside `MULTI` it
+      queues and runs at `EXEC`, as in Redis. `COMMAND` lists
+      it. Next: keep auditing the other families — `SELECT` /
+      `RESET` (connection) and `SORT` / `DUMP` / `RESTORE`
+      (generic) are still missing.

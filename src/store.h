@@ -373,6 +373,16 @@ size_t store_evict_lru(Store *s, size_t max_entries);
    (NULL and 0 when nothing matches). Caller frees both. */
 size_t store_keys_matching(Store *s, const char *pattern, char ***keys_out);
 
+/* Pick one live key uniformly at random (RANDOMKEY): reservoir
+   sampling over the whole table, so every live key is equally
+   likely however the keys happen to fall across buckets. Expired
+   keys are never picked: like store_keys_matching, the walk purges
+   them (and hashes emptied by field expiry) lazily as it goes, so
+   a dataset holding only expired keys answers as empty. Returns 0
+   on success (*key_out is a malloc'd key, or NULL when no live key
+   exists), -2 = out of memory. Caller frees *key_out. */
+int store_randomkey(Store *s, char **key_out);
+
 /* Cursor-based keyspace iteration, Redis SCAN semantics. The cursor
    is a bucket index walked in reverse-bit order (the trick Redis's
    dictScan uses), so a table resize mid-iteration still visits every

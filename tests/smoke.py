@@ -929,6 +929,53 @@ def main():
         check("MULTI flushdb SET queued", c.cmd("SET", "flushdb:y", "2"), "QUEUED")
         check("EXEC flushdb watch aborts", c.cmd("EXEC"), None)
         check("DBSIZE after FLUSHDB watch", c.cmd("DBSIZE"), 0)
+        # RANDOMKEY: nil on an empty dataset, otherwise one of the
+        # live keys, whatever type it holds. The dataset is empty
+        # here (the FLUSHDB above), so build it up key by key.
+        check("RANDOMKEY empty", c.cmd("RANDOMKEY"), None)
+        check("RANDOMKEY extra arg", c.cmd("RANDOMKEY", "x"),
+              ("error", "ERR wrong number of arguments for 'randomkey' command"))
+        check("SET randomkey:only", c.cmd("SET", "randomkey:only", "1"), "OK")
+        check("RANDOMKEY single key", c.cmd("RANDOMKEY"), "randomkey:only")
+        check("randomkey lowercase", c.cmd("randomkey"), "randomkey:only")
+        check("HSET randomkey:h", c.cmd("HSET", "randomkey:h", "f", "v"), 1)
+        check("RPUSH randomkey:l", c.cmd("RPUSH", "randomkey:l", "x"), 1)
+        picks = {c.cmd("RANDOMKEY") for _ in range(200)}
+        check("RANDOMKEY picks only live keys",
+              picks <= {"randomkey:only", "randomkey:h", "randomkey:l"}, True)
+        check("RANDOMKEY reaches every key",
+              picks == {"randomkey:only", "randomkey:h", "randomkey:l"}, True)
+        check("COMMAND lists RANDOMKEY", "RANDOMKEY" in c.cmd("COMMAND"), True)
+        # A read: RANDOMKEY does not invalidate a WATCH.
+        check("WATCH randomkey:only", c.cmd("WATCH", "randomkey:only"), "OK")
+        check("RANDOMKEY under watch in set",
+              c.cmd("RANDOMKEY") in
+              {"randomkey:only", "randomkey:h", "randomkey:l"}, True)
+        check("MULTI randomkey watch", c.cmd("MULTI"), "OK")
+        check("MULTI randomkey SET queued",
+              c.cmd("SET", "randomkey:tx", "1"), "QUEUED")
+        check("EXEC randomkey watch runs", c.cmd("EXEC"), ["OK"])
+        check("DEL randomkey:tx", c.cmd("DEL", "randomkey:tx"), 1)
+        # Expired keys are never picked: once the short-lived keys
+        # lapse, only the survivor can come back, and a dataset of
+        # only expired keys answers nil. The hash loses its last
+        # field to field expiry, which deletes the key.
+        check("SET randomkey:short PX",
+              c.cmd("SET", "randomkey:short", "1", "PX", "50"), "OK")
+        check("HSET randomkey:fh", c.cmd("HSET", "randomkey:fh", "f", "v"), 1)
+        check("HPEXPIRE randomkey:fh",
+              c.cmd("HPEXPIRE", "randomkey:fh", "50", "FIELDS", "1", "f"), [1])
+        time.sleep(0.15)
+        picks = {c.cmd("RANDOMKEY") for _ in range(50)}
+        check("RANDOMKEY never picks expired",
+              picks <= {"randomkey:only", "randomkey:h", "randomkey:l"}, True)
+        check("DEL randomkey live keys",
+              c.cmd("DEL", "randomkey:only", "randomkey:h", "randomkey:l"), 3)
+        check("SET randomkey:gone PX",
+              c.cmd("SET", "randomkey:gone", "1", "PX", "50"), "OK")
+        time.sleep(0.15)
+        check("RANDOMKEY only expired keys", c.cmd("RANDOMKEY"), None)
+        check("DBSIZE after RANDOMKEY expiry purge", c.cmd("DBSIZE"), 0)
         check("SET after flush", c.cmd("SET", "after", "flush"), "OK")
         # Many concurrent clients at once: exercises the epoll loop with
         # dozens of ready fds in a single epoll_wait batch, and the
@@ -6625,7 +6672,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.124.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.125.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

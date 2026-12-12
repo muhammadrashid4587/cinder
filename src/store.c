@@ -2350,6 +2350,54 @@ done:
     return n;
 }
 
+/* One live key, uniformly at random, by reservoir sampling: walk
+   the whole table once, keeping the n-th live key seen with
+   probability 1/n, so the survivor is equally likely to be any
+   live key however the keys fall across buckets (picking a random
+   bucket first would favour keys in sparse buckets). The walk
+   purges expired keys and hashes emptied by field expiry exactly
+   as store_keys_matching does, so an expired key is never picked
+   and a dataset of only expired keys answers as empty. That lazy
+   purge is the only state it can move — the same one any read
+   triggers — so the pick itself touches no version and stamps no
+   access time, as with KEYS. */
+int store_randomkey(Store *s, char **key_out) {
+    *key_out = NULL;
+    char *picked = NULL;
+    size_t seen = 0;
+    for (size_t i = 0; i < s->cap; i++) {
+        Entry **pp = &s->buckets[i];
+        Entry *e = *pp;
+        while (e) {
+            Entry *next = e->next;
+            if (entry_expired(e)) {
+                *pp = next;
+                store_drop_entry(s, e);
+                s->count--;
+            } else if (e->type == ENTRY_HASH &&
+                       entry_purge_expired_fields(s, e, pp)) {
+                /* The hash lost its last field to expiry, so the
+                   key is gone and cannot be picked. */
+            } else {
+                seen++;
+                if ((size_t)rand() % seen == 0) {
+                    char *copy = strdup(e->key);
+                    if (!copy) {
+                        free(picked);
+                        return -2;
+                    }
+                    free(picked);
+                    picked = copy;
+                }
+                pp = &e->next;
+            }
+            e = next;
+        }
+    }
+    *key_out = picked;
+    return 0;
+}
+
 /* Reverse every bit of v, the way Redis's dictScan reverses its
    cursor: the scan walks buckets in reverse-bit order, so a table
    that doubles mid-iteration still has every bucket visited exactly

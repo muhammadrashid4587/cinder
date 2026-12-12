@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.124.0"
+#define CINDER_VERSION "0.125.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -7213,6 +7213,25 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         dbuf_int(reply, (long long)store_size(g_store));
         return 0;
     }
+    if (strcasecmp(cmd, "RANDOMKEY") == 0) {
+        /* RANDOMKEY — one live key chosen uniformly at random, or
+           nil when the dataset is empty, as in Redis. Expired keys
+           are never picked (store_randomkey purges them lazily,
+           as KEYS does, so a dataset of only expired keys answers
+           nil). A read, so nothing is AOF-logged or replicated,
+           no WATCH is invalidated by the pick itself, and it is
+           safe to run on a replica. */
+        if (argc != 1)
+            return dbuf_error(reply, "wrong number of arguments for 'randomkey' command"), 0;
+        char *key = NULL;
+        if (store_randomkey(g_store, &key) == -2)
+            return dbuf_error(reply, "out of memory"), 0;
+        if (!key)
+            return dbuf_null(reply), 0;
+        dbuf_bulk(reply, key, strlen(key));
+        free(key);
+        return 0;
+    }
     if (strcasecmp(cmd, "INFO") == 0) {
         Dbuf info = {0};
         dbuf_putf(&info, "# Server\r\n");
@@ -7296,7 +7315,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "ZREVRANGEBYSCORE", "ZRANGEBYLEX", "ZREVRANGEBYLEX", "ZLEXCOUNT", "ZCOUNT", "ZREM",
             "ZREMRANGEBYSCORE", "ZREMRANGEBYRANK", "ZREMRANGEBYLEX",
             "ZRANK", "ZREVRANK", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZMPOP", "BZMPOP", "BZPOPMIN", "BZPOPMAX", "ZRANDMEMBER", "ZSCAN",
-            "KEYS", "SCAN", "FLUSHALL", "FLUSHDB", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
+            "KEYS", "SCAN", "FLUSHALL", "FLUSHDB", "RANDOMKEY", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
             "LASTSAVE",
             "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH",
             "SYNC", "PSYNC", "REPLICAOF"};
