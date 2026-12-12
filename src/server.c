@@ -42,7 +42,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.136.0"
+#define CINDER_VERSION "0.137.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -187,6 +187,7 @@ static int dbuf_reserve(Dbuf *b, size_t extra) {
 }
 
 static int dbuf_put(Dbuf *b, const void *src, size_t n) {
+    if (n == 0) return 0; /* empty deferred markers carry no bytes */
     if (dbuf_reserve(b, n) < 0) return -1;
     memcpy(b->data + b->len, src, n);
     b->len += n;
@@ -8480,6 +8481,32 @@ typedef struct Client {
     int no_touch;       /* CLIENT NO-TOUCH: this connection's
                            accesses do not move keys' LRU/idle
                            stamps (store.no_touch while it runs) */
+    int reply_off;      /* CLIENT REPLY OFF: command replies are
+                           suppressed until CLIENT REPLY ON (or
+                           RESET); commands still run, errors too
+                           are suppressed, as in Redis */
+    int reply_skip_next;/* CLIENT REPLY SKIP: the next top-level
+                           command's reply is suppressed, then
+                           replies resume (a queued SKIP inside
+                           MULTI is consumed by the next queued
+                           command, or by the first command after
+                           EXEC when it is queued last) */
+    int suppress_current_reply; /* the running top-level command's
+                           reply is suppressed (reply_off or a
+                           consumed reply_skip_next, decided when
+                           the command starts; CLIENT REPLY ON and
+                           RESET are exempt from reply_off so they
+                           can turn replies back on) */
+    int blocked_suppress; /* suppress_current_reply captured when
+                           this connection parked on a blocking
+                           command, so its eventual reply (data,
+                           timeout, or CLIENT UNBLOCK) is the one
+                           suppressed, whenever it lands */
+    int resume_buffered;/* a blocking command just ended and
+                           pipelined commands already sit in
+                           inbuf: re-present this client to the
+                           loop once, since no socket readiness
+                           will fire for bytes already read */
     int tracking;       /* CLIENT TRACKING ON: server-assisted
                            client-side caching for this connection */
     int tracking_bcast; /* broadcast mode: invalidate by prefix,
@@ -9225,6 +9252,133 @@ static void client_reply(Client *c, Dbuf *reply, unsigned long long target) {
         return;
     }
     dbuf_put(&c->out, reply->data, reply->len);
+}
+
+/* ---------- CLIENT REPLY / UNBLOCK ----------
+ * CLIENT REPLY ON|OFF|SKIP controls whether this connection is
+ * answered, as in Redis: ON (the default) answers every command
+ * and answers OK itself, even when it is turning replies back
+ * on; OFF answers nothing, not even its own OK or later errors,
+ * until ON; SKIP answers nothing itself and suppresses exactly
+ * the next command's reply. Commands still run while suppressed
+ * (writes land, are AOF-logged, and replicate); only the reply
+ * bytes are dropped, decided when the command starts so a
+ * pipelined REPLY ON cannot resurrect a suppressed SET's +OK
+ * behind it, and captured for a blocking command so its late
+ * reply is the suppressed one. RESET re-enables replies and
+ * answers +RESET itself, as in Redis, which is what makes it
+ * safe for a pooled connection handed back reply-off. Tracking
+ * invalidations are not command replies (Redis sends them as
+ * RESP3 pushes, which bypass reply suppression), so they keep
+ * going through client_reply directly and are never suppressed:
+ * a reply-off cache must not be left silently stale. The
+ * replication stream likewise bypasses suppression; it is not
+ * a reply. Inside MULTI, REPLY queues like the rest of CLIENT:
+ * the EXEC array is one reply, suppressed or not by the state
+ * when EXEC starts, each queued REPLY answers OK as an array
+ * element, and the state it sets applies from its place in the
+ * queue on (a queued SKIP is consumed by the next queued
+ * command, or by the first command after EXEC when queued
+ * last).
+ *
+ * CLIENT UNBLOCK <id> [TIMEOUT|ERROR] ends another connection's
+ * blocking command (BLPOP/BRPOP/BLMPOP/BZMPOP/BZPOPMIN/
+ * BZPOPMAX/BLMOVE/BRPOPLPUSH, XREAD/XREADGROUP BLOCK — the
+ * blocking commands cinder has; there is no WAIT to unblock):
+ * TIMEOUT, the default, answers it exactly as its own timeout
+ * would (nil array, nil bulk for the moves), ERROR answers
+ * -UNBLOCKED. It answers 1 when a blocked client was unblocked,
+ * 0 when the id names no blocked client. Commands pipelined
+ * behind the blocking command wait in the target's buffer
+ * until it ends, then run in order. Per-client state like the
+ * rest of the family: never AOF-logged or replicated,
+ * NOAUTH-gated, queued inside MULTI and run at EXEC. */
+
+/* A suppressed reply that waited on an AOF sync still parks an
+   empty marker in the deferred queue, so a later visible reply
+   (the CLIENT REPLY ON a loader sends as its completion marker,
+   say) cannot overtake the sync the suppressed write's +OK
+   would have waited for under `always`. */
+static void suppressed_reply_marker(Client *c,
+                                    unsigned long long target) {
+    if (!target || !aof_always_policy()) return;
+    if (c->deferred_count == 0 && aof_synced_through() >= target)
+        return;
+    Dbuf empty = {0};
+    defer_reply(c, &empty, target);
+}
+
+/* Deliver the running top-level command's reply, unless CLIENT
+   REPLY suppresses it. Every command path in the event loop
+   (and handle_exec, for the EXEC array) routes through here;
+   client_reply itself stays the unsuppressed path for tracking
+   invalidations. */
+static void command_reply(Client *c, Dbuf *reply,
+                          unsigned long long target) {
+    if (c->suppress_current_reply) {
+        suppressed_reply_marker(c, target);
+        return;
+    }
+    client_reply(c, reply, target);
+}
+
+/* Deliver a parked blocking command's reply (data, timeout, or
+   CLIENT UNBLOCK), suppressed when the command started under
+   CLIENT REPLY OFF/SKIP. The caller clears the parked state
+   and calls blocked_finish. */
+static void blocked_reply(Client *c, Dbuf *reply,
+                          unsigned long long target) {
+    if (c->blocked_suppress) {
+        suppressed_reply_marker(c, target);
+        return;
+    }
+    client_reply(c, reply, target);
+}
+
+/* A blocking command just ended: its suppression capture is
+   spent, and commands pipelined behind it in inbuf must be
+   re-presented to the loop (no readiness fires for bytes
+   already read). */
+static void blocked_finish(Client *c) {
+    c->blocked_suppress = 0;
+    if (c->inlen > 0 && !c->dead) c->resume_buffered = 1;
+}
+
+/* CLIENT UNBLOCK's work on a blocked target: answer it as its
+   timeout would, or with -UNBLOCKED, drop the parked request,
+   and let its pipelined commands resume. Returns 1 when the
+   target was blocked, 0 otherwise. */
+static int client_unblock(Client *target, int unblock_error) {
+    if (!target->xread_block && !target->xreadgroup_block &&
+        !target->mpop_block)
+        return 0;
+    Dbuf reply = {0};
+    if (unblock_error)
+        dbuf_putf(&reply, "-UNBLOCKED client unblocked via "
+                          "CLIENT UNBLOCK\r\n");
+    else if (target->mpop_block && target->mpop_block->is_move)
+        dbuf_null(&reply); /* BLMOVE/BRPOPLPUSH time out nil bulk */
+    else
+        dbuf_null_array(&reply);
+    blocked_reply(target, &reply, 0);
+    free(reply.data);
+    if (target->xread_block) {
+        xread_args_free(target->xread_block);
+        free(target->xread_block);
+        target->xread_block = NULL;
+    }
+    if (target->xreadgroup_block) {
+        xreadgroup_block_free(target->xreadgroup_block);
+        free(target->xreadgroup_block);
+        target->xreadgroup_block = NULL;
+    }
+    if (target->mpop_block) {
+        mpop_block_free(target->mpop_block);
+        free(target->mpop_block);
+        target->mpop_block = NULL;
+    }
+    blocked_finish(target);
+    return 1;
 }
 
 /* Release every parked reply whose sync has landed, in queue order.
@@ -10190,7 +10344,8 @@ static void handle_hello(Client *c, char **argv, int argc, Dbuf *reply) {
    flags (M = our link to a primary, S = a replica connection,
    B = parked on a blocking command, x = inside MULTI, d = a
    watched key changed, e = CLIENT NO-EVICT, t = CLIENT
-   TRACKING, T = CLIENT NO-TOUCH, R = the tracking REDIRECT
+   TRACKING, T = CLIENT NO-TOUCH, r = CLIENT REPLY OFF,
+   s = CLIENT REPLY SKIP pending, R = the tracking REDIRECT
    target is gone, N = none of those), the one database,
    the MULTI queue length (-1 outside MULTI), buffered input and
    output bytes, epoll interest as events, the last command, the
@@ -10230,6 +10385,8 @@ static void client_info_line(Client *cl, Dbuf *out) {
     if (cl->no_evict) flags[fi++] = 'e';
     if (cl->tracking) flags[fi++] = 't';
     if (cl->no_touch) flags[fi++] = 'T';
+    if (cl->reply_off) flags[fi++] = 'r';
+    if (cl->reply_skip_next) flags[fi++] = 's';
     if (cl->tracking && cl->tracking_redir) {
         int found = 0;
         for (size_t j = 0; j < g_nclients; j++)
@@ -10269,7 +10426,8 @@ static void client_info_line(Client *cl, Dbuf *out) {
 }
 
 /* CLIENT ID|INFO|LIST|SETNAME|GETNAME|SETINFO|KILL|PAUSE|UNPAUSE|
-   TRACKING|TRACKINGINFO|GETREDIR|CACHING|NO-EVICT|NO-TOUCH|HELP,
+   TRACKING|TRACKINGINFO|GETREDIR|CACHING|NO-EVICT|NO-TOUCH|REPLY|
+   UNBLOCK|HELP,
    as in Redis: inspect and label connections, terminate
    them, and hold or resume their commands (PAUSE/UNPAUSE, whose
    mechanics live with the pause helpers above). Per-
@@ -10294,10 +10452,15 @@ static void client_info_line(Client *cl, Dbuf *out) {
    does; a connection already dead (killed earlier in the same
    iteration, say) is not counted again. TRACKING and friends
    are the client-side-caching state described with the tracking
-   helpers above. REPLY and UNBLOCK are not implemented and
-   answer the unknown-subcommand error, which CLIENT HELP
-   states rather than hiding. */
-static void handle_client(Client *c, char **argv, int argc, Dbuf *reply) {
+   helpers above, as are REPLY (whether this connection is
+   answered at all) and UNBLOCK (ending another connection's
+   blocking command). in_exec is set when the command was
+   queued in MULTI and runs at EXEC: a queued REPLY OFF/SKIP
+   answers OK as an EXEC array element (the array is one
+   reply; suppressing an element would corrupt its count),
+   while at top level OFF/SKIP answer nothing, as in Redis. */
+static void handle_client(Client *c, char **argv, int argc, Dbuf *reply,
+                          int in_exec) {
     if (argc < 2) {
         dbuf_error(reply, "wrong number of arguments for 'client' command");
         return;
@@ -10343,9 +10506,13 @@ static void handle_client(Client *c, char **argv, int argc, Dbuf *reply) {
             "    Protect the current connection from client eviction.",
             "NO-TOUCH <ON|OFF>",
             "    Do not touch LRU/idle stamps of accessed keys.",
+            "REPLY <ON|OFF|SKIP>",
+            "    Control whether the server replies to commands",
+            "    (OFF and SKIP themselves get no reply).",
+            "UNBLOCK <client-id> [TIMEOUT|ERROR]",
+            "    Unblock a client blocked in a blocking command.",
             "HELP",
             "    Return this help.",
-            "REPLY and UNBLOCK are not implemented yet.",
         };
         dbuf_array_header(reply, (long long)(sizeof(help) / sizeof(help[0])));
         for (size_t i = 0; i < sizeof(help) / sizeof(help[0]); i++)
@@ -10770,6 +10937,54 @@ static void handle_client(Client *c, char **argv, int argc, Dbuf *reply) {
         dbuf_simple(reply, "OK");
         return;
     }
+    if (strcasecmp(sub, "REPLY") == 0 && argc == 3) {
+        if (strcasecmp(argv[2], "ON") == 0) {
+            c->reply_off = 0;
+            dbuf_simple(reply, "OK");
+        } else if (strcasecmp(argv[2], "OFF") == 0) {
+            c->reply_off = 1;
+            if (in_exec) dbuf_simple(reply, "OK");
+            /* Top level: no reply, as in Redis. */
+        } else if (strcasecmp(argv[2], "SKIP") == 0) {
+            c->reply_skip_next = 1;
+            if (in_exec) dbuf_simple(reply, "OK");
+        } else {
+            dbuf_error(reply, "syntax error");
+        }
+        return;
+    }
+    if (strcasecmp(sub, "UNBLOCK") == 0 &&
+        (argc == 3 || argc == 4)) {
+        /* The reason is validated before the id, as in Redis. */
+        int unblock_error = 0;
+        if (argc == 4) {
+            if (strcasecmp(argv[3], "TIMEOUT") == 0)
+                unblock_error = 0;
+            else if (strcasecmp(argv[3], "ERROR") == 0)
+                unblock_error = 1;
+            else {
+                dbuf_error(reply, "CLIENT UNBLOCK reason should "
+                                  "be TIMEOUT or ERROR");
+                return;
+            }
+        }
+        long long id;
+        if (!parse_ll(argv[2], &id)) {
+            dbuf_error(reply, "value is not an integer or out "
+                              "of range");
+            return;
+        }
+        long long unblocked = 0;
+        for (size_t i = 0; i < g_nclients; i++) {
+            Client *target = &g_clients[i];
+            if ((long long)target->gen == id && !target->dead) {
+                unblocked = client_unblock(target, unblock_error);
+                break;
+            }
+        }
+        dbuf_int(reply, unblocked);
+        return;
+    }
     dbuf_error(reply, "Unknown subcommand or wrong number of arguments "
                       "for 'CLIENT'. Try CLIENT HELP.");
 }
@@ -10801,7 +11016,7 @@ static void handle_exec(Client *c, int *shutdown_out) {
         multi_clear(c);
         watch_clear(c);
         c->in_multi = 0;
-        client_reply(c, &reply, 0);
+        command_reply(c, &reply, 0);
         free(reply.data);
         return;
     }
@@ -10811,6 +11026,11 @@ static void handle_exec(Client *c, int *shutdown_out) {
     for (size_t i = 0; i < c->queue_len; i++) {
         QueuedCmd *q = &c->queue[i];
         Dbuf sub = {0};
+        /* A queued CLIENT REPLY SKIP is consumed by the next
+           queued command (its element still rides in the array;
+           the array is one reply), or, queued last, by the
+           first command after EXEC. */
+        c->reply_skip_next = 0;
         if (strcasecmp(q->argv[0], "UNWATCH") == 0) {
             /* UNWATCH queues like any other command inside MULTI (as
                in real Redis) and runs at EXEC: it clears the watch
@@ -10837,7 +11057,7 @@ static void handle_exec(Client *c, int *shutdown_out) {
             else if (strcasecmp(q->argv[0], "HELLO") == 0)
                 handle_hello(c, q->argv, q->argc, &sub);
             else
-                handle_client(c, q->argv, q->argc, &sub);
+                handle_client(c, q->argv, q->argc, &sub, 1);
             dbuf_put(&reply, sub.data, sub.len);
             free(sub.data);
             continue;
@@ -10856,7 +11076,7 @@ static void handle_exec(Client *c, int *shutdown_out) {
     multi_clear(c);
     watch_clear(c);
     c->in_multi = 0;
-    client_reply(c, &reply, last_seq);
+    command_reply(c, &reply, last_seq);
     free(reply.data);
     if (quit || c->close_after_reply) {
         /* QUIT (or a queued CLIENT KILL that matched this connection
@@ -10876,13 +11096,13 @@ static void handle_xread(Client *c, char **argv, int argc) {
     Dbuf reply = {0};
     if (argc < 2) {
         dbuf_error(&reply, "wrong number of arguments for 'xread' command");
-        client_reply(c, &reply, 0);
+        command_reply(c, &reply, 0);
         free(reply.data);
         return;
     }
     XReadArgs a;
     if (xread_parse(argv, argc, &a, &reply) != 0) {
-        client_reply(c, &reply, 0);
+        command_reply(c, &reply, 0);
         free(reply.data);
         return;
     }
@@ -10896,7 +11116,7 @@ static void handle_xread(Client *c, char **argv, int argc) {
             dbuf_error(&reply, "WRONGTYPE Operation against a key holding the wrong kind of value");
         else if (rc == -2)
             dbuf_error(&reply, "out of memory");
-        client_reply(c, &reply, 0);
+        command_reply(c, &reply, 0);
         free(reply.data);
         return;
     }
@@ -10917,12 +11137,13 @@ static void handle_xread(Client *c, char **argv, int argc) {
         xread_args_free(&a);
         Dbuf err = {0};
         dbuf_error(&err, "out of memory");
-        client_reply(c, &err, 0);
+        command_reply(c, &err, 0);
         free(err.data);
         return;
     }
     *parked = a;
     c->xread_block = parked;
+    c->blocked_suppress = c->suppress_current_reply;
     /* Interest drops EPOLLIN at the next sync, so a pipelined byte
        behind the block cannot spin the loop. */
 }
@@ -10939,7 +11160,7 @@ static void handle_xreadgroup(Client *c, char **argv, int argc) {
     Dbuf reply = {0};
     XReadGroupArgs a;
     if (xreadgroup_parse(argv, argc, &a, &reply) != 0) {
-        client_reply(c, &reply, 0);
+        command_reply(c, &reply, 0);
         free(reply.data);
         return;
     }
@@ -10962,7 +11183,7 @@ static void handle_xreadgroup(Client *c, char **argv, int argc) {
             dbuf_error(&reply, "WRONGTYPE Operation against a key holding the wrong kind of value");
         else if (rc == -2)
             dbuf_error(&reply, "out of memory");
-        client_reply(c, &reply, aof_seq);
+        command_reply(c, &reply, aof_seq);
         free(reply.data);
         return;
     }
@@ -10982,7 +11203,7 @@ static void handle_xreadgroup(Client *c, char **argv, int argc) {
         xreadgroup_args_free(&a);
         Dbuf err = {0};
         dbuf_error(&err, "out of memory");
-        client_reply(c, &err, 0);
+        command_reply(c, &err, 0);
         free(err.data);
         return;
     }
@@ -10995,7 +11216,7 @@ static void handle_xreadgroup(Client *c, char **argv, int argc) {
         free(parked);
         Dbuf err = {0};
         dbuf_error(&err, "out of memory");
-        client_reply(c, &err, 0);
+        command_reply(c, &err, 0);
         free(err.data);
         return;
     }
@@ -11009,11 +11230,12 @@ static void handle_xreadgroup(Client *c, char **argv, int argc) {
         free(parked);
         Dbuf err = {0};
         dbuf_error(&err, "out of memory");
-        client_reply(c, &err, 0);
+        command_reply(c, &err, 0);
         free(err.data);
         return;
     }
     c->xreadgroup_block = parked;
+    c->blocked_suppress = c->suppress_current_reply;
     /* Interest drops EPOLLIN at the next sync, so a pipelined byte
        behind the block cannot spin the loop. */
 }
@@ -11031,7 +11253,7 @@ static void handle_mpop(Client *c, char **argv, int argc) {
     Dbuf reply = {0};
     MpopBlock b;
     if (mpop_parse(argv, argc, 1, &b, &reply) != 0) {
-        client_reply(c, &reply, 0);
+        command_reply(c, &reply, 0);
         free(reply.data);
         return;
     }
@@ -11052,7 +11274,7 @@ static void handle_mpop(Client *c, char **argv, int argc) {
             dbuf_error(&reply, "WRONGTYPE Operation against a key holding the wrong kind of value");
         else if (rc == -2)
             dbuf_error(&reply, "out of memory");
-        client_reply(c, &reply, aof_seq);
+        command_reply(c, &reply, aof_seq);
         free(reply.data);
         return;
     }
@@ -11062,12 +11284,13 @@ static void handle_mpop(Client *c, char **argv, int argc) {
         mpop_block_free(&b);
         Dbuf err = {0};
         dbuf_error(&err, "out of memory");
-        client_reply(c, &err, 0);
+        command_reply(c, &err, 0);
         free(err.data);
         return;
     }
     *parked = b;
     c->mpop_block = parked;
+    c->blocked_suppress = c->suppress_current_reply;
 }
 
 /* Re-check every client parked on a blocking pop/move, in
@@ -11089,11 +11312,12 @@ static void mpop_blocked_check(void) {
         if (rc == 0 && b->deadline_ms >= 0 && now >= b->deadline_ms) {
             if (b->is_move) dbuf_null(&reply);
             else dbuf_null_array(&reply);
-            client_reply(c, &reply, 0);
+            blocked_reply(c, &reply, 0);
             free(reply.data);
             mpop_block_free(b);
             free(b);
             c->mpop_block = NULL;
+            blocked_finish(c);
             flush_invalidations(c->gen);
             ctx_end(c, NULL, 0);
             continue;
@@ -11116,11 +11340,12 @@ static void mpop_blocked_check(void) {
         }
         if (rc == -2)
             dbuf_error(&reply, "out of memory");
-        client_reply(c, &reply, aof_seq);
+        blocked_reply(c, &reply, aof_seq);
         free(reply.data);
         mpop_block_free(b);
         free(b);
         c->mpop_block = NULL;
+        blocked_finish(c);
         flush_invalidations(c->gen);
         ctx_end(c, NULL, 0);
     }
@@ -11146,11 +11371,12 @@ static void xread_blocked_check(void) {
             ctx_begin(c, NULL, 0);
             if (a->deadline_ms >= 0 && now >= a->deadline_ms) {
                 dbuf_null_array(&reply);
-                client_reply(c, &reply, 0);
+                blocked_reply(c, &reply, 0);
                 free(reply.data);
                 xread_args_free(a);
                 free(a);
                 c->xread_block = NULL;
+                blocked_finish(c);
                 flush_invalidations(c->gen);
                 ctx_end(c, NULL, 0);
                 continue;
@@ -11167,11 +11393,12 @@ static void xread_blocked_check(void) {
                 dbuf_error(&reply, "WRONGTYPE Operation against a key holding the wrong kind of value");
             else if (rc == -2)
                 dbuf_error(&reply, "out of memory");
-            client_reply(c, &reply, 0);
+            blocked_reply(c, &reply, 0);
             free(reply.data);
             xread_args_free(a);
             free(a);
             c->xread_block = NULL;
+            blocked_finish(c);
             flush_invalidations(c->gen);
             ctx_end(c, NULL, 0);
             continue;
@@ -11182,11 +11409,12 @@ static void xread_blocked_check(void) {
         ctx_begin(c, NULL, 0);
         if (b->args.deadline_ms >= 0 && now >= b->args.deadline_ms) {
             dbuf_null_array(&reply);
-            client_reply(c, &reply, 0);
+            blocked_reply(c, &reply, 0);
             free(reply.data);
             xreadgroup_block_free(b);
             free(b);
             c->xreadgroup_block = NULL;
+            blocked_finish(c);
             flush_invalidations(c->gen);
             ctx_end(c, NULL, 0);
             continue;
@@ -11212,11 +11440,12 @@ static void xread_blocked_check(void) {
             dbuf_error(&reply, "WRONGTYPE Operation against a key holding the wrong kind of value");
         else if (rc == -2)
             dbuf_error(&reply, "out of memory");
-        client_reply(c, &reply, aof_seq);
+        blocked_reply(c, &reply, aof_seq);
         free(reply.data);
         xreadgroup_block_free(b);
         free(b);
         c->xreadgroup_block = NULL;
+        blocked_finish(c);
         flush_invalidations(c->gen);
         ctx_end(c, NULL, 0);
     }
@@ -11475,8 +11704,13 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < g_nclients; i++)
             client_sync_interest(&g_clients[i]);
         /* Wake at the pause deadline, not up to 100 ms after it,
-           and at once when held commands are waiting to resume. */
+           and at once when held commands are waiting to resume
+           (a pause ending, or a blocking command that ended
+           with pipelined commands already in its buffer). */
         int wait_ms = 100;
+        for (size_t i = 0; i < g_nclients; i++)
+            if (g_clients[i].resume_buffered && !g_clients[i].dead)
+                wait_ms = 0;
         if (g_pause_resume_pending && !g_pause_until_ms) wait_ms = 0;
         else if (g_pause_until_ms) {
             long long left = g_pause_until_ms - now_ms();
@@ -11504,13 +11738,17 @@ int main(int argc, char **argv) {
                 Client *cl = &g_clients[i];
                 if (!cl->pause_blocked || cl->dead) continue;
                 if (presented >= room) { remaining = 1; break; }
-                /* A real event for this fd may already be in the
-                   array (new bytes arrived as the pause ended);
-                   that event processes the buffer in order, so a
-                   second presentation would only re-read EAGAIN. */
+                /* A real EPOLLIN event for this fd may already
+                   be in the array (new bytes arrived as the
+                   pause ended); that event processes the buffer
+                   in order, so a second presentation would only
+                   re-read EAGAIN. An EPOLLOUT-only event does
+                   not process the buffer, so it does not count. */
                 int already = 0;
                 for (int e = 0; e < nev; e++)
-                    if (events[e].data.fd == cl->fd) already = 1;
+                    if (events[e].data.fd == cl->fd &&
+                        (events[e].events & EPOLLIN))
+                        already = 1;
                 if (already) continue;
                 events[nev].events = EPOLLIN;
                 events[nev].data.fd = cl->fd;
@@ -11518,6 +11756,40 @@ int main(int argc, char **argv) {
                 presented++;
             }
             if (!remaining) g_pause_resume_pending = 0;
+        }
+        {
+            /* Same re-presentation for a client whose blocking
+               command just ended (data, timeout, or CLIENT
+               UNBLOCK) with pipelined commands already in its
+               input buffer: present it once as readable so
+               those commands run in order behind the blocking
+               reply. A client with a real event already queued
+               processes its buffer through that event. If the
+               array filled up, the flag stays set and the next
+               iteration is immediate. */
+            int room = 128 - nev;
+            int presented = 0;
+            for (size_t i = 0; i < g_nclients; i++) {
+                Client *cl = &g_clients[i];
+                if (!cl->resume_buffered) continue;
+                if (cl->dead || cl->xread_block ||
+                    cl->xreadgroup_block || cl->mpop_block) {
+                    cl->resume_buffered = 0;
+                    continue;
+                }
+                if (presented >= room) break;
+                int already = 0;
+                for (int e = 0; e < nev; e++)
+                    if (events[e].data.fd == cl->fd &&
+                        (events[e].events & EPOLLIN))
+                        already = 1;
+                cl->resume_buffered = 0;
+                if (already) continue;
+                events[nev].events = EPOLLIN;
+                events[nev].data.fd = cl->fd;
+                nev++;
+                presented++;
+            }
         }
         for (int e = 0; e < nev; e++) {
             uint32_t re = events[e].events;
@@ -11704,7 +11976,12 @@ int main(int argc, char **argv) {
                                                  &cargv, &cargc, &consumed);
                     if (prc == 0) break; /* need more data */
                     if (prc < 0) {
-                        dbuf_error(&c->out, "Protocol error");
+                        /* Even this error is suppressed under
+                           CLIENT REPLY OFF/SKIP, as in Redis;
+                           the connection still closes. */
+                        if (!c->reply_off && !c->reply_skip_next)
+                            dbuf_error(&c->out, "Protocol error");
+                        c->reply_skip_next = 0;
                         c->dead = 1;
                         break;
                     }
@@ -11722,6 +11999,43 @@ int main(int argc, char **argv) {
                         break;
                     }
                     c->pause_blocked = 0;
+                    /* CLIENT REPLY: decide this command's reply
+                       suppression now, when it starts running
+                       (a pause-held command consumes a pending
+                       SKIP only when it finally runs, and a
+                       pipelined REPLY ON cannot resurrect a
+                       suppressed reply behind it). REPLY ON and
+                       a well-formed RESET are exempt from
+                       reply_off so they can turn replies back
+                       on and answer; a pending SKIP still
+                       suppresses REPLY ON, as in Redis, while
+                       RESET clears it and answers. The
+                       replication link's replies are discarded
+                       anyway and it never sets either flag. */
+                    c->suppress_current_reply = 0;
+                    if (!c->is_repl_link) {
+                        /* A REPLY ON queued inside MULTI does
+                           not turn replies on until EXEC, so
+                           its QUEUED is suppressed like the
+                           rest of the transaction. */
+                        int reply_on = !c->in_multi &&
+                            strcasecmp(cargv[0], "CLIENT") == 0 &&
+                            cargc == 3 &&
+                            strcasecmp(cargv[1], "REPLY") == 0 &&
+                            strcasecmp(cargv[2], "ON") == 0;
+                        int reset =
+                            strcasecmp(cargv[0], "RESET") == 0 &&
+                            cargc == 1;
+                        if (reset)
+                            c->suppress_current_reply = 0;
+                        else if (reply_on)
+                            c->suppress_current_reply =
+                                c->reply_skip_next;
+                        else
+                            c->suppress_current_reply =
+                                c->reply_off || c->reply_skip_next;
+                        c->reply_skip_next = 0;
+                    }
                     g_commands_processed++;
                     /* CLIENT INFO's idle/cmd: stamp every command
                        this connection sends (the replication link's
@@ -11799,7 +12113,7 @@ int main(int argc, char **argv) {
                         Dbuf reply = {0};
                         dbuf_putf(&reply, "-NOAUTH Authentication "
                                           "required.\r\n");
-                        client_reply(c, &reply, 0);
+                        command_reply(c, &reply, 0);
                         free(reply.data);
                     } else if (c->in_multi &&
                                strcasecmp(cargv[0], "MULTI") != 0 &&
@@ -11830,7 +12144,7 @@ int main(int argc, char **argv) {
                             dbuf_error(&reply, "ERR out of memory");
                         else
                             dbuf_simple(&reply, "QUEUED");
-                        client_reply(c, &reply, 0);
+                        command_reply(c, &reply, 0);
                         free(reply.data);
                     } else if (strcasecmp(cargv[0], "SYNC") == 0 && cargc == 1) {
                         /* A replica asking for a full sync. */
@@ -11857,7 +12171,7 @@ int main(int argc, char **argv) {
                     } else if (strcasecmp(cargv[0], "REPLICAOF") == 0) {
                         Dbuf reply = {0};
                         handle_replicaof(cargv, cargc, &reply);
-                        client_reply(c, &reply, 0);
+                        command_reply(c, &reply, 0);
                         free(reply.data);
                         /* handle_replicaof may add a client, which
                            can move the client array. */
@@ -11868,12 +12182,12 @@ int main(int argc, char **argv) {
                         if (strcasecmp(cargv[0], "PING") == 0) {
                             Dbuf reply = {0};
                             dispatch(cargv, cargc, &reply);
-                            client_reply(c, &reply, 0);
+                            command_reply(c, &reply, 0);
                             free(reply.data);
                         } else {
                             Dbuf reply = {0};
                             dbuf_error(&reply, "replica connection is read-only");
-                            client_reply(c, &reply, 0);
+                            command_reply(c, &reply, 0);
                             free(reply.data);
                         }
                     } else {
@@ -11888,12 +12202,12 @@ int main(int argc, char **argv) {
                         if (strcasecmp(cargv[0], "AUTH") == 0) {
                             Dbuf reply = {0};
                             handle_auth(c, cargv, cargc, &reply);
-                            client_reply(c, &reply, 0);
+                            command_reply(c, &reply, 0);
                             free(reply.data);
                         } else if (strcasecmp(cargv[0], "HELLO") == 0) {
                             Dbuf reply = {0};
                             handle_hello(c, cargv, cargc, &reply);
-                            client_reply(c, &reply, 0);
+                            command_reply(c, &reply, 0);
                             free(reply.data);
                         } else if (strcasecmp(cargv[0], "CLIENT") == 0) {
                             /* Per-client state like AUTH/HELLO;
@@ -11902,8 +12216,8 @@ int main(int argc, char **argv) {
                                refused it on an unauthenticated
                                connection, as in Redis. */
                             Dbuf reply = {0};
-                            handle_client(c, cargv, cargc, &reply);
-                            client_reply(c, &reply, 0);
+                            handle_client(c, cargv, cargc, &reply, 0);
+                            command_reply(c, &reply, 0);
                             free(reply.data);
                             if (c->close_after_reply) {
                                 /* CLIENT KILL matched this
@@ -11926,18 +12240,18 @@ int main(int argc, char **argv) {
                                 c->in_multi = 1;
                                 dbuf_simple(&reply, "OK");
                             }
-                            client_reply(c, &reply, 0);
+                            command_reply(c, &reply, 0);
                             free(reply.data);
                         } else if (strcasecmp(cargv[0], "EXEC") == 0) {
                             if (cargc != 1) {
                                 Dbuf reply = {0};
                                 dbuf_error(&reply, "wrong number of arguments for 'exec' command");
-                                client_reply(c, &reply, 0);
+                                command_reply(c, &reply, 0);
                                 free(reply.data);
                             } else if (!c->in_multi) {
                                 Dbuf reply = {0};
                                 dbuf_error(&reply, "EXEC without MULTI");
-                                client_reply(c, &reply, 0);
+                                command_reply(c, &reply, 0);
                                 free(reply.data);
                             } else {
                                 handle_exec(c, &shutdown);
@@ -11954,7 +12268,7 @@ int main(int argc, char **argv) {
                                 c->in_multi = 0;
                                 dbuf_simple(&reply, "OK");
                             }
-                            client_reply(c, &reply, 0);
+                            command_reply(c, &reply, 0);
                             free(reply.data);
                         } else if (strcasecmp(cargv[0], "WATCH") == 0) {
                             Dbuf reply = {0};
@@ -11975,7 +12289,7 @@ int main(int argc, char **argv) {
                                 else
                                     dbuf_simple(&reply, "OK");
                             }
-                            client_reply(c, &reply, 0);
+                            command_reply(c, &reply, 0);
                             free(reply.data);
                         } else if (strcasecmp(cargv[0], "UNWATCH") == 0) {
                             Dbuf reply = {0};
@@ -11985,7 +12299,7 @@ int main(int argc, char **argv) {
                                 watch_clear(c);
                                 dbuf_simple(&reply, "OK");
                             }
-                            client_reply(c, &reply, 0);
+                            command_reply(c, &reply, 0);
                             free(reply.data);
                         } else if (strcasecmp(cargv[0], "RESET") == 0) {
                             /* RESET — put the connection back to a
@@ -11998,8 +12312,11 @@ int main(int argc, char **argv) {
                                which is what makes RESET safe for a
                                pooled connection handed back. The
                                CLIENT SETNAME/SETINFO labels drop too,
-                               as in Redis, and so do client tracking
-                               and the NO-EVICT/NO-TOUCH flags. Redis
+                               as in Redis, and so do client tracking,
+                               the NO-EVICT/NO-TOUCH flags, and the
+                               CLIENT REPLY OFF/SKIP state (replies
+                               come back on, and +RESET itself is
+                               answered even from reply-off). Redis
                                also drops the selected database and
                                the RESP protocol version; cinder has
                                one database and RESP2 only, so there
@@ -12028,9 +12345,11 @@ int main(int argc, char **argv) {
                                 tracking_clear(c);
                                 c->no_evict = 0;
                                 c->no_touch = 0;
+                                c->reply_off = 0;
+                                c->reply_skip_next = 0;
                                 dbuf_simple(&reply, "RESET");
                             }
-                            client_reply(c, &reply, 0);
+                            command_reply(c, &reply, 0);
                             free(reply.data);
                         } else if (strcasecmp(cargv[0], "XREAD") == 0) {
                             /* XREAD needs the client itself for BLOCK
@@ -12071,7 +12390,7 @@ int main(int argc, char **argv) {
                                the flush thread's sync covers its append;
                                client_reply also parks later replies behind
                                it, so per-client order never breaks. */
-                            client_reply(c, &reply, aof_seq);
+                            command_reply(c, &reply, aof_seq);
                             free(reply.data);
                             if (drc == 2) {
                                 /* QUIT behind parked replies: wait for the
@@ -12088,10 +12407,19 @@ int main(int argc, char **argv) {
                        reply first. */
                     flush_invalidations(c->gen);
                     ctx_end(c, cargv, cargc);
+                    c->suppress_current_reply = 0;
                     for (int k = 0; k < cargc; k++) free(cargv[k]);
                     free(cargv);
                     off += consumed;
-                    if (c->dead || shutdown) break;
+                    /* A command that just parked on a blocking
+                       read/pop ends this batch: commands
+                       pipelined behind it wait in inbuf until
+                       the block ends (data, timeout, or CLIENT
+                       UNBLOCK), then run in order — they must
+                       not overtake the blocking reply. */
+                    if (c->dead || shutdown || c->xread_block ||
+                        c->xreadgroup_block || c->mpop_block)
+                        break;
                 }
                 if (off > 0) {
                     memmove(c->inbuf, c->inbuf + off, c->inlen - off);

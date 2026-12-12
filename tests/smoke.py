@@ -1531,8 +1531,6 @@ def main():
             check("CLIENT HELP lists NO-TOUCH",
                   any(line.startswith("NO-TOUCH")
                       for line in c.cmd("CLIENT", "HELP")), True)
-            check("CLIENT REPLY still unknown",
-                  c.cmd("CLIENT", "REPLY", "OFF"), unknown_client)
             check("TRACKINGINFO off", t.cmd("CLIENT", "TRACKINGINFO"),
                   ["flags", ["off"], "redirect", -1, "prefixes", []])
             check("GETREDIR off", t.cmd("CLIENT", "GETREDIR"), -1)
@@ -1785,6 +1783,316 @@ def main():
                         "tr:bcast", "zz:bcast", "nt:k", "nt:new"), 6)
         finally:
             t.close()
+        # CLIENT REPLY / UNBLOCK: the last of the CLIENT family.
+        # REPLY OFF/SKIP answer nothing themselves and suppress
+        # later replies (errors included) while commands still
+        # run; ON answers OK even when turning replies back on;
+        # RESET re-enables replies and answers itself. UNBLOCK
+        # ends another connection's blocking command as its
+        # timeout would, or with -UNBLOCKED under ERROR.
+        check("CLIENT HELP lists REPLY",
+              any(line.startswith("REPLY")
+                  for line in c.cmd("CLIENT", "HELP")), True)
+        check("CLIENT HELP lists UNBLOCK",
+              any(line.startswith("UNBLOCK")
+                  for line in c.cmd("CLIENT", "HELP")), True)
+        check("CLIENT REPLY bogus", c.cmd("CLIENT", "REPLY", "MAYBE"),
+              ("error", "ERR syntax error"))
+        check("CLIENT REPLY no arg", c.cmd("CLIENT", "REPLY"),
+              unknown_client)
+        check("CLIENT REPLY extra arg",
+              c.cmd("CLIENT", "REPLY", "ON", "x"), unknown_client)
+        check("CLIENT UNBLOCK no arg", c.cmd("CLIENT", "UNBLOCK"),
+              unknown_client)
+        check("CLIENT UNBLOCK extra arg",
+              c.cmd("CLIENT", "UNBLOCK", "1", "TIMEOUT", "x"),
+              unknown_client)
+        check("CLIENT UNBLOCK bogus reason",
+              c.cmd("CLIENT", "UNBLOCK", "1", "MAYBE"),
+              ("error", "ERR CLIENT UNBLOCK reason should be "
+                        "TIMEOUT or ERROR"))
+        check("CLIENT UNBLOCK reason before id",
+              c.cmd("CLIENT", "UNBLOCK", "x", "MAYBE"),
+              ("error", "ERR CLIENT UNBLOCK reason should be "
+                        "TIMEOUT or ERROR"))
+        check("CLIENT UNBLOCK not a number",
+              c.cmd("CLIENT", "UNBLOCK", "x"),
+              ("error", "ERR value is not an integer or out of range"))
+        check("CLIENT UNBLOCK unknown id",
+              c.cmd("CLIENT", "UNBLOCK", "999999999"), 0)
+        check("CLIENT UNBLOCK negative id",
+              c.cmd("CLIENT", "UNBLOCK", "-1"), 0)
+        check("CLIENT UNBLOCK self not blocked",
+              c.cmd("CLIENT", "UNBLOCK", str(cid)), 0)
+        r = Client(PORT)
+        try:
+            rid2 = r.cmd("CLIENT", "ID")
+            check("CLIENT REPLY ON when on",
+                  r.cmd("client", "reply", "on"), "OK")
+            # SKIP suppresses exactly the next reply; the command
+            # still runs.
+            send_raw(r, "CLIENT", "REPLY", "SKIP")
+            send_raw(r, "SET", "reply:skip", "1")
+            send_raw(r, "PING")
+            check("REPLY SKIP then SET then PING", r._read_reply(),
+                  "PONG")
+            check("REPLY SKIP SET landed", c.cmd("GET", "reply:skip"),
+                  "1")
+            check("no extra reply after SKIP", no_reply(r), True)
+            # SKIP suppresses an error reply too.
+            check("SET reply:err", c.cmd("SET", "reply:err", "abc"),
+                  "OK")
+            send_raw(r, "CLIENT", "REPLY", "SKIP")
+            send_raw(r, "INCR", "reply:err")
+            send_raw(r, "PING")
+            check("REPLY SKIP suppresses error", r._read_reply(),
+                  "PONG")
+            check("REPLY SKIP error changed nothing",
+                  c.cmd("GET", "reply:err"), "abc")
+            # A pending SKIP suppresses REPLY ON's own OK.
+            send_raw(r, "CLIENT", "REPLY", "SKIP")
+            send_raw(r, "CLIENT", "REPLY", "ON")
+            send_raw(r, "PING")
+            check("REPLY SKIP suppresses ON OK", r._read_reply(),
+                  "PONG")
+            # Chained SKIP: the second SKIP is the skipped
+            # command and skips the PING after it.
+            send_raw(r, "CLIENT", "REPLY", "SKIP")
+            send_raw(r, "CLIENT", "REPLY", "SKIP")
+            send_raw(r, "PING")
+            send_raw(r, "PING")
+            check("REPLY SKIP chained", r._read_reply(), "PONG")
+            check("REPLY SKIP chained one PONG", no_reply(r), True)
+            # The s flag shows in LIST while a SKIP is pending.
+            send_raw(r, "CLIENT", "REPLY", "SKIP")
+            time.sleep(0.2)
+            check("reply skip flag s",
+                  "s" in client_fields(
+                      c.cmd("CLIENT", "LIST", "ID",
+                            str(rid2)))["flags"], True)
+            send_raw(r, "PING")
+            send_raw(r, "PING")
+            check("REPLY SKIP flag PINGs", r._read_reply(), "PONG")
+            # OFF suppresses everything (itself, writes, errors,
+            # reads) until ON, whose OK is answered.
+            send_raw(r, "CLIENT", "REPLY", "OFF")
+            time.sleep(0.2)
+            check("reply off flag r",
+                  "r" in client_fields(
+                      c.cmd("CLIENT", "LIST", "ID",
+                            str(rid2)))["flags"], True)
+            send_raw(r, "SET", "reply:off", "2")
+            send_raw(r, "INCR", "reply:err")
+            send_raw(r, "CLIENT", "REPLY", "BOGUS")
+            send_raw(r, "PING")
+            check("REPLY OFF silence", no_reply(r), True)
+            check("REPLY OFF SET landed", c.cmd("GET", "reply:off"),
+                  "2")
+            send_raw(r, "CLIENT", "REPLY", "ON")
+            send_raw(r, "PING")
+            check("REPLY ON answers OK", r._read_reply(), "OK")
+            check("PING after REPLY ON", r._read_reply(), "PONG")
+            check("reply off flag cleared",
+                  "r" in client_fields(
+                      r.cmd("CLIENT", "INFO"))["flags"], False)
+            # OFF then SKIP: the SKIP is pending for the ON, so
+            # its OK is suppressed and the PING answers.
+            send_raw(r, "CLIENT", "REPLY", "OFF")
+            send_raw(r, "CLIENT", "REPLY", "SKIP")
+            send_raw(r, "CLIENT", "REPLY", "ON")
+            send_raw(r, "PING")
+            check("REPLY OFF SKIP ON", r._read_reply(), "PONG")
+            check("REPLY OFF SKIP ON one reply", no_reply(r), True)
+            # RESET re-enables replies and answers itself, from
+            # OFF and from a pending SKIP alike.
+            send_raw(r, "CLIENT", "REPLY", "OFF")
+            send_raw(r, "RESET")
+            check("RESET from REPLY OFF", r._read_reply(), "RESET")
+            check("PING after RESET from OFF", r.cmd("PING"), "PONG")
+            send_raw(r, "CLIENT", "REPLY", "SKIP")
+            send_raw(r, "RESET")
+            check("RESET from REPLY SKIP", r._read_reply(), "RESET")
+            check("PING after RESET from SKIP", r.cmd("PING"), "PONG")
+            # Inside MULTI, REPLY queues: the EXEC array answers
+            # (OFF is an OK element) and the state applies from
+            # EXEC on.
+            check("MULTI reply off", r.cmd("MULTI"), "OK")
+            check("MULTI REPLY OFF queued",
+                  r.cmd("CLIENT", "REPLY", "OFF"), "QUEUED")
+            check("MULTI SET reply queued",
+                  r.cmd("SET", "reply:multi", "1"), "QUEUED")
+            check("EXEC reply off", r.cmd("EXEC"), ["OK", "OK"])
+            send_raw(r, "PING")
+            send_raw(r, "CLIENT", "REPLY", "ON")
+            send_raw(r, "PING")
+            check("REPLY OFF after EXEC ON", r._read_reply(), "OK")
+            check("PING after EXEC OFF/ON", r._read_reply(), "PONG")
+            # A SKIP queued last suppresses the first command
+            # after EXEC.
+            check("MULTI reply skip", r.cmd("MULTI"), "OK")
+            check("MULTI SET skip queued",
+                  r.cmd("SET", "reply:multi", "2"), "QUEUED")
+            check("MULTI REPLY SKIP queued",
+                  r.cmd("CLIENT", "REPLY", "SKIP"), "QUEUED")
+            check("EXEC reply skip", r.cmd("EXEC"), ["OK", "OK"])
+            send_raw(r, "PING")
+            send_raw(r, "PING")
+            check("REPLY SKIP queued last", r._read_reply(), "PONG")
+            # A queued SKIP is consumed by the next queued
+            # command: SKIP then ON in one transaction leaves
+            # replies on after EXEC.
+            check("MULTI reply skip on", r.cmd("MULTI"), "OK")
+            check("MULTI REPLY SKIP queued 2",
+                  r.cmd("CLIENT", "REPLY", "SKIP"), "QUEUED")
+            check("MULTI REPLY ON queued",
+                  r.cmd("CLIENT", "REPLY", "ON"), "QUEUED")
+            check("EXEC reply skip on", r.cmd("EXEC"), ["OK", "OK"])
+            check("PING after EXEC SKIP ON", r.cmd("PING"), "PONG")
+            # OFF before MULTI with ON queued: QUEUED and the
+            # EXEC array are suppressed, replies resume after.
+            send_raw(r, "CLIENT", "REPLY", "OFF")
+            send_raw(r, "MULTI")
+            send_raw(r, "CLIENT", "REPLY", "ON")
+            send_raw(r, "SET", "reply:multi", "3")
+            send_raw(r, "EXEC")
+            send_raw(r, "PING")
+            check("REPLY OFF MULTI ON EXEC", r._read_reply(), "PONG")
+            check("REPLY OFF MULTI one reply", no_reply(r), True)
+            check("REPLY OFF MULTI SET landed",
+                  c.cmd("GET", "reply:multi"), "3")
+            # QUIT under OFF closes with no +OK.
+            q = Client(PORT)
+            send_raw(q, "CLIENT", "REPLY", "OFF")
+            send_raw(q, "QUIT")
+            expect_closed("QUIT under REPLY OFF closed", q)
+            q.close()
+            # Self-KILL under OFF: the count is suppressed, the
+            # connection still closes.
+            q = Client(PORT)
+            qid = q.cmd("CLIENT", "ID")
+            send_raw(q, "CLIENT", "REPLY", "OFF")
+            send_raw(q, "CLIENT", "KILL", "ID", str(qid),
+                     "SKIPME", "no")
+            expect_closed("self KILL under REPLY OFF closed", q)
+            q.close()
+        finally:
+            r.close()
+        # UNBLOCK: end a parked blocking command from another
+        # connection, as its timeout would or with -UNBLOCKED.
+        b = Client(PORT)
+        try:
+            bid = b.cmd("CLIENT", "ID")
+            send_raw(b, "BLPOP", "reply:empty", "0")
+            check("BLPOP parked for UNBLOCK", no_reply(b), True)
+            check("CLIENT UNBLOCK BLPOP",
+                  c.cmd("CLIENT", "UNBLOCK", str(bid)), 1)
+            check("UNBLOCK BLPOP nil array", b._read_line(), b"*-1")
+            check("PING after UNBLOCK", b.cmd("PING"), "PONG")
+            check("CLIENT UNBLOCK again",
+                  c.cmd("CLIENT", "UNBLOCK", str(bid)), 0)
+            send_raw(b, "BLPOP", "reply:empty", "0")
+            check("BLPOP parked for UNBLOCK ERROR",
+                  no_reply(b), True)
+            check("CLIENT UNBLOCK ERROR",
+                  c.cmd("CLIENT", "UNBLOCK", str(bid), "ERROR"), 1)
+            check("UNBLOCK ERROR reply", b._read_reply(),
+                  ("error", "UNBLOCKED client unblocked via "
+                            "CLIENT UNBLOCK"))
+            # The moves time out with a nil bulk, UNBLOCK too.
+            send_raw(b, "BLMOVE", "reply:src", "reply:dst",
+                     "LEFT", "RIGHT", "0")
+            check("BLMOVE parked for UNBLOCK", no_reply(b), True)
+            check("CLIENT UNBLOCK BLMOVE timeout",
+                  c.cmd("CLIENT", "UNBLOCK", str(bid), "timeout"), 1)
+            check("UNBLOCK BLMOVE nil bulk", b._read_line(), b"$-1")
+            # XREAD / XREADGROUP BLOCK park and unblock the same.
+            check("XADD reply stream",
+                  c.cmd("XADD", "reply:stream", "*", "f", "v")
+                  is not None, True)
+            send_raw(b, "XREAD", "BLOCK", "0", "STREAMS",
+                     "reply:stream", "$")
+            check("XREAD parked for UNBLOCK", no_reply(b), True)
+            check("CLIENT UNBLOCK XREAD",
+                  c.cmd("CLIENT", "UNBLOCK", str(bid)), 1)
+            check("UNBLOCK XREAD nil", b._read_reply(), None)
+            check("XGROUP CREATE reply",
+                  c.cmd("XGROUP", "CREATE", "reply:stream", "g",
+                        "$"), "OK")
+            send_raw(b, "XREADGROUP", "GROUP", "g", "consumer",
+                     "BLOCK", "0", "STREAMS", "reply:stream", ">")
+            check("XREADGROUP parked for UNBLOCK",
+                  no_reply(b), True)
+            check("CLIENT UNBLOCK XREADGROUP ERROR",
+                  c.cmd("CLIENT", "UNBLOCK", str(bid), "ERROR"), 1)
+            check("UNBLOCK XREADGROUP error reply",
+                  b._read_reply(),
+                  ("error", "UNBLOCKED client unblocked via "
+                            "CLIENT UNBLOCK"))
+            # Commands pipelined behind a blocking command wait
+            # for it, then run in order after the UNBLOCK.
+            send_raw(b, "BLPOP", "reply:empty", "0")
+            send_raw(b, "PING")
+            check("pipelined PING waits behind BLPOP",
+                  no_reply(b), True)
+            check("CLIENT UNBLOCK pipelined",
+                  c.cmd("CLIENT", "UNBLOCK", str(bid)), 1)
+            check("UNBLOCK pipelined nil first", b._read_reply(),
+                  None)
+            check("pipelined PING after UNBLOCK",
+                  b._read_reply(), "PONG")
+            # A blocking reply started under OFF/SKIP is the
+            # suppressed one, whenever UNBLOCK lands it.
+            send_raw(b, "CLIENT", "REPLY", "OFF")
+            send_raw(b, "BLPOP", "reply:empty", "0")
+            check("BLPOP parked under REPLY OFF",
+                  no_reply(b), True)
+            check("CLIENT UNBLOCK under OFF",
+                  c.cmd("CLIENT", "UNBLOCK", str(bid)), 1)
+            send_raw(b, "CLIENT", "REPLY", "ON")
+            send_raw(b, "PING")
+            check("UNBLOCK reply suppressed under OFF",
+                  b._read_reply(), "OK")
+            check("PING after UNBLOCK OFF/ON", b._read_reply(),
+                  "PONG")
+            send_raw(b, "CLIENT", "REPLY", "SKIP")
+            send_raw(b, "BLPOP", "reply:empty", "0")
+            check("BLPOP parked under REPLY SKIP",
+                  no_reply(b), True)
+            check("CLIENT UNBLOCK under SKIP",
+                  c.cmd("CLIENT", "UNBLOCK", str(bid), "ERROR"), 1)
+            send_raw(b, "PING")
+            check("UNBLOCK error suppressed under SKIP",
+                  b._read_reply(), "PONG")
+            # UNBLOCK queued in MULTI runs at EXEC.
+            send_raw(b, "BLPOP", "reply:empty", "0")
+            check("BLPOP parked for MULTI UNBLOCK",
+                  no_reply(b), True)
+            check("MULTI unblock", c.cmd("MULTI"), "OK")
+            check("MULTI UNBLOCK queued",
+                  c.cmd("CLIENT", "UNBLOCK", str(bid)), "QUEUED")
+            check("EXEC unblock", c.cmd("EXEC"), [1])
+            check("UNBLOCK MULTI nil", b._read_reply(), None)
+            # CLIENT is exempt from PAUSE, so UNBLOCK lands
+            # during one; the target's reply is delivered.
+            send_raw(b, "BLPOP", "reply:empty", "0")
+            check("BLPOP parked for PAUSE UNBLOCK",
+                  no_reply(b), True)
+            check("CLIENT PAUSE for UNBLOCK",
+                  c.cmd("CLIENT", "PAUSE", "10000"), "OK")
+            try:
+                check("CLIENT UNBLOCK during PAUSE",
+                      c.cmd("CLIENT", "UNBLOCK", str(bid)), 1)
+                check("UNBLOCK during PAUSE nil", b._read_reply(),
+                      None)
+            finally:
+                c.cmd("CLIENT", "UNPAUSE")
+            check("PING after PAUSE UNBLOCK", b.cmd("PING"), "PONG")
+            check("DEL reply keys",
+                  c.cmd("DEL", "reply:skip", "reply:err",
+                        "reply:off", "reply:multi",
+                        "reply:stream"), 5)
+        finally:
+            b.close()
         # Inside MULTI, CLIENT queues and runs at EXEC: the SETNAME
         # lands only when the transaction runs.
         check("MULTI client", c.cmd("MULTI"), "OK")
@@ -8244,7 +8552,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.136.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.137.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
