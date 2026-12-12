@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.140.0"
+#define CINDER_VERSION "0.141.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -1833,6 +1833,95 @@ static void slowlog_record(char **argv, int argc, long long duration_us) {
     slowlog_trim();
 }
 
+/* ---------- LATENCY ----------
+
+ * The latency monitor, as in Redis: when latency-monitor-threshold
+ * (milliseconds, a CONFIG parameter, default 0 = disabled, as in
+ * Redis) is positive, a command whose execution takes at least
+ * that long adds a sample to the "command" event. Each event
+ * keeps the newest 160 samples (Redis's LATENCY_TS_LEN) as
+ * [unix timestamp, latency in whole milliseconds], plus the
+ * highest latency seen since the last reset. Timing wraps
+ * dispatch, exactly like SLOWLOG, so a sample is execution only:
+ * no network or reply time, a queued command timed at EXEC, and
+ * the per-client family, transaction control, and the blocking
+ * commands (handled outside dispatch, their wait is not
+ * execution) are not sampled; neither is LATENCY itself (like
+ * SLOWLOG excluding itself, so RESET followed by LATEST reads
+ * empty) or an AOF replay. A command applied from the
+ * replication link is sampled on the replica.
+ *
+ * "command" is the only event cinder measures: there is no fork
+ * to time (BGSAVE serializes on the loop and writes from a
+ * worker), and the AOF fsync runs on the flush thread, so
+ * Redis's fork / aof-fsync events have no counterpart here and
+ * are never invented -- HISTORY of an unknown event is an empty
+ * array and GRAPH of one is an error, as in Redis. LATENCY
+ * HISTOGRAM is likewise an honest error for now: no per-command
+ * histogram buckets are kept yet. Per-node admin state like
+ * SLOWLOG: never AOF-logged or replicated, not persisted across
+ * a restart, NOAUTH-gated by the caller, queued inside MULTI. */
+#define LATENCY_SAMPLES 160
+
+typedef struct {
+    long long timestamp;   /* unix seconds, when it finished */
+    long long latency_ms;
+} LatencySample;
+
+typedef struct {
+    const char *name;
+    LatencySample samples[LATENCY_SAMPLES]; /* ring, next is oldest
+                                               once full */
+    size_t len;
+    size_t next;           /* ring slot the next sample takes */
+    long long max_ms;      /* highest since the last reset */
+    int seen;              /* a sample was ever recorded; RESET
+                              counts seen events, as Redis counts
+                              the events its dict still holds */
+} LatencyEvent;
+
+static LatencyEvent g_latency_events[] = {
+    {"command", {{0, 0}}, 0, 0, 0, 0},
+};
+static long long g_latency_threshold_ms; /* 0 = disabled */
+
+static LatencyEvent *latency_find_event(const char *name) {
+    for (size_t i = 0;
+         i < sizeof(g_latency_events) / sizeof(g_latency_events[0]);
+         i++)
+        if (strcasecmp(name, g_latency_events[i].name) == 0)
+            return &g_latency_events[i];
+    return NULL;
+}
+
+static void latency_record_command(long long duration_us) {
+    if (g_latency_threshold_ms <= 0) return;
+    long long ms = duration_us / 1000;
+    if (ms < g_latency_threshold_ms) return;
+    LatencyEvent *e = &g_latency_events[0]; /* "command" */
+    e->samples[e->next].timestamp = now_ms() / 1000;
+    e->samples[e->next].latency_ms = ms;
+    e->next = (e->next + 1) % LATENCY_SAMPLES;
+    if (e->len < LATENCY_SAMPLES) e->len++;
+    if (ms > e->max_ms) e->max_ms = ms;
+    e->seen = 1;
+}
+
+static void latency_reset_event(LatencyEvent *e) {
+    memset(e->samples, 0, sizeof(e->samples));
+    e->len = 0;
+    e->next = 0;
+    e->max_ms = 0;
+    /* seen stays: the event exists for the life of the process */
+}
+
+/* The i-th sample, oldest first (i < e->len). */
+static const LatencySample *latency_sample_at(const LatencyEvent *e,
+                                              size_t i) {
+    size_t start = e->len < LATENCY_SAMPLES ? 0 : e->next;
+    return &e->samples[(start + i) % LATENCY_SAMPLES];
+}
+
 /* ---------- CONFIG ----------
  * The parameters cinder actually has, under their Redis names where
  * the meaning is the same (port, dir, databases, appendonly,
@@ -1854,6 +1943,7 @@ static const char *const g_config_params[] = {
     "port", "dir", "databases", "appendonly", "appendfsync",
     "requirepass", "masterauth", "max-entries", "repl-backlog-size",
     "threads", "slowlog-log-slower-than", "slowlog-max-len",
+    "latency-monitor-threshold",
 };
 
 /* Case-insensitive glob with '*' and '?', for CONFIG GET patterns
@@ -1910,6 +2000,8 @@ static void config_value(const char *name, char *buf, size_t cap) {
         snprintf(buf, cap, "%lld", g_slowlog_threshold_us);
     else if (strcasecmp(name, "slowlog-max-len") == 0)
         snprintf(buf, cap, "%lld", g_slowlog_max_len);
+    else if (strcasecmp(name, "latency-monitor-threshold") == 0)
+        snprintf(buf, cap, "%lld", g_latency_threshold_ms);
     else if (cap)
         buf[0] = '\0';
 }
@@ -1965,6 +2057,18 @@ static int config_validate_set(const char *name, const char *value,
                      "Invalid argument '%s' for CONFIG SET "
                      "'slowlog-max-len': want a non-negative integer "
                      "(0 = record nothing)", value);
+            return dbuf_error(reply, msg), 0;
+        }
+        return 1;
+    }
+    if (strcasecmp(name, "latency-monitor-threshold") == 0) {
+        long long n;
+        if (!parse_ll(value, &n) || n < 0) {
+            snprintf(msg, sizeof(msg),
+                     "Invalid argument '%s' for CONFIG SET "
+                     "'latency-monitor-threshold': want a "
+                     "non-negative integer number of milliseconds "
+                     "(0 = disabled)", value);
             return dbuf_error(reply, msg), 0;
         }
         return 1;
@@ -2032,6 +2136,10 @@ static int config_apply_set(const char *name, const char *value) {
     if (strcasecmp(name, "slowlog-max-len") == 0) {
         parse_ll(value, &g_slowlog_max_len); /* validated already */
         slowlog_trim(); /* a lowered limit drops the oldest now */
+        return 0;
+    }
+    if (strcasecmp(name, "latency-monitor-threshold") == 0) {
+        parse_ll(value, &g_latency_threshold_ms); /* validated */
         return 0;
     }
     return -1; /* unreachable after validation */
@@ -3158,9 +3266,10 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    name/value pairs. Only parameters cinder has are listed.",
                 "SET <parameter> <value> [<parameter> <value> ...]",
                 "    Set parameters at runtime: appendfsync, requirepass,",
-                "    masterauth, max-entries, slowlog-log-slower-than",
-                "    and slowlog-max-len. port, dir, databases,"
-                "    appendonly, repl-backlog-size and threads are fixed at",
+                "    masterauth, max-entries, slowlog-log-slower-than,",
+                "    slowlog-max-len and latency-monitor-threshold. port,",
+                "    dir, databases, appendonly, repl-backlog-size and",
+                "    threads are fixed at",
                 "    startup and answer an error naming the startup flag.",
                 "    Every pair is validated before any is applied.",
                 "RESETSTAT",
@@ -3290,6 +3399,204 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
         if (argc < 2)
             return dbuf_error(reply, "wrong number of arguments for 'slowlog' command"), 0;
         return dbuf_error(reply, "Unknown subcommand or wrong number of arguments for 'slowlog'. Try SLOWLOG HELP."), 0;
+    }
+    if (strcasecmp(cmd, "LATENCY") == 0) {
+        /* LATENCY LATEST / HISTORY event / GRAPH event / DOCTOR /
+           RESET [event ...] / HELP, as in Redis, over the events
+           in g_latency_events (see the LATENCY section above
+           dispatch_inner): "command" is the only event cinder
+           measures. HISTOGRAM is an honest error: no per-command
+           histogram buckets are kept yet. */
+        if (argc == 2 && strcasecmp(argv[1], "HELP") == 0) {
+            static const char *help[] = {
+                "LATENCY <subcommand> [<arg> ...]. Subcommands are:",
+                "LATEST",
+                "    Return the latest sample of every event with",
+                "    samples: event, timestamp, latest latency and",
+                "    highest latency, in milliseconds.",
+                "HISTORY <event>",
+                "    Return the event's samples, oldest first, as",
+                "    timestamp / latency pairs. An unknown event",
+                "    returns an empty array.",
+                "GRAPH <event>",
+                "    Return an ASCII graph of the event's samples.",
+                "DOCTOR",
+                "    Return a short human-readable report.",
+                "RESET [<event> ...]",
+                "    Drop the samples of the named events (all of",
+                "    them with no argument) and return how many",
+                "    events were reset.",
+                "HISTOGRAM [<command> ...]",
+                "    Not supported: cinder keeps no per-command",
+                "    latency histograms yet.",
+                "HELP",
+                "    Return this help.",
+                "Samples are recorded while the CONFIG parameter",
+                "latency-monitor-threshold is positive; the only",
+                "event cinder measures is \"command\".",
+            };
+            dbuf_array_header(reply, (long long)(sizeof(help) / sizeof(help[0])));
+            for (size_t i = 0; i < sizeof(help) / sizeof(help[0]); i++)
+                dbuf_bulk(reply, help[i], strlen(help[i]));
+            return 0;
+        }
+        if (argc == 2 && strcasecmp(argv[1], "LATEST") == 0) {
+            long long events = 0;
+            for (size_t i = 0;
+                 i < sizeof(g_latency_events) /
+                         sizeof(g_latency_events[0]);
+                 i++)
+                if (g_latency_events[i].len > 0) events++;
+            dbuf_array_header(reply, events);
+            for (size_t i = 0;
+                 i < sizeof(g_latency_events) /
+                         sizeof(g_latency_events[0]);
+                 i++) {
+                LatencyEvent *e = &g_latency_events[i];
+                if (e->len == 0) continue;
+                const LatencySample *latest =
+                    latency_sample_at(e, e->len - 1);
+                dbuf_array_header(reply, 4);
+                dbuf_bulk(reply, e->name, strlen(e->name));
+                dbuf_int(reply, latest->timestamp);
+                dbuf_int(reply, latest->latency_ms);
+                dbuf_int(reply, e->max_ms);
+            }
+            return 0;
+        }
+        if (argc == 3 && strcasecmp(argv[1], "HISTORY") == 0) {
+            LatencyEvent *e = latency_find_event(argv[2]);
+            if (!e) return dbuf_array_header(reply, 0), 0;
+            dbuf_array_header(reply, (long long)e->len);
+            for (size_t i = 0; i < e->len; i++) {
+                const LatencySample *sample = latency_sample_at(e, i);
+                dbuf_array_header(reply, 2);
+                dbuf_int(reply, sample->timestamp);
+                dbuf_int(reply, sample->latency_ms);
+            }
+            return 0;
+        }
+        if (argc == 3 && strcasecmp(argv[1], "GRAPH") == 0) {
+            LatencyEvent *e = latency_find_event(argv[2]);
+            if (!e || e->len == 0) {
+                /* Name the event only when it is short printable
+                   text, so a crafted name cannot break the error
+                   reply's framing. */
+                char msg[160];
+                size_t n = strlen(argv[2]);
+                int printable = n > 0 && n < 64;
+                for (size_t i = 0; printable && i < n; i++)
+                    if ((unsigned char)argv[2][i] < 33 ||
+                        (unsigned char)argv[2][i] > 126)
+                        printable = 0;
+                if (printable)
+                    snprintf(msg, sizeof(msg),
+                             "No latency samples available for "
+                             "event '%s'", argv[2]);
+                else
+                    snprintf(msg, sizeof(msg),
+                             "No latency samples available for "
+                             "that event");
+                return dbuf_error(reply, msg), 0;
+            }
+            long long high = 0, low = -1;
+            for (size_t i = 0; i < e->len; i++) {
+                long long ms = latency_sample_at(e, i)->latency_ms;
+                if (ms > high) high = ms;
+                if (low < 0 || ms < low) low = ms;
+            }
+            Dbuf text = {0};
+            dbuf_putf(&text,
+                      "%s - high %lld ms, low %lld ms (all time "
+                      "high %lld ms)\n\n",
+                      e->name, high, low, e->max_ms);
+            for (size_t i = 0; i < e->len; i++) {
+                long long ms = latency_sample_at(e, i)->latency_ms;
+                /* One bar per sample, oldest first, scaled so
+                   the highest sample is 60 columns. */
+                long long cols = high > 0 ? ms * 60 / high : 0;
+                if (cols < 1) cols = 1;
+                dbuf_putf(&text, "%6lld ms | ", ms);
+                for (long long j = 0; j < cols; j++)
+                    dbuf_put(&text, "#", 1);
+                dbuf_put(&text, "\n", 1);
+            }
+            dbuf_bulk(reply, text.data ? text.data : "", text.len);
+            free(text.data);
+            return 0;
+        }
+        if (argc == 2 && strcasecmp(argv[1], "DOCTOR") == 0) {
+            Dbuf text = {0};
+            long long events = 0;
+            for (size_t i = 0;
+                 i < sizeof(g_latency_events) /
+                         sizeof(g_latency_events[0]);
+                 i++)
+                if (g_latency_events[i].len > 0) events++;
+            if (events == 0) {
+                if (g_latency_threshold_ms <= 0)
+                    dbuf_putf(&text,
+                              "Latency monitoring is disabled "
+                              "(latency-monitor-threshold is 0). "
+                              "Set it with CONFIG SET "
+                              "latency-monitor-threshold <ms> to "
+                              "record command samples at or above "
+                              "that many milliseconds.\n");
+                else
+                    dbuf_putf(&text,
+                              "No latency events at or above %lld "
+                              "ms have been observed since the "
+                              "last reset.\n",
+                              g_latency_threshold_ms);
+            } else {
+                for (size_t i = 0;
+                     i < sizeof(g_latency_events) /
+                             sizeof(g_latency_events[0]);
+                     i++) {
+                    LatencyEvent *e = &g_latency_events[i];
+                    if (e->len == 0) continue;
+                    const LatencySample *latest =
+                        latency_sample_at(e, e->len - 1);
+                    dbuf_putf(&text,
+                              "Event '%s': %zu sample(s), latest "
+                              "%lld ms, highest %lld ms. Check "
+                              "SLOWLOG GET for the commands behind "
+                              "the spikes.\n",
+                              e->name, e->len, latest->latency_ms,
+                              e->max_ms);
+                }
+            }
+            dbuf_bulk(reply, text.data ? text.data : "", text.len);
+            free(text.data);
+            return 0;
+        }
+        if (argc >= 2 && strcasecmp(argv[1], "RESET") == 0) {
+            long long reset = 0;
+            if (argc == 2) {
+                for (size_t i = 0;
+                     i < sizeof(g_latency_events) /
+                             sizeof(g_latency_events[0]);
+                     i++) {
+                    if (!g_latency_events[i].seen) continue;
+                    latency_reset_event(&g_latency_events[i]);
+                    reset++;
+                }
+            } else {
+                for (int i = 2; i < argc; i++) {
+                    LatencyEvent *e = latency_find_event(argv[i]);
+                    if (!e || !e->seen) continue;
+                    latency_reset_event(e);
+                    reset++;
+                }
+            }
+            dbuf_int(reply, reset);
+            return 0;
+        }
+        if (argc >= 2 && strcasecmp(argv[1], "HISTOGRAM") == 0)
+            return dbuf_error(reply, "LATENCY HISTOGRAM is not supported: cinder keeps no per-command latency histograms yet"), 0;
+        if (argc < 2)
+            return dbuf_error(reply, "wrong number of arguments for 'latency' command"), 0;
+        return dbuf_error(reply, "Unknown subcommand or wrong number of arguments for 'latency'. Try LATENCY HELP."), 0;
     }
     if (strcasecmp(cmd, "EXPIRE") == 0 || strcasecmp(cmd, "PEXPIRE") == 0 ||
         strcasecmp(cmd, "EXPIREAT") == 0 || strcasecmp(cmd, "PEXPIREAT") == 0) {
@@ -8932,7 +9239,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             "KEYS", "SCAN", "FLUSHALL", "FLUSHDB", "RANDOMKEY", "SORT", "SORT_RO", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
             "LASTSAVE",
             "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH", "SELECT", "RESET",
-            "AUTH", "HELLO", "CLIENT", "CONFIG", "SLOWLOG",
+            "AUTH", "HELLO", "CLIENT", "CONFIG", "SLOWLOG", "LATENCY",
             "SYNC", "PSYNC", "REPLICAOF"};
         dbuf_array_header(reply, (long long)(sizeof(names) / sizeof(names[0])));
         for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
@@ -9012,13 +9319,18 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
 
 
 /* Time one command's execution and record it in the slow log
-   when it crosses the threshold (see the SLOWLOG section above
-   dispatch_inner). SLOWLOG itself, an AOF replay, and a disabled
-   log skip the clock entirely. */
+   and/or as a latency sample when it crosses the respective
+   threshold (see the SLOWLOG and LATENCY sections above
+   dispatch_inner). SLOWLOG itself is never slow-logged and
+   LATENCY itself is never sampled, an AOF replay is neither,
+   and when both are disabled the clock is skipped entirely. */
 static int dispatch(char **argv, int argc, Dbuf *reply) {
-    if (g_replaying || g_slowlog_threshold_us < 0 ||
-        g_slowlog_max_len == 0 ||
-        strcasecmp(argv[0], "SLOWLOG") == 0)
+    int want_slowlog = g_slowlog_threshold_us >= 0 &&
+                       g_slowlog_max_len > 0 &&
+                       strcasecmp(argv[0], "SLOWLOG") != 0;
+    int want_latency = g_latency_threshold_ms > 0 &&
+                       strcasecmp(argv[0], "LATENCY") != 0;
+    if (g_replaying || (!want_slowlog && !want_latency))
         return dispatch_inner(argv, argc, reply);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -9026,7 +9338,8 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
     clock_gettime(CLOCK_MONOTONIC, &t1);
     long long us = (long long)(t1.tv_sec - t0.tv_sec) * 1000000 +
                    (t1.tv_nsec - t0.tv_nsec) / 1000;
-    slowlog_record(argv, argc, us);
+    if (want_slowlog) slowlog_record(argv, argc, us);
+    if (want_latency) latency_record_command(us);
     return rc;
 }
 
@@ -9581,7 +9894,8 @@ static int client_pause_active(void) {
    before it can queue, so it answers QUEUED only after the pause.
    SORT and GEORADIUS/BYMEMBER read unless they STORE; GETEX reads
    unless it sets a TTL; CONFIG reads only for GET/HELP, a SET waits;
-   SLOWLOG reads for GET/LEN/HELP, a RESET waits. */
+   SLOWLOG reads for GET/LEN/HELP, a RESET waits; LATENCY reads
+   for LATEST/HISTORY/GRAPH/DOCTOR/HELP, a RESET waits. */
 static int command_runs_during_write_pause(char **argv, int argc) {
     static const char *readonly[] = {
         "PING", "ECHO", "QUIT", "SHUTDOWN", "GET", "MGET", "STRLEN",
@@ -9619,6 +9933,12 @@ static int command_runs_during_write_pause(char **argv, int argc) {
     if (strcasecmp(cmd, "SLOWLOG") == 0)
         return argc >= 2 && (strcasecmp(argv[1], "GET") == 0 ||
                              strcasecmp(argv[1], "LEN") == 0 ||
+                             strcasecmp(argv[1], "HELP") == 0);
+    if (strcasecmp(cmd, "LATENCY") == 0)
+        return argc >= 2 && (strcasecmp(argv[1], "LATEST") == 0 ||
+                             strcasecmp(argv[1], "HISTORY") == 0 ||
+                             strcasecmp(argv[1], "GRAPH") == 0 ||
+                             strcasecmp(argv[1], "DOCTOR") == 0 ||
                              strcasecmp(argv[1], "HELP") == 0);
     if (strcasecmp(cmd, "GETEX") == 0) {
         for (int i = 2; i < argc; i++)
@@ -9668,7 +9988,7 @@ static int command_records_tracking(Client *c, char **argv, int argc) {
         "PING", "ECHO", "QUIT", "SHUTDOWN", "KEYS", "SCAN",
         "RANDOMKEY", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
         "LASTSAVE", "MULTI", "DISCARD", "WATCH", "UNWATCH",
-        "SELECT", "RESET", "AUTH", "HELLO", "CLIENT", "CONFIG", "SLOWLOG", "SYNC",
+        "SELECT", "RESET", "AUTH", "HELLO", "CLIENT", "CONFIG", "SLOWLOG", "LATENCY", "SYNC",
         "PSYNC", "REPLICAOF", "EXEC",
     };
     for (size_t i = 0; i < sizeof(not_data) / sizeof(not_data[0]); i++)

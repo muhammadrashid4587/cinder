@@ -582,7 +582,8 @@ def main():
         all_config = config_get("*")
         check("CONFIG GET * params", sorted(all_config),
               ["appendfsync", "appendonly", "databases", "dir",
-               "masterauth", "max-entries", "port", "repl-backlog-size",
+               "latency-monitor-threshold", "masterauth",
+               "max-entries", "port", "repl-backlog-size",
                "requirepass", "slowlog-log-slower-than",
                "slowlog-max-len", "threads"])
         check("CONFIG GET * defaults",
@@ -590,8 +591,10 @@ def main():
                all_config["requirepass"], all_config["masterauth"],
                all_config["repl-backlog-size"], all_config["threads"],
                all_config["slowlog-log-slower-than"],
-               all_config["slowlog-max-len"]),
-              ("always", "0", "", "", "1048576", "1", "10000", "128"))
+               all_config["slowlog-max-len"],
+               all_config["latency-monitor-threshold"]),
+              ("always", "0", "", "", "1048576", "1", "10000", "128",
+               "0"))
         check("CONFIG SET appendfsync everysec",
               c.cmd("CONFIG", "SET", "appendfsync", "everysec"), "OK")
         check("CONFIG GET appendfsync everysec",
@@ -835,6 +838,129 @@ def main():
         check("SLOWLOG RESET held by WRITE pause",
               c.cmd("SLOWLOG", "RESET"), "OK")
         check("SLOWLOG RESET waited out pause",
+              time.time() - pause_start >= 0.35, True)
+
+        # LATENCY: disabled by default (threshold 0, as in Redis);
+        # at 1 ms a BITCOUNT over a 2 MB string is sampled as the
+        # "command" event, the only event cinder measures. Every
+        # setting touched here is restored before moving on.
+        check("LATENCY LATEST empty", c.cmd("LATENCY", "LATEST"), [])
+        check("LATENCY DOCTOR disabled",
+              "disabled" in c.cmd("LATENCY", "DOCTOR"), True)
+        check("LATENCY HISTORY command empty",
+              c.cmd("LATENCY", "HISTORY", "command"), [])
+        check("LATENCY HISTORY unknown empty",
+              c.cmd("LATENCY", "HISTORY", "fork"), [])
+        check("LATENCY GRAPH no samples",
+              c.cmd("LATENCY", "GRAPH", "command")[0], "error")
+        check("LATENCY GRAPH unknown event",
+              c.cmd("LATENCY", "GRAPH", "fork"),
+              ("error", "ERR No latency samples available for "
+                        "event 'fork'"))
+        check("LATENCY RESET nothing seen",
+              c.cmd("LATENCY", "RESET"), 0)
+        check("LATENCY RESET unknown",
+              c.cmd("LATENCY", "RESET", "fork"), 0)
+        check("CONFIG SET latency threshold junk",
+              c.cmd("CONFIG", "SET", "latency-monitor-threshold",
+                    "soon")[0], "error")
+        check("CONFIG SET latency threshold negative",
+              c.cmd("CONFIG", "SET", "latency-monitor-threshold",
+                    "-1")[0], "error")
+        check("CONFIG SET latency threshold 1",
+              c.cmd("CONFIG", "SET", "latency-monitor-threshold",
+                    "1"), "OK")
+        check("CONFIG GET latency threshold",
+              config_get("latency-monitor-threshold"),
+              {"latency-monitor-threshold": "1"})
+        check("LATENCY DOCTOR no events yet",
+              "No latency events" in c.cmd("LATENCY", "DOCTOR"), True)
+        check("SETRANGE latkey",
+              c.cmd("SETRANGE", "latkey", "2000000", "x"), 2000001)
+        latest = []
+        for _ in range(50):
+            c.cmd("BITCOUNT", "latkey")
+            latest = c.cmd("LATENCY", "LATEST")
+            if latest:
+                break
+        check("LATENCY LATEST one event", len(latest), 1)
+        check("LATENCY LATEST event name", latest[0][0], "command")
+        check("LATENCY LATEST timestamp ~",
+              abs(latest[0][1] - time.time()) < 60, True)
+        check("LATENCY LATEST latency >= threshold",
+              latest[0][2] >= 1, True)
+        check("LATENCY LATEST max >= latest",
+              latest[0][3] >= latest[0][2], True)
+        history = c.cmd("LATENCY", "HISTORY", "command")
+        check("LATENCY HISTORY non-empty", len(history) >= 1, True)
+        check("LATENCY HISTORY samples",
+              all(abs(ts - time.time()) < 60 and ms >= 1
+                  for ts, ms in history), True)
+        check("LATENCY HISTORY case-insensitive",
+              c.cmd("LATENCY", "HISTORY", "COMMAND"), history)
+        graph = c.cmd("LATENCY", "GRAPH", "command")
+        check("LATENCY GRAPH header",
+              graph.startswith("command - high "), True)
+        check("LATENCY GRAPH bars", "#" in graph, True)
+        check("LATENCY DOCTOR reports event",
+              "command" in c.cmd("LATENCY", "DOCTOR") and
+              "highest" in c.cmd("LATENCY", "DOCTOR"), True)
+        check("LATENCY HISTOGRAM unsupported",
+              c.cmd("LATENCY", "HISTOGRAM")[0], "error")
+        check("LATENCY HISTOGRAM command unsupported",
+              c.cmd("LATENCY", "HISTOGRAM", "ping")[0], "error")
+        check("LATENCY RESET command",
+              c.cmd("LATENCY", "RESET", "command"), 1)
+        check("LATENCY LATEST after RESET",
+              c.cmd("LATENCY", "LATEST"), [])
+        check("LATENCY HISTORY after RESET",
+              c.cmd("LATENCY", "HISTORY", "command"), [])
+        # The event is still known, so resetting it again counts.
+        check("LATENCY RESET seen event again",
+              c.cmd("LATENCY", "RESET"), 1)
+        check("LATENCY RESET unknown after samples",
+              c.cmd("LATENCY", "RESET", "fork"), 0)
+        # Back to disabled: the same heavy command records nothing.
+        check("CONFIG SET latency threshold 0",
+              c.cmd("CONFIG", "SET", "latency-monitor-threshold",
+                    "0"), "OK")
+        c.cmd("BITCOUNT", "latkey")
+        check("LATENCY LATEST disabled records nothing",
+              c.cmd("LATENCY", "LATEST"), [])
+        check("DEL latkey", c.cmd("DEL", "latkey"), 1)
+        check("SLOWLOG RESET after LATENCY",
+              c.cmd("SLOWLOG", "RESET"), "OK")
+        check("LATENCY no args", c.cmd("LATENCY"),
+              ("error", "ERR wrong number of arguments for "
+                        "'latency' command"))
+        check("LATENCY bad subcommand", c.cmd("LATENCY", "BOGUS"),
+              ("error", "ERR Unknown subcommand or wrong number of "
+                        "arguments for 'latency'. Try LATENCY HELP."))
+        check("LATENCY LATEST extra arg",
+              c.cmd("LATENCY", "LATEST", "1")[0], "error")
+        check("LATENCY HISTORY no event",
+              c.cmd("LATENCY", "HISTORY")[0], "error")
+        check("LATENCY HELP",
+              c.cmd("LATENCY", "HELP")[0].startswith(
+                  "LATENCY <subcommand>"), True)
+        check("COMMAND lists LATENCY", "LATENCY" in c.cmd("COMMAND"),
+              True)
+        # LATENCY queues inside MULTI and runs at EXEC.
+        check("MULTI for LATENCY", c.cmd("MULTI"), "OK")
+        check("LATENCY LATEST queued",
+              c.cmd("LATENCY", "LATEST"), "QUEUED")
+        check("EXEC LATENCY element", c.cmd("EXEC"), [[]])
+        # During a WRITE pause LATEST answers, RESET waits.
+        check("CLIENT PAUSE write for LATENCY",
+              c.cmd("CLIENT", "PAUSE", "400", "WRITE"), "OK")
+        pause_start = time.time()
+        check("LATENCY LATEST during WRITE pause",
+              c.cmd("LATENCY", "LATEST"), [])
+        check("LATENCY LATEST not held by WRITE pause",
+              time.time() - pause_start < 0.3, True)
+        check("LATENCY RESET held by WRITE pause",
+              c.cmd("LATENCY", "RESET"), 1)
+        check("LATENCY RESET waited out pause",
               time.time() - pause_start >= 0.35, True)
         check("KEYS *", sorted(c.cmd("KEYS", "*")), ["counter", "name", "temp"])
         check("KEYS c*", c.cmd("KEYS", "c*"), ["counter"])
@@ -8945,7 +9071,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.140.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.141.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

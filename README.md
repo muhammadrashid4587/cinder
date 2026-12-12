@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.140.0.
+Version 0.141.0.
 
 ## Why
 
@@ -93,14 +93,21 @@ OK
 | `MEMORY USAGE key [SAMPLES count]` | Bytes the key's allocations own, as in Redis: the entry and key string, the container struct and its capacity arrays (spare capacity included), the index dicts a set/hash/zset carries, skip-list nodes at their real allocated height, and a stream's entries, groups, consumers, and pending list — an exact walk of the real structures, not a sampled estimate, so `SAMPLES` is accepted and validated for client compatibility but every count (including `0`, all) answers the same number; `nil` when the key is missing. Allocator rounding/fragmentation, the shared keyspace bucket array, and tombstones are not counted: libc `malloc` tracks no per-allocation overhead to report, and the shared structures belong to no one key. A read like `OBJECT`: never AOF-logged or replicated, it stamps no access (asking does not reset `OBJECT IDLETIME` or make a cold key look hot to the LRU), invalidates no `WATCH`, queues inside `MULTI`, and answers during a `CLIENT PAUSE ... WRITE` |
 | `MEMORY STATS`, `MEMORY DOCTOR`, `MEMORY MALLOC-STATS`, `MEMORY PURGE` | Not supported, and answered with an error rather than an invented report: cinder keeps no allocator statistics and has no allocator to purge |
 | `MEMORY HELP` | The subcommands above, as a list of lines |
-| `CONFIG GET pattern [pattern ...]` | The server parameters cinder actually has, as name/value pairs matching the glob pattern(s) (`*`/`?`, case-insensitive, each parameter once however patterns overlap; an unmatched pattern contributes nothing): `port`, `dir`, `databases` (always `1`), `appendonly` (always `yes`), `appendfsync`, `requirepass`, `masterauth`, `max-entries` (cinder's key-count limit, not Redis's byte-denominated `maxmemory`, which is not listed), `repl-backlog-size`, `threads`, `slowlog-log-slower-than`, `slowlog-max-len`. A parameter cinder does not implement is absent, never reported with an invented value |
-| `CONFIG SET param value [param value ...]` | Set parameters at runtime, every pair validated before any is applied (one bad pair changes nothing): `appendfsync` (`always`/`everysec`; `no` is refused), `requirepass` and `masterauth` (empty clears; a new `requirepass` gates new connections and `RESET` at once, already-authenticated connections stay authenticated), `max-entries` (non-negative, `0` = unlimited; a lowered limit evicts from the next write on), and `slowlog-log-slower-than` / `slowlog-max-len` (see `SLOWLOG` below; a lowered `slowlog-max-len` drops the oldest entries at once). `port`, `dir`, `databases`, `appendonly`, `repl-backlog-size` and `threads` are fixed at startup and answer an error naming the startup flag; an unknown parameter is Redis's `Unknown option...` error. Per-node admin state: never AOF-logged or replicated, does not persist across a restart, queues inside `MULTI`, `CONFIG GET` answers during a `CLIENT PAUSE ... WRITE` while `CONFIG SET` waits |
+| `CONFIG GET pattern [pattern ...]` | The server parameters cinder actually has, as name/value pairs matching the glob pattern(s) (`*`/`?`, case-insensitive, each parameter once however patterns overlap; an unmatched pattern contributes nothing): `port`, `dir`, `databases` (always `1`), `appendonly` (always `yes`), `appendfsync`, `requirepass`, `masterauth`, `max-entries` (cinder's key-count limit, not Redis's byte-denominated `maxmemory`, which is not listed), `repl-backlog-size`, `threads`, `slowlog-log-slower-than`, `slowlog-max-len`, `latency-monitor-threshold`. A parameter cinder does not implement is absent, never reported with an invented value |
+| `CONFIG SET param value [param value ...]` | Set parameters at runtime, every pair validated before any is applied (one bad pair changes nothing): `appendfsync` (`always`/`everysec`; `no` is refused), `requirepass` and `masterauth` (empty clears; a new `requirepass` gates new connections and `RESET` at once, already-authenticated connections stay authenticated), `max-entries` (non-negative, `0` = unlimited; a lowered limit evicts from the next write on), `slowlog-log-slower-than` / `slowlog-max-len` (see `SLOWLOG` below; a lowered `slowlog-max-len` drops the oldest entries at once), and `latency-monitor-threshold` (see `LATENCY` below; non-negative milliseconds, `0` = disabled). `port`, `dir`, `databases`, `appendonly`, `repl-backlog-size` and `threads` are fixed at startup and answer an error naming the startup flag; an unknown parameter is Redis's `Unknown option...` error. Per-node admin state: never AOF-logged or replicated, does not persist across a restart, queues inside `MULTI`, `CONFIG GET` answers during a `CLIENT PAUSE ... WRITE` while `CONFIG SET` waits |
 | `CONFIG RESETSTAT`, `CONFIG REWRITE` | Not supported, and answered with an error rather than a pretend success: the counters are kept per subsystem with no single reset, and there is no config file to rewrite (settings come from the command line) |
 | `CONFIG HELP` | The subcommands above, as a list of lines |
 | `SLOWLOG GET [count]` | The newest slow log entries first (10 by default, `-1` for all), each `[id, timestamp, duration-us, argv, client-addr, client-name]` — the six-element form Redis used before 8.10. A command is recorded when its execution (dispatch only: no network or reply time; a queued command is timed at `EXEC`) takes at least `slowlog-log-slower-than` microseconds (default `10000`; `0` records everything, a negative value disables the log), keeping the newest `slowlog-max-len` entries (default `128`; `0` records nothing), both settable through `CONFIG SET`. The stored argv is capped at 32 arguments, each truncated to 128 bytes with a `... (N more bytes)` suffix, as in Redis. `SLOWLOG` itself, the per-client family (`CLIENT`/`AUTH`/`HELLO`), transaction control, the blocking commands (whose wait is not execution), and AOF replay are not recorded; a command applied from the replication link is recorded on the replica with the primary's address. Per-node admin state: never AOF-logged or replicated, not persisted across a restart, queues inside `MULTI`, `GET`/`LEN`/`HELP` answer during a `CLIENT PAUSE ... WRITE` while `RESET` waits |
 | `SLOWLOG LEN` | The number of entries in the slow log |
 | `SLOWLOG RESET` | Drop every entry and answer `OK`; entry ids keep increasing for the life of the process, as in Redis |
 | `SLOWLOG HELP` | The subcommands above, as a list of lines |
+| `LATENCY LATEST` | The latest sample of every latency event that has samples, each `[event, timestamp, latest-latency-ms, max-latency-ms]`. Sampling is off until `latency-monitor-threshold` (a `CONFIG` parameter, milliseconds, default `0` = disabled, as in Redis) is set positive; then a command whose execution (dispatch only, as for `SLOWLOG`) takes at least that long adds a `[timestamp, latency-ms]` sample to the `command` event, keeping the newest 160 samples. `command` is the only event cinder measures — there is no fork to time and the AOF fsync runs on the flush thread, so Redis's `fork` / `aof-fsync` events are never invented. `LATENCY` itself, the per-client family, transaction control, the blocking commands, and AOF replay are not sampled; a command applied from the replication link is sampled on the replica. Per-node admin state: never AOF-logged or replicated, not persisted across a restart, queues inside `MULTI`, `LATEST`/`HISTORY`/`GRAPH`/`DOCTOR`/`HELP` answer during a `CLIENT PAUSE ... WRITE` while `RESET` waits |
+| `LATENCY HISTORY event` | The event's samples, oldest first, as `[timestamp, latency-ms]` pairs; an unknown event (or one with no samples) answers an empty array |
+| `LATENCY GRAPH event` | An ASCII graph of the event's samples, one bar per sample scaled to the highest, under a `high` / `low` / all-time-high header; an event with no samples is an error (`No latency samples available for event '...'`), as in Redis |
+| `LATENCY DOCTOR` | A short human-readable report: that monitoring is disabled, that no event at or above the threshold has been observed, or per event its sample count, latest and highest latency, pointing at `SLOWLOG GET` for the commands behind the spikes |
+| `LATENCY RESET [event ...]` | Drop the samples of the named events (all of them with no argument) and answer how many events were reset; an event counts once it has ever recorded a sample, and keeps counting on later resets, as in Redis, while an unknown event counts for nothing |
+| `LATENCY HISTOGRAM [command ...]` | Not supported, and answered with an error rather than an invented report: cinder keeps no per-command latency histogram buckets yet |
+| `LATENCY HELP` | The subcommands above, as a list of lines |
 | `EXPIRE key s [NX \| XX \| GT \| LT]`, `PEXPIRE key ms [NX \| XX \| GT \| LT]` | Set a TTL, with the Redis 7 conditions: `NX` only when the key has no expiry, `XX` only when it has one, `GT` only when the new expiry is later than the current one, `LT` only when it is earlier (a key with no expiry counts as infinite, so `GT` never accepts it and `LT` always does); answers `1` when the expiry was set, `0` when the key is missing or the condition was not met, and a condition not met changes nothing, so it is not logged and does not invalidate a `WATCH` |
 | `EXPIREAT key unix-time-s [NX \| XX \| GT \| LT]`, `PEXPIREAT key unix-time-ms [NX \| XX \| GT \| LT]` | The same expiry, as an absolute Unix time (seconds / milliseconds) instead of a relative one, with the same `NX` / `XX` / `GT` / `LT` conditions; an absolute time already past deletes the key at once and answers `1`, as in Redis; a time too large to convert to milliseconds is an error |
 | `TTL key`, `PTTL key` | Remaining TTL (`-2` missing, `-1` no expiry) |
@@ -3489,3 +3496,35 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       `CLIENT PAUSE ... WRITE` while `RESET` waits, and
       `COMMAND` lists it. Next: `LATENCY`, the next
       uncovered admin family.
+- [x] `LATENCY LATEST` / `HISTORY` / `GRAPH` / `DOCTOR` /
+      `RESET` / `HELP` (0.141.0): the latency monitor, sampled
+      around dispatch like `SLOWLOG`, so a sample is execution
+      only. Off by default (`latency-monitor-threshold` is a
+      `CONFIG` parameter now, milliseconds, `0` = disabled, as
+      in Redis); when positive, a command taking at least that
+      long adds a `[timestamp, latency-ms]` sample to the
+      `command` event, keeping the newest 160 (Redis's
+      `LATENCY_TS_LEN`) plus the highest since the last reset.
+      `LATEST` answers `[event, timestamp, latest, max]` per
+      event with samples, `HISTORY` the samples oldest first
+      (empty for an unknown event), `GRAPH` one ASCII bar per
+      sample under a high/low/all-time-high header (an error
+      when there are no samples, as in Redis), `DOCTOR` a short
+      report that says plainly when monitoring is disabled or
+      nothing has crossed the threshold, and `RESET` drops
+      samples and counts the events reset — an event counts
+      once it has ever sampled and keeps counting, as in Redis.
+      `command` is the only event: no fork to time, the AOF
+      fsync is on the flush thread, so `fork` / `aof-fsync` are
+      never invented, and `HISTOGRAM` is an honest error (no
+      per-command buckets yet). `LATENCY` itself, the per-client
+      family, transaction control, the blocking commands, and
+      AOF replay are not sampled; a replicated command is
+      sampled on the replica. Per-node admin state: never
+      AOF-logged or replicated, not persisted, `NOAUTH`-gated,
+      queued inside `MULTI`, the reads answer during a
+      `CLIENT PAUSE ... WRITE` while `RESET` waits, and
+      `COMMAND` lists it. (Also fixed a missing comma in
+      `CONFIG HELP` that concatenated two help lines.) Next:
+      `LATENCY HISTOGRAM`, per-command buckets, completing the
+      family.
