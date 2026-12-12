@@ -13,8 +13,9 @@
  *               machine crash, but throughput is far higher. */
 typedef enum { AOF_FSYNC_ALWAYS, AOF_FSYNC_EVERYSEC } AofFsyncPolicy;
 
-/* Select the policy by name ("always" or "everysec"). Returns 0 on
-   success, -1 for an unknown name. */
+/* Select the policy by name ("always" or "everysec"), at startup
+   (--aof-fsync) or at runtime (CONFIG SET appendfsync). Returns 0
+   on success, -1 for an unknown name. */
 int aof_set_policy(const char *name);
 const char *aof_policy_name(void);
 /* True when the policy is `always`: under it a mutating command's

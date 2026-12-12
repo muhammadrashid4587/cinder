@@ -554,6 +554,146 @@ def main():
         check("CLIENT UNPAUSE after MEMORY", c.cmd("CLIENT", "UNPAUSE"), "OK")
         check("MEMORY cleanup", c.cmd("DEL", "mstr", "mlist", "mset", "mhash",
                                        "mzset", "mstream"), 6)
+        # CONFIG GET/SET: only parameters cinder really has, Redis
+        # names where the meaning matches. GET takes glob patterns
+        # (case-insensitive, several at once, each parameter once);
+        # SET applies appendfsync/requirepass/masterauth/max-entries
+        # at runtime and honestly refuses the startup-fixed rest.
+        # Every setting touched here is restored before moving on.
+        def config_get(*patterns):
+            flat = c.cmd("CONFIG", "GET", *patterns)
+            return dict(zip(flat[::2], flat[1::2]))
+        check("CONFIG GET port", config_get("port"), {"port": str(PORT)})
+        check("CONFIG GET case-insensitive",
+              config_get("PoRt"), {"port": str(PORT)})
+        check("CONFIG GET glob",
+              sorted(config_get("append*")),
+              ["appendfsync", "appendonly"])
+        check("CONFIG GET appendonly", config_get("appendonly"),
+              {"appendonly": "yes"})
+        check("CONFIG GET databases", config_get("databases"),
+              {"databases": "1"})
+        check("CONFIG GET dir is data dir",
+              config_get("dir")["dir"].endswith("cinder-smoke-data"), True)
+        check("CONFIG GET unknown pattern", c.cmd("CONFIG", "GET", "maxmemory"), [])
+        check("CONFIG GET several patterns deduped",
+              c.cmd("CONFIG", "GET", "port", "po*", "databases"),
+              ["port", str(PORT), "databases", "1"])
+        all_config = config_get("*")
+        check("CONFIG GET * params", sorted(all_config),
+              ["appendfsync", "appendonly", "databases", "dir",
+               "masterauth", "max-entries", "port", "repl-backlog-size",
+               "requirepass", "threads"])
+        check("CONFIG GET * defaults",
+              (all_config["appendfsync"], all_config["max-entries"],
+               all_config["requirepass"], all_config["masterauth"],
+               all_config["repl-backlog-size"], all_config["threads"]),
+              ("always", "0", "", "", "1048576", "1"))
+        check("CONFIG SET appendfsync everysec",
+              c.cmd("CONFIG", "SET", "appendfsync", "everysec"), "OK")
+        check("CONFIG GET appendfsync everysec",
+              config_get("appendfsync"), {"appendfsync": "everysec"})
+        check("SET under everysec", c.cmd("SET", "cfgkey", "1"), "OK")
+        check("CONFIG SET appendfsync ALWAYS",
+              c.cmd("CONFIG", "SET", "appendfsync", "ALWAYS"), "OK")
+        check("SET back under always", c.cmd("SET", "cfgkey", "2"), "OK")
+        check("GET cfgkey", c.cmd("GET", "cfgkey"), "2")
+        check("CONFIG SET appendfsync no refused",
+              c.cmd("CONFIG", "SET", "appendfsync", "no"),
+              ("error", "ERR Invalid argument 'no' for CONFIG SET "
+                        "'appendfsync': cinder supports always and "
+                        "everysec, not no"))
+        check("CONFIG SET max-entries",
+              c.cmd("CONFIG", "SET", "max-entries", "100000"), "OK")
+        check("CONFIG GET max-entries", config_get("max-entries"),
+              {"max-entries": "100000"})
+        check("CONFIG SET max-entries negative refused",
+              c.cmd("CONFIG", "SET", "max-entries", "-1")[0], "error")
+        check("CONFIG SET max-entries junk refused",
+              c.cmd("CONFIG", "SET", "max-entries", "lots")[0], "error")
+        check("CONFIG SET several pairs",
+              c.cmd("CONFIG", "SET", "max-entries", "0",
+                    "masterauth", "s3cret"), "OK")
+        check("CONFIG GET masterauth", config_get("masterauth"),
+              {"masterauth": "s3cret"})
+        # One bad pair in a multi-pair SET applies none of them.
+        check("CONFIG SET bad pair refused",
+              c.cmd("CONFIG", "SET", "masterauth", "changed",
+                    "bogus-param", "x"),
+              ("error", "ERR Unknown option or number of arguments "
+                        "for CONFIG SET - 'bogus-param'"))
+        check("CONFIG SET bad pair applied nothing",
+              config_get("masterauth"), {"masterauth": "s3cret"})
+        check("CONFIG SET masterauth clear",
+              c.cmd("CONFIG", "SET", "masterauth", ""), "OK")
+        for fixed, flag in [("port", "--port"), ("dir", "--data-dir"),
+                            ("repl-backlog-size", "--repl-backlog-size"),
+                            ("threads", "--threads")]:
+            reply = c.cmd("CONFIG", "SET", fixed, "1")
+            check(f"CONFIG SET {fixed} startup-fixed",
+                  reply[0] == "error" and flag in reply[1], True)
+        check("CONFIG SET databases refused",
+              c.cmd("CONFIG", "SET", "databases", "16")[0], "error")
+        check("CONFIG SET appendonly refused",
+              c.cmd("CONFIG", "SET", "appendonly", "no")[0], "error")
+        check("CONFIG SET unknown refused",
+              c.cmd("CONFIG", "SET", "maxmemory", "0"),
+              ("error", "ERR Unknown option or number of arguments "
+                        "for CONFIG SET - 'maxmemory'"))
+        # requirepass at runtime gates new connections at once; the
+        # connection that set it stays authenticated.
+        check("CONFIG SET requirepass",
+              c.cmd("CONFIG", "SET", "requirepass", "cfgpass"), "OK")
+        check("CONFIG GET requirepass", config_get("requirepass"),
+              {"requirepass": "cfgpass"})
+        cfg_anon = Client(PORT)
+        check("new connection NOAUTH after CONFIG SET requirepass",
+              cfg_anon.cmd("PING"),
+              ("error", "NOAUTH Authentication required."))
+        check("AUTH with CONFIG-set requirepass",
+              cfg_anon.cmd("AUTH", "cfgpass"), "OK")
+        check("PING after AUTH", cfg_anon.cmd("PING"), "PONG")
+        cfg_anon.close()
+        check("CONFIG SET requirepass clear",
+              c.cmd("CONFIG", "SET", "requirepass", ""), "OK")
+        cfg_fresh = Client(PORT)
+        check("fresh connection after requirepass cleared",
+              cfg_fresh.cmd("PING"), "PONG")
+        cfg_fresh.close()
+        check("CONFIG no args", c.cmd("CONFIG"),
+              ("error", "ERR wrong number of arguments for 'config' command"))
+        check("CONFIG GET no pattern", c.cmd("CONFIG", "GET"),
+              ("error", "ERR wrong number of arguments for 'config|get' command"))
+        check("CONFIG SET odd args",
+              c.cmd("CONFIG", "SET", "appendfsync"),
+              ("error", "ERR wrong number of arguments for 'config|set' command"))
+        check("CONFIG bad subcommand", c.cmd("CONFIG", "BOGUS"),
+              ("error", "ERR Unknown subcommand or wrong number of "
+                        "arguments for 'config'. Try CONFIG HELP."))
+        check("CONFIG RESETSTAT unsupported",
+              c.cmd("CONFIG", "RESETSTAT")[0], "error")
+        check("CONFIG REWRITE unsupported",
+              c.cmd("CONFIG", "REWRITE")[0], "error")
+        check("CONFIG HELP",
+              c.cmd("CONFIG", "HELP")[0].startswith("CONFIG <subcommand>"),
+              True)
+        check("COMMAND lists CONFIG", "CONFIG" in c.cmd("COMMAND"), True)
+        # CONFIG queues inside MULTI and runs at EXEC.
+        check("MULTI for CONFIG", c.cmd("MULTI"), "OK")
+        check("CONFIG GET queued", c.cmd("CONFIG", "GET", "port"), "QUEUED")
+        check("EXEC CONFIG element", c.cmd("EXEC"),
+              [["port", str(PORT)]])
+        # During a WRITE pause CONFIG GET answers, CONFIG SET waits.
+        check("CLIENT PAUSE write for CONFIG",
+              c.cmd("CLIENT", "PAUSE", "10000", "WRITE"), "OK")
+        pause_start = time.time()
+        check("CONFIG GET during WRITE pause",
+              config_get("port"), {"port": str(PORT)})
+        check("CONFIG GET not held by WRITE pause",
+              time.time() - pause_start < 2, True)
+        check("CLIENT UNPAUSE after CONFIG",
+              c.cmd("CLIENT", "UNPAUSE"), "OK")
+        check("CONFIG cleanup", c.cmd("DEL", "cfgkey"), 1)
         check("KEYS *", sorted(c.cmd("KEYS", "*")), ["counter", "name", "temp"])
         check("KEYS c*", c.cmd("KEYS", "c*"), ["counter"])
         # SCAN: cursor-based iteration with MATCH and COUNT. The helper
@@ -8663,7 +8803,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.138.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.139.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

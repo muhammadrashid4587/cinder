@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.138.0.
+Version 0.139.0.
 
 ## Why
 
@@ -93,6 +93,10 @@ OK
 | `MEMORY USAGE key [SAMPLES count]` | Bytes the key's allocations own, as in Redis: the entry and key string, the container struct and its capacity arrays (spare capacity included), the index dicts a set/hash/zset carries, skip-list nodes at their real allocated height, and a stream's entries, groups, consumers, and pending list — an exact walk of the real structures, not a sampled estimate, so `SAMPLES` is accepted and validated for client compatibility but every count (including `0`, all) answers the same number; `nil` when the key is missing. Allocator rounding/fragmentation, the shared keyspace bucket array, and tombstones are not counted: libc `malloc` tracks no per-allocation overhead to report, and the shared structures belong to no one key. A read like `OBJECT`: never AOF-logged or replicated, it stamps no access (asking does not reset `OBJECT IDLETIME` or make a cold key look hot to the LRU), invalidates no `WATCH`, queues inside `MULTI`, and answers during a `CLIENT PAUSE ... WRITE` |
 | `MEMORY STATS`, `MEMORY DOCTOR`, `MEMORY MALLOC-STATS`, `MEMORY PURGE` | Not supported, and answered with an error rather than an invented report: cinder keeps no allocator statistics and has no allocator to purge |
 | `MEMORY HELP` | The subcommands above, as a list of lines |
+| `CONFIG GET pattern [pattern ...]` | The server parameters cinder actually has, as name/value pairs matching the glob pattern(s) (`*`/`?`, case-insensitive, each parameter once however patterns overlap; an unmatched pattern contributes nothing): `port`, `dir`, `databases` (always `1`), `appendonly` (always `yes`), `appendfsync`, `requirepass`, `masterauth`, `max-entries` (cinder's key-count limit, not Redis's byte-denominated `maxmemory`, which is not listed), `repl-backlog-size`, `threads`. A parameter cinder does not implement is absent, never reported with an invented value |
+| `CONFIG SET param value [param value ...]` | Set parameters at runtime, every pair validated before any is applied (one bad pair changes nothing): `appendfsync` (`always`/`everysec`; `no` is refused), `requirepass` and `masterauth` (empty clears; a new `requirepass` gates new connections and `RESET` at once, already-authenticated connections stay authenticated), and `max-entries` (non-negative, `0` = unlimited; a lowered limit evicts from the next write on). `port`, `dir`, `databases`, `appendonly`, `repl-backlog-size` and `threads` are fixed at startup and answer an error naming the startup flag; an unknown parameter is Redis's `Unknown option...` error. Per-node admin state: never AOF-logged or replicated, does not persist across a restart, queues inside `MULTI`, `CONFIG GET` answers during a `CLIENT PAUSE ... WRITE` while `CONFIG SET` waits |
+| `CONFIG RESETSTAT`, `CONFIG REWRITE` | Not supported, and answered with an error rather than a pretend success: the counters are kept per subsystem with no single reset, and there is no config file to rewrite (settings come from the command line) |
+| `CONFIG HELP` | The subcommands above, as a list of lines |
 | `EXPIRE key s [NX \| XX \| GT \| LT]`, `PEXPIRE key ms [NX \| XX \| GT \| LT]` | Set a TTL, with the Redis 7 conditions: `NX` only when the key has no expiry, `XX` only when it has one, `GT` only when the new expiry is later than the current one, `LT` only when it is earlier (a key with no expiry counts as infinite, so `GT` never accepts it and `LT` always does); answers `1` when the expiry was set, `0` when the key is missing or the condition was not met, and a condition not met changes nothing, so it is not logged and does not invalidate a `WATCH` |
 | `EXPIREAT key unix-time-s [NX \| XX \| GT \| LT]`, `PEXPIREAT key unix-time-ms [NX \| XX \| GT \| LT]` | The same expiry, as an absolute Unix time (seconds / milliseconds) instead of a relative one, with the same `NX` / `XX` / `GT` / `LT` conditions; an absolute time already past deletes the key at once and answers `1`, as in Redis; a time too large to convert to milliseconds is an error |
 | `TTL key`, `PTTL key` | Remaining TTL (`-2` missing, `-1` no expiry) |
@@ -3419,3 +3423,36 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       read-only list so it answers during a `CLIENT PAUSE
       ... WRITE`. `COMMAND` lists it. Next: `CONFIG` or
       `SLOWLOG`, the next uncovered admin family.
+- [x] `CONFIG GET` / `SET` / `HELP` (0.139.0): the first of
+      the `CONFIG` family. `GET` takes glob patterns (several
+      at once, case-insensitive, each parameter once however
+      they overlap) over only the parameters cinder really
+      has — Redis names where the meaning matches (`port`,
+      `dir`, `databases` 1, `appendonly` yes, `appendfsync`,
+      `requirepass`, `masterauth`, `repl-backlog-size`) and
+      cinder's own where it does not (`max-entries`, a key
+      count rather than a `maxmemory` byte limit cinder does
+      not enforce; `threads`, the BGSAVE pool) — so an
+      unimplemented parameter is absent from `GET *`, never
+      an invented value. `SET` validates every pair before
+      applying any, so a bad pair in a multi-pair call
+      changes nothing: `appendfsync` switches the AOF policy
+      live (the flush thread is woken under its lock, a sync
+      already requested and any reply deferred on it still
+      complete; `no` is refused), `requirepass`/`masterauth`
+      set or clear (empty clears; a new password gates new
+      connections and `RESET` at once while authenticated
+      connections stay in), `max-entries` moves the eviction
+      limit (enforced from the next write, where the startup
+      limit is enforced). The startup-fixed rest — `port`,
+      `dir`, `databases`, `appendonly`,
+      `repl-backlog-size`, `threads` — answer an honest
+      error naming the flag to restart with, and
+      `RESETSTAT`/`REWRITE` are honest errors too (counters
+      are per-subsystem with no single reset; there is no
+      config file). Per-node admin state: never AOF-logged
+      or replicated, not persisted across a restart,
+      `NOAUTH`-gated, queued inside `MULTI`, `GET` answers
+      during a `CLIENT PAUSE ... WRITE` while `SET` waits,
+      and `COMMAND` lists it. Next: `SLOWLOG`, the next
+      uncovered admin family.

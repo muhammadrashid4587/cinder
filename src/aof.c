@@ -155,15 +155,24 @@ static void *aof_flush_thread(void *arg) {
 }
 
 int aof_set_policy(const char *name) {
-    if (strcmp(name, "always") == 0) {
-        aof_policy = AOF_FSYNC_ALWAYS;
-        return 0;
-    }
-    if (strcmp(name, "everysec") == 0) {
-        aof_policy = AOF_FSYNC_EVERYSEC;
-        return 0;
-    }
-    return -1;
+    /* Also called at runtime (CONFIG SET appendfsync), so the
+       switch takes aof_mu — the flush thread reads the policy under
+       it — and wakes the thread: switching to `always` with unsynced
+       bytes outstanding must sync them now, not at the next timer
+       wakeup, and switching to `everysec` leaves any sync already
+       requested (and any reply deferred on it) to complete. */
+    AofFsyncPolicy policy;
+    if (strcmp(name, "always") == 0)
+        policy = AOF_FSYNC_ALWAYS;
+    else if (strcmp(name, "everysec") == 0)
+        policy = AOF_FSYNC_EVERYSEC;
+    else
+        return -1;
+    pthread_mutex_lock(&aof_mu);
+    aof_policy = policy;
+    pthread_cond_broadcast(&aof_cv);
+    pthread_mutex_unlock(&aof_mu);
+    return 0;
 }
 
 const char *aof_policy_name(void) {

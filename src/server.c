@@ -42,10 +42,12 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.138.0"
+#define CINDER_VERSION "0.139.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
+static int g_port = 6379; /* listening port, for CONFIG GET port */
+static char g_data_dir[1024] = "./data"; /* --data-dir, CONFIG GET dir */
 static char g_rdb_path[1024];
 static char g_repl_state_path[1024]; /* data dir + "/replication.state" */
 static char g_repl_backlog_path[1024]; /* data dir + "/repl-backlog" */
@@ -1704,6 +1706,175 @@ static int mig_cmd(MigConn *m, char **argv, int argc,
     return -1;
 }
 
+
+/* ---------- CONFIG ----------
+ * The parameters cinder actually has, under their Redis names where
+ * the meaning is the same (port, dir, databases, appendonly,
+ * appendfsync, requirepass, masterauth, repl-backlog-size) and
+ * cinder's own names where Redis has no equivalent (max-entries is a
+ * key count, not Redis's byte-denominated maxmemory; threads is the
+ * BGSAVE worker pool). Nothing else is listed: a parameter cinder
+ * does not implement is absent from CONFIG GET *, not reported with
+ * an invented value. appendfsync, requirepass, masterauth and
+ * max-entries can be set at runtime and take effect at once; the
+ * rest are fixed at startup (the listener is bound, the AOF and
+ * snapshot paths are open, the backlog ring and the thread pool are
+ * allocated, there is one database and the AOF is always on), so
+ * CONFIG SET answers an honest error naming the startup flag.
+ * CONFIG is per-node admin state like CLIENT: never AOF-logged or
+ * replicated (a replica keeps its own settings), NOAUTH-gated by
+ * the caller, and queued inside MULTI to run at EXEC. */
+static const char *const g_config_params[] = {
+    "port", "dir", "databases", "appendonly", "appendfsync",
+    "requirepass", "masterauth", "max-entries", "repl-backlog-size",
+    "threads",
+};
+
+/* Case-insensitive glob with '*' and '?', for CONFIG GET patterns
+   (parameter names are lower-case; Redis matches them regardless of
+   the pattern's case). */
+static int config_glob_match(const char *pat, const char *str) {
+    while (*pat) {
+        if (*pat == '*') {
+            while (*pat == '*') pat++;
+            if (!*pat) return 1;
+            for (;;) {
+                if (config_glob_match(pat, str)) return 1;
+                if (!*str) return 0;
+                str++;
+            }
+        }
+        if (*pat == '?') {
+            if (!*str) return 0;
+            pat++;
+            str++;
+            continue;
+        }
+        if (tolower((unsigned char)*pat) != tolower((unsigned char)*str))
+            return 0;
+        pat++;
+        str++;
+    }
+    return *str == '\0';
+}
+
+/* Current value of a known parameter, formatted into buf. */
+static void config_value(const char *name, char *buf, size_t cap) {
+    if (strcasecmp(name, "port") == 0)
+        snprintf(buf, cap, "%d", g_port);
+    else if (strcasecmp(name, "dir") == 0)
+        snprintf(buf, cap, "%s", g_data_dir);
+    else if (strcasecmp(name, "databases") == 0)
+        snprintf(buf, cap, "1");
+    else if (strcasecmp(name, "appendonly") == 0)
+        snprintf(buf, cap, "yes");
+    else if (strcasecmp(name, "appendfsync") == 0)
+        snprintf(buf, cap, "%s", aof_policy_name());
+    else if (strcasecmp(name, "requirepass") == 0)
+        snprintf(buf, cap, "%s", g_requirepass ? g_requirepass : "");
+    else if (strcasecmp(name, "masterauth") == 0)
+        snprintf(buf, cap, "%s", g_masterauth ? g_masterauth : "");
+    else if (strcasecmp(name, "max-entries") == 0)
+        snprintf(buf, cap, "%zu", g_max_entries);
+    else if (strcasecmp(name, "repl-backlog-size") == 0)
+        snprintf(buf, cap, "%zu", g_backlog_cap);
+    else if (strcasecmp(name, "threads") == 0)
+        snprintf(buf, cap, "%d", g_nthreads);
+    else if (cap)
+        buf[0] = '\0';
+}
+
+/* Validate one CONFIG SET pair without applying it. Returns 1 when
+   the pair can be applied; otherwise writes the error reply and
+   returns 0. CONFIG SET validates every pair before applying any,
+   so a bad pair in a multi-pair call changes nothing. */
+static int config_validate_set(const char *name, const char *value,
+                               Dbuf *reply) {
+    char msg[512];
+    if (strcasecmp(name, "appendfsync") == 0) {
+        if (strcasecmp(value, "always") != 0 &&
+            strcasecmp(value, "everysec") != 0) {
+            snprintf(msg, sizeof(msg),
+                     "Invalid argument '%s' for CONFIG SET "
+                     "'appendfsync': cinder supports always and "
+                     "everysec, not no", value);
+            return dbuf_error(reply, msg), 0;
+        }
+        return 1;
+    }
+    if (strcasecmp(name, "requirepass") == 0 ||
+        strcasecmp(name, "masterauth") == 0)
+        return 1; /* any value; empty clears, as at startup */
+    if (strcasecmp(name, "max-entries") == 0) {
+        long long n;
+        if (!parse_ll(value, &n) || n < 0) {
+            snprintf(msg, sizeof(msg),
+                     "Invalid argument '%s' for CONFIG SET "
+                     "'max-entries': want a non-negative integer "
+                     "(0 = unlimited)", value);
+            return dbuf_error(reply, msg), 0;
+        }
+        return 1;
+    }
+    /* Known but startup-fixed parameters, each with its flag. */
+    static const struct { const char *name, *why; } fixed[] = {
+        {"port", "the listener is already bound; restart with --port"},
+        {"dir", "the AOF and snapshot paths are already open; "
+                "restart with --data-dir"},
+        {"databases", "cinder has one database"},
+        {"appendonly", "the AOF is always on in cinder"},
+        {"repl-backlog-size", "the backlog ring is allocated at "
+                              "startup; restart with --repl-backlog-size"},
+        {"threads", "the worker pool is created at startup; "
+                    "restart with --threads"},
+    };
+    for (size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++) {
+        if (strcasecmp(name, fixed[i].name) == 0) {
+            snprintf(msg, sizeof(msg),
+                     "CONFIG SET %s is not supported: %s",
+                     fixed[i].name, fixed[i].why);
+            return dbuf_error(reply, msg), 0;
+        }
+    }
+    snprintf(msg, sizeof(msg),
+             "Unknown option or number of arguments for CONFIG SET "
+             "- '%s'", name);
+    return dbuf_error(reply, msg), 0;
+}
+
+/* Apply one already-validated CONFIG SET pair. Returns 0, or -1 on
+   allocation failure (the old value stays). */
+static int config_apply_set(const char *name, const char *value) {
+    if (strcasecmp(name, "appendfsync") == 0) {
+        char lower[16];
+        size_t i = 0;
+        for (; value[i] && i < sizeof(lower) - 1; i++)
+            lower[i] = (char)tolower((unsigned char)value[i]);
+        lower[i] = '\0';
+        return aof_set_policy(lower);
+    }
+    if (strcasecmp(name, "requirepass") == 0 ||
+        strcasecmp(name, "masterauth") == 0) {
+        char **slot = strcasecmp(name, "requirepass") == 0
+                          ? &g_requirepass : &g_masterauth;
+        char *copy = NULL;
+        if (value[0] != '\0') {
+            copy = strdup(value);
+            if (!copy) return -1;
+        }
+        free(*slot);
+        *slot = copy;
+        return 0;
+    }
+    if (strcasecmp(name, "max-entries") == 0) {
+        long long n = 0;
+        parse_ll(value, &n); /* validated already */
+        g_max_entries = (size_t)n;
+        return 0;
+    }
+    return -1; /* unreachable after validation */
+}
+
 static int dispatch(char **argv, int argc, Dbuf *reply) {
     const char *cmd = argv[0];
 
@@ -2799,6 +2970,96 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         if (argc < 2)
             return dbuf_error(reply, "wrong number of arguments for 'memory' command"), 0;
         return dbuf_error(reply, "Unknown subcommand or wrong number of arguments for 'memory'. Try MEMORY HELP."), 0;
+    }
+    if (strcasecmp(cmd, "CONFIG") == 0) {
+        /* CONFIG GET pattern [pattern ...] / SET param value
+           [param value ...] / HELP, over the parameters in
+           g_config_params (see the table above dispatch). GET
+           answers a flat name/value array, each matching parameter
+           once, in table order however the patterns overlap; an
+           unmatched pattern contributes nothing, as in Redis. SET
+           validates every pair before applying any, so one bad
+           pair changes nothing. A new requirepass gates new
+           connections (and RESET) at once; connections already
+           authenticated stay authenticated, as in Redis. A lowered
+           max-entries evicts from the next write on, the same point
+           the startup limit is enforced. RESETSTAT and REWRITE are
+           honest errors: the counters RESETSTAT would zero are
+           scattered across subsystems with no single reset, and
+           there is no config file to rewrite (settings come from
+           the command line and do not persist across a restart). */
+        if (argc == 2 && strcasecmp(argv[1], "HELP") == 0) {
+            static const char *help[] = {
+                "CONFIG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+                "GET <pattern> [<pattern> ...]",
+                "    Return the parameters matching the glob pattern(s), as",
+                "    name/value pairs. Only parameters cinder has are listed.",
+                "SET <parameter> <value> [<parameter> <value> ...]",
+                "    Set parameters at runtime: appendfsync, requirepass,",
+                "    masterauth and max-entries. port, dir, databases,",
+                "    appendonly, repl-backlog-size and threads are fixed at",
+                "    startup and answer an error naming the startup flag.",
+                "    Every pair is validated before any is applied.",
+                "RESETSTAT",
+                "    Not supported: cinder's counters have no single reset.",
+                "REWRITE",
+                "    Not supported: cinder has no config file to rewrite.",
+                "HELP",
+                "    Return this help.",
+            };
+            dbuf_array_header(reply, (long long)(sizeof(help) / sizeof(help[0])));
+            for (size_t i = 0; i < sizeof(help) / sizeof(help[0]); i++)
+                dbuf_bulk(reply, help[i], strlen(help[i]));
+            return 0;
+        }
+        if (argc >= 2 && strcasecmp(argv[1], "GET") == 0) {
+            if (argc < 3)
+                return dbuf_error(reply, "wrong number of arguments for 'config|get' command"), 0;
+            long long pairs = 0;
+            for (size_t i = 0;
+                 i < sizeof(g_config_params) / sizeof(g_config_params[0]);
+                 i++)
+                for (int j = 2; j < argc; j++)
+                    if (config_glob_match(argv[j], g_config_params[i])) {
+                        pairs++;
+                        break;
+                    }
+            dbuf_array_header(reply, pairs * 2);
+            for (size_t i = 0;
+                 i < sizeof(g_config_params) / sizeof(g_config_params[0]);
+                 i++) {
+                int matched = 0;
+                for (int j = 2; j < argc; j++)
+                    if (config_glob_match(argv[j], g_config_params[i]))
+                        matched = 1;
+                if (!matched) continue;
+                char value[1200];
+                config_value(g_config_params[i], value, sizeof(value));
+                dbuf_bulk(reply, g_config_params[i],
+                          strlen(g_config_params[i]));
+                dbuf_bulk(reply, value, strlen(value));
+            }
+            return 0;
+        }
+        if (argc >= 2 && strcasecmp(argv[1], "SET") == 0) {
+            if (argc < 4 || (argc % 2) != 0)
+                return dbuf_error(reply, "wrong number of arguments for 'config|set' command"), 0;
+            for (int i = 2; i + 1 < argc; i += 2)
+                if (!config_validate_set(argv[i], argv[i + 1], reply))
+                    return 0;
+            for (int i = 2; i + 1 < argc; i += 2)
+                if (config_apply_set(argv[i], argv[i + 1]) < 0)
+                    return dbuf_error(reply, "out of memory"), 0;
+            dbuf_simple(reply, "OK");
+            return 0;
+        }
+        if (argc == 2 && strcasecmp(argv[1], "RESETSTAT") == 0)
+            return dbuf_error(reply, "CONFIG RESETSTAT is not supported: cinder's counters are kept per subsystem with no single reset"), 0;
+        if (argc == 2 && strcasecmp(argv[1], "REWRITE") == 0)
+            return dbuf_error(reply, "CONFIG REWRITE is not supported: cinder has no config file; settings come from the command line"), 0;
+        if (argc < 2)
+            return dbuf_error(reply, "wrong number of arguments for 'config' command"), 0;
+        return dbuf_error(reply, "Unknown subcommand or wrong number of arguments for 'config'. Try CONFIG HELP."), 0;
     }
     if (strcasecmp(cmd, "EXPIRE") == 0 || strcasecmp(cmd, "PEXPIRE") == 0 ||
         strcasecmp(cmd, "EXPIREAT") == 0 || strcasecmp(cmd, "PEXPIREAT") == 0) {
@@ -8441,7 +8702,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "KEYS", "SCAN", "FLUSHALL", "FLUSHDB", "RANDOMKEY", "SORT", "SORT_RO", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
             "LASTSAVE",
             "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH", "SELECT", "RESET",
-            "AUTH", "HELLO", "CLIENT",
+            "AUTH", "HELLO", "CLIENT", "CONFIG",
             "SYNC", "PSYNC", "REPLICAOF"};
         dbuf_array_header(reply, (long long)(sizeof(names) / sizeof(names[0])));
         for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
@@ -9069,7 +9330,7 @@ static int client_pause_active(void) {
    queued, writes included); a write command inside MULTI is held
    before it can queue, so it answers QUEUED only after the pause.
    SORT and GEORADIUS/BYMEMBER read unless they STORE; GETEX reads
-   unless it sets a TTL. */
+   unless it sets a TTL; CONFIG reads only for GET/HELP, a SET waits. */
 static int command_runs_during_write_pause(char **argv, int argc) {
     static const char *readonly[] = {
         "PING", "ECHO", "QUIT", "SHUTDOWN", "GET", "MGET", "STRLEN",
@@ -9101,6 +9362,9 @@ static int command_runs_during_write_pause(char **argv, int argc) {
                 return 0;
         return 1;
     }
+    if (strcasecmp(cmd, "CONFIG") == 0)
+        return argc >= 2 && (strcasecmp(argv[1], "GET") == 0 ||
+                             strcasecmp(argv[1], "HELP") == 0);
     if (strcasecmp(cmd, "GETEX") == 0) {
         for (int i = 2; i < argc; i++)
             if (strcasecmp(argv[i], "EX") == 0 ||
@@ -9149,7 +9413,7 @@ static int command_records_tracking(Client *c, char **argv, int argc) {
         "PING", "ECHO", "QUIT", "SHUTDOWN", "KEYS", "SCAN",
         "RANDOMKEY", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
         "LASTSAVE", "MULTI", "DISCARD", "WATCH", "UNWATCH",
-        "SELECT", "RESET", "AUTH", "HELLO", "CLIENT", "SYNC",
+        "SELECT", "RESET", "AUTH", "HELLO", "CLIENT", "CONFIG", "SYNC",
         "PSYNC", "REPLICAOF", "EXEC",
     };
     for (size_t i = 0; i < sizeof(not_data) / sizeof(not_data[0]); i++)
@@ -11630,6 +11894,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cinder: invalid port %d\n", port);
         return 1;
     }
+    g_port = port;
+    snprintf(g_data_dir, sizeof(g_data_dir), "%s", data_dir);
 
     srand((unsigned)(now_ms() ^ (long long)getpid()));
     gen_replid(g_replid);
