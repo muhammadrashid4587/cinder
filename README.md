@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.121.0.
+Version 0.122.0.
 
 ## Why
 
@@ -134,6 +134,7 @@ OK
 | `GEORADIUS key longitude latitude radius <m \| km \| ft \| mi> [WITHCOORD] [WITHDIST] [WITHHASH] [COUNT count [ANY]] [ASC \| DESC] [STORE key \| STOREDIST key]`, `GEORADIUSBYMEMBER key member radius <m \| km \| ft \| mi> [same options]` | The legacy radius search, as in Redis: the same search as `GEOSEARCH` with a positional centre (`GEORADIUSBYMEMBER` takes the centre from a member), plus `STORE` (stores the hits at the destination with their geohash scores) and `STOREDIST` (stores them with their distances in the radius unit as scores) — either overwrites the destination whatever it held and clears its TTL, an empty result deletes it, and the destination may be the source key itself; `STORE` / `STOREDIST` answer the number of members stored and cannot be combined with the `WITH*` options |
 | `GEORADIUS_RO key longitude latitude radius <m \| km \| ft \| mi> [WITHCOORD] [WITHDIST] [WITHHASH] [COUNT count [ANY]] [ASC \| DESC]`, `GEORADIUSBYMEMBER_RO key member radius <m \| km \| ft \| mi> [same options]` | The read-only variants of the legacy radius search, as in Redis: exactly the same search as `GEORADIUS` / `GEORADIUSBYMEMBER` — same positional centre, same `WITH*` options, `COUNT [ANY]`, and `ASC` / `DESC` — but `STORE` and `STOREDIST` are refused with an error, so the commands never write, never log to the AOF, and never replicate, and are safe to run on a replica |
 | `HSET key field value [field value ...]` | Set fields; returns number of new fields (updates return `0` for that field) |
+| `HMSET key field value [field value ...]` | Deprecated twin of `HSET` (deprecated since Redis 4.0): sets fields the same way — creating the key, updating in place, a repeated field's last value winning, the key's TTL kept, an overwritten field's own expiry cleared — but answers `OK` instead of the new-field count; a dangling field with no value is a syntax error, and nothing is written; a write, so it is AOF-logged and replicated under its own name |
 | `MULTI`, `EXEC`, `DISCARD` | Transactions: `MULTI` queues commands (`+QUEUED` per command, nested `MULTI` is an error), `EXEC` runs the queue in order and returns one reply per command (an error inside the transaction takes its place in the array and the rest still run), `DISCARD` drops the queue; `EXEC`/`DISCARD` without `MULTI` are errors. Queued writes are invisible to other clients until `EXEC` runs, and the commands `EXEC` runs are AOF-logged and replicated individually, never `MULTI`/`EXEC` themselves |
 | `WATCH key [key ...]`, `UNWATCH` | Optimistic locking for `MULTI`/`EXEC`: `WATCH` records the version each key has right now (0 when it does not exist); if any watched key is created, modified, deleted, expired, or flushed away before `EXEC`, `EXEC` aborts with a nil array and the queue never runs. `UNWATCH` clears the watch set, as do `EXEC` and `DISCARD`; `WATCH` inside `MULTI` is an error, while `UNWATCH` inside `MULTI` queues and runs at `EXEC`, as in real Redis. A write that changes nothing (SADD of a member already present, HSET of an identical value) does not invalidate a watch. A watched key that did not exist, was created and deleted again before `EXEC`, still aborts: the deletion leaves a tombstone version behind (the last 1024 deleted keys are remembered), so the round trip reads as a change |
 | `HGET key field` | Field value (`nil` when missing) |
@@ -2896,4 +2897,26 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       `MULTI` it queues and runs at `EXEC`, as in Redis.
       `COMMAND` lists it. Next: keep auditing the other
       families — the deprecated `HMSET` (hash), and `FLUSHDB` /
+      `RANDOMKEY` (generic) are still missing.
+- [x] `HMSET` (0.122.0): the hash audit's last missing ordinary
+      command, and the deprecated one — deprecated since Redis
+      4.0, when `HSET` grew multiple field/value pairs, but old
+      clients still send it. `HMSET key field value [field value
+      ...]` writes exactly as `HSET` does (creating the key,
+      updating in place, a repeated field's last value winning,
+      the key's TTL kept, an overwritten field's own expiry
+      cleared, `WRONGTYPE` on a non-hash key), but answers `OK`
+      instead of the new-field count, as in Redis. A dangling
+      field with no value is a syntax error rather than a
+      wrong-argument count — the one place its argument checking
+      differs from `HSET`'s — and writes nothing, since the check
+      runs before any field is set; too few arguments is the
+      usual wrong-argument error naming `hmset`. It shares
+      `HSET`'s handler and store path, so there is no second
+      write implementation to drift. A write, so it is
+      AOF-logged and replicated under its own name (replay and
+      replicas run the same handler), invalidates a `WATCH`
+      through the usual store version bump, and inside `MULTI`
+      it queues and runs at `EXEC`, as in Redis. `COMMAND` lists
+      it. Next: keep auditing the other families — `FLUSHDB` /
       `RANDOMKEY` (generic) are still missing.

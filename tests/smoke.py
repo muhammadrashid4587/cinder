@@ -1597,6 +1597,35 @@ def main():
               c.cmd("HRANDFIELD", "after", "2", "WITHVALUES"), wrongtype)
         check("COMMAND lists HRANDFIELD",
               "HRANDFIELD" in c.cmd("COMMAND"), True)
+        # HMSET: HSET's deprecated twin. Same writes (creating the
+        # key, updating in place, a repeated field's last value
+        # winning, the key TTL kept, a field's own expiry cleared),
+        # but the reply is OK, a dangling field is a syntax error,
+        # and too few arguments is the usual wrong-argument error.
+        check("HMSET new hash", c.cmd("HMSET", "hmsetkey", "a", "1", "b", "2"), "OK")
+        check("HMSET contents", c.cmd("HGETALL", "hmsetkey"), ["a", "1", "b", "2"])
+        check("HMSET update", c.cmd("HMSET", "hmsetkey", "a", "1b", "c", "3"), "OK")
+        check("HMSET repeated field", c.cmd("HMSET", "hmsetkey", "d", "4", "d", "4b"), "OK")
+        check("HMSET contents after", c.cmd("HGETALL", "hmsetkey"),
+              ["a", "1b", "b", "2", "c", "3", "d", "4b"])
+        check("HMSET lowercase", c.cmd("hmset", "hmsetkey", "e", "5"), "OK")
+        check("PEXPIRE hmsetkey", c.cmd("PEXPIRE", "hmsetkey", "60000"), 1)
+        check("HEXPIRE hmsetkey b", c.cmd("HEXPIRE", "hmsetkey", "60", "FIELDS", "1", "b"), [1])
+        check("HMSET same value", c.cmd("HMSET", "hmsetkey", "b", "2"), "OK")
+        check("HMSET clears field TTL", c.cmd("HTTL", "hmsetkey", "FIELDS", "1", "b"), [-1])
+        check("HMSET keeps key TTL", 0 < c.cmd("PTTL", "hmsetkey") <= 60000, True)
+        check("HMSET dangling after pair", c.cmd("HMSET", "hmsetkey", "f", "6", "g"),
+              ("error", "ERR syntax error"))
+        check("HMSET no partial write", c.cmd("HEXISTS", "hmsetkey", "f"), 0)
+        check("HMSET wrong args", c.cmd("HMSET", "hmsetkey", "f"),
+              ("error", "ERR wrong number of arguments for 'hmset' command"))
+        check("HMSET too few args", c.cmd("HMSET", "hmsetkey"),
+              ("error", "ERR wrong number of arguments for 'hmset' command"))
+        check("HMSET no args", c.cmd("HMSET"),
+              ("error", "ERR wrong number of arguments for 'hmset' command"))
+        check("HMSET wrongtype", c.cmd("HMSET", "after", "f", "v"), wrongtype)
+        check("COMMAND lists HMSET", "HMSET" in c.cmd("COMMAND"), True)
+        check("HMSET cleanup", c.cmd("DEL", "hmsetkey"), 1)
         check("GET hash wrongtype", c.cmd("GET", "myhash"), wrongtype)
         check("LPUSH hash wrongtype", c.cmd("LPUSH", "myhash", "x"), wrongtype)
         check("SADD hash wrongtype", c.cmd("SADD", "myhash", "x"), wrongtype)
@@ -6541,7 +6570,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.121.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.122.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -6627,6 +6656,7 @@ def main():
         check("repl live ZADD zset2", p.cmd("ZADD", "repz2", "10", "a", "1", "c"), 2)
         check("repl live PFADD", p.cmd("PFADD", "rephll", "d"), 1)
         check("repl live HEXPIRE", p.cmd("HEXPIRE", "rephash", "60", "FIELDS", "1", "f1"), [1])
+        check("repl live HMSET", p.cmd("HMSET", "rephash", "f3", "v3"), "OK")
         check("repl live ZUNIONSTORE", p.cmd("ZUNIONSTORE", "repunion", "2", "repzset", "repz2"), 3)
         check("repl live ZDIFFSTORE", p.cmd("ZDIFFSTORE", "repdiff", "2", "repzset", "repz2"), 1)
         check("repl live ZREMRANGEBYSCORE", p.cmd("ZREMRANGEBYSCORE", "repzset", "1", "2"), 2)
@@ -6654,6 +6684,8 @@ def main():
         check("repl streamed list", r.cmd("LRANGE", "replist", "0", "-1"),
               ["front", "x", "y", "z"])
         check("repl streamed HEXPIRE", 55 <= r.cmd("HTTL", "rephash", "FIELDS", "1", "f1")[0] <= 60, True)
+        check("repl streamed HMSET", r.cmd("HGETALL", "rephash"),
+              ["f1", "v1", "f2", "v2", "f3", "v3"])
         # Replication offsets: the primary counts forwarded stream bytes,
         # the replica tracks the same position, and PSYNC answers
         # FULLRESYNC (no backlog yet) then a full sync.
@@ -6802,7 +6834,8 @@ def main():
         check("repl AOF reload list", r.cmd("LRANGE", "replist", "0", "-1"),
               ["front", "x", "y", "z"])
         check("repl AOF reload no detached key", r.cmd("GET", "afterdetach"), None)
-        check("repl AOF reload hash", r.cmd("HGETALL", "rephash"), ["f1", "v1", "f2", "v2"])
+        check("repl AOF reload hash", r.cmd("HGETALL", "rephash"),
+              ["f1", "v1", "f2", "v2", "f3", "v3"])
         r.cmd("SHUTDOWN")
         r.close()
         replica.wait(timeout=5)

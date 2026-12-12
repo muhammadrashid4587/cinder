@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.121.0"
+#define CINDER_VERSION "0.122.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -5060,9 +5060,21 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         stream_consumer_info_free(infos, n);
         return 0;
     }
-    if (strcasecmp(cmd, "HSET") == 0) {
-        if (argc < 4 || (argc % 2) != 0)
-            return dbuf_error(reply, "wrong number of arguments for 'hset' command"), 0;
+    if (strcasecmp(cmd, "HSET") == 0 || strcasecmp(cmd, "HMSET") == 0) {
+        /* HMSET is HSET's deprecated twin (deprecated since Redis
+           4.0, when HSET grew multiple field/value pairs): same
+           writes, but it answers OK instead of the new-field count,
+           and a dangling field with no value is a syntax error
+           rather than a wrong-argument count, as in Redis. */
+        int hmset = strcasecmp(cmd, "HMSET") == 0;
+        if (argc < 4)
+            return dbuf_error(reply, hmset
+                ? "wrong number of arguments for 'hmset' command"
+                : "wrong number of arguments for 'hset' command"), 0;
+        if ((argc % 2) != 0)
+            return dbuf_error(reply, hmset
+                ? "syntax error"
+                : "wrong number of arguments for 'hset' command"), 0;
         long long added = 0;
         for (int i = 2; i < argc; i += 2) {
             long long rc = store_hset(g_store, argv[1], argv[i], argv[i + 1]);
@@ -5073,9 +5085,12 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             added += rc;
         }
         if (g_max_entries) store_evict_lru(g_store, g_max_entries);
-        dbuf_int(reply, added);
+        if (hmset) dbuf_simple(reply, "OK");
+        else dbuf_int(reply, added);
         /* Log even when every field already existed: an update still
-           changes state and must reach the AOF. */
+           changes state and must reach the AOF. HMSET is logged and
+           replicated under its own name; replay and replicas run
+           this same handler. */
         return 1;
     }
     if (strcasecmp(cmd, "HGET") == 0) {
@@ -7231,7 +7246,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "GEOSEARCH", "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER",
             "GEORADIUS_RO", "GEORADIUSBYMEMBER_RO",
             "HSET", "HGET", "HDEL", "HEXISTS", "HLEN", "HSTRLEN", "HGETALL",
-            "HMGET", "HSETNX", "HINCRBY", "HKEYS", "HVALS", "HRANDFIELD",
+            "HMSET", "HMGET", "HSETNX", "HINCRBY", "HKEYS", "HVALS", "HRANDFIELD",
             "HINCRBYFLOAT", "HSCAN",
             "HEXPIRE", "HPEXPIRE", "HEXPIREAT", "HPEXPIREAT",
             "HTTL", "HPTTL", "HPERSIST",
