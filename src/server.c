@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.122.0"
+#define CINDER_VERSION "0.123.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -2090,6 +2090,26 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         if (ms == -1) return dbuf_int(reply, -1), 0;
         dbuf_int(reply, strcasecmp(cmd, "TTL") == 0 ? ms / 1000 : ms);
         return 0;
+    }
+    if (strcasecmp(cmd, "PERSIST") == 0) {
+        /* PERSIST key — remove the key's expiry, whatever type it
+           holds, answering 1 when a timeout was actually removed
+           and 0 when the key is missing (or expired) or has no
+           expiry to remove, as in Redis. Only a real removal is a
+           mutation: the no-op answers change nothing, so they are
+           not AOF-logged or replicated and do not invalidate a
+           WATCH — the same rule GETEX PERSIST already follows.
+           store_expire alone cannot decide this, since it answers
+           1 when the key already has exactly the expiry asked for
+           (-1 included), so the current TTL is checked first. */
+        if (argc != 2) return dbuf_error(reply, "wrong number of arguments for 'persist' command"), 0;
+        if (store_ttl_ms(g_store, argv[1]) < 0) {
+            dbuf_int(reply, 0);
+            return 0;
+        }
+        store_expire(g_store, argv[1], -1);
+        dbuf_int(reply, 1);
+        return 1;
     }
     if (strcasecmp(cmd, "INCR") == 0 || strcasecmp(cmd, "DECR") == 0 ||
         strcasecmp(cmd, "INCRBY") == 0 || strcasecmp(cmd, "DECRBY") == 0) {
@@ -7236,7 +7256,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             "MSET", "MGET", "GETDEL", "GETEX",
             "SETNX", "SETEX", "GETSET", "APPEND", "STRLEN",
             "GETRANGE", "SETRANGE", "SETBIT", "GETBIT", "BITCOUNT", "BITOP", "BITFIELD",
-            "DEL", "EXISTS", "TYPE", "RENAME", "RENAMENX", "COPY", "UNLINK", "OBJECT", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "INCR", "DECR",
+            "DEL", "EXISTS", "TYPE", "RENAME", "RENAMENX", "COPY", "UNLINK", "OBJECT", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "PERSIST", "INCR", "DECR",
             "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
             "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM", "LPOS", "LREM",
             "LMOVE", "BLMOVE", "RPOPLPUSH", "BRPOPLPUSH", "LMPOP", "BLMPOP", "BLPOP", "BRPOP",

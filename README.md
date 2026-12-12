@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.122.0.
+Version 0.123.0.
 
 ## Why
 
@@ -86,6 +86,7 @@ OK
 | `EXPIRE key s [NX \| XX \| GT \| LT]`, `PEXPIRE key ms [NX \| XX \| GT \| LT]` | Set a TTL, with the Redis 7 conditions: `NX` only when the key has no expiry, `XX` only when it has one, `GT` only when the new expiry is later than the current one, `LT` only when it is earlier (a key with no expiry counts as infinite, so `GT` never accepts it and `LT` always does); answers `1` when the expiry was set, `0` when the key is missing or the condition was not met, and a condition not met changes nothing, so it is not logged and does not invalidate a `WATCH` |
 | `EXPIREAT key unix-time-s [NX \| XX \| GT \| LT]`, `PEXPIREAT key unix-time-ms [NX \| XX \| GT \| LT]` | The same expiry, as an absolute Unix time (seconds / milliseconds) instead of a relative one, with the same `NX` / `XX` / `GT` / `LT` conditions; an absolute time already past deletes the key at once and answers `1`, as in Redis; a time too large to convert to milliseconds is an error |
 | `TTL key`, `PTTL key` | Remaining TTL (`-2` missing, `-1` no expiry) |
+| `PERSIST key` | Remove the key's expiry, whatever type it holds; answers `1` when a timeout was actually removed, `0` when the key is missing or has no expiry — and that no-op changes nothing, so it is not logged or replicated and does not invalidate a `WATCH` |
 | `INCR`, `DECR`, `INCRBY`, `DECRBY` | Integer counters; preserves TTL |
 | `LPUSH key e [e ...]`, `RPUSH key e [e ...]` | Push to head / tail; creates the list; returns new length |
 | `LPOP key [count]`, `RPOP key [count]` | Pop from head / tail; popping the last element deletes the key. The bare form answers one element as a bulk string (`nil` bulk when missing); with `count` (Redis 6.2) it pops up to `count` elements and answers them as an array in pop order (head-first for `LPOP`, tail-first for `RPOP`), a count past the end pops the whole list, and a partial pop preserves the TTL. A missing key with a count, and `count` 0 against an existing list, answer a nil array (not an empty array); `count` 0 against a wrong-type key is still `WRONGTYPE`, and a negative count is `value is out of range, must be positive`. Only a pop that removed something is AOF-logged and replicated (as the raw command, which replays deterministically) and invalidates a `WATCH`; a nil pop logs nothing |
@@ -2919,4 +2920,24 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       through the usual store version bump, and inside `MULTI`
       it queues and runs at `EXEC`, as in Redis. `COMMAND` lists
       it. Next: keep auditing the other families — `FLUSHDB` /
+      `RANDOMKEY` (generic) are still missing.
+
+- [x] `PERSIST` (0.123.0): the generic audit's smallest missing
+      ordinary command — `GETEX ... PERSIST` and `HPERSIST`
+      existed, but the plain key-level `PERSIST` did not.
+      `PERSIST key` removes the key's expiry, whatever type it
+      holds, answering `1` when a timeout was actually removed
+      and `0` when the key is missing (or expired) or has no
+      expiry to remove, as in Redis. Only a real removal is a
+      mutation: it is AOF-logged and replicated under its own
+      name (replay and replicas run the same handler) and
+      invalidates a `WATCH` through the usual store version
+      bump, while the no-op answers change nothing, so they log
+      and replicate nothing and leave a `WATCH` alone — the same
+      rule `GETEX PERSIST` already followed. The handler checks
+      the current TTL before calling `store_expire`, which on
+      its own answers `1` when the key already has exactly the
+      expiry asked for, `-1` included. Inside `MULTI` it queues
+      and runs at `EXEC`, as in Redis. `COMMAND` lists it. Next:
+      keep auditing the other families — `FLUSHDB` /
       `RANDOMKEY` (generic) are still missing.
