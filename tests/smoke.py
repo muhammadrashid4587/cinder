@@ -1087,8 +1087,11 @@ def main():
               ("error", "ERR syntax error"))
         check("SORT unknown option", c.cmd("SORT", "sort:l", "BOGUS"),
               ("error", "ERR syntax error"))
-        check("SORT BY not yet", c.cmd("SORT", "sort:l", "BY", "w:*"),
-              ("error", "ERR syntax error"))
+        # BY with every weight missing: all scores are 0, so the
+        # member-name tie-break decides.
+        check("SORT BY all weights missing",
+              c.cmd("SORT", "sort:l", "BY", "w:*"),
+              ["-1", "10", "2", "2.5"])
         check("SORT source untouched", c.cmd("LRANGE", "sort:l", "0", "-1"),
               ["10", "2", "-1", "2.5"])
         check("SADD sort:s", c.cmd("SADD", "sort:s", "3", "1", "20"), 3)
@@ -1171,6 +1174,146 @@ def main():
         check("MULTI sort", c.cmd("MULTI"), "OK")
         check("MULTI SORT queued", c.cmd("SORT", "sort:s", "DESC"), "QUEUED")
         check("EXEC sort", c.cmd("EXEC"), [["20", "3", "1"]])
+        # SORT BY/GET patterns: external weights and values, hash
+        # fields via ->, GET # for the element itself, and
+        # BY nosort to keep the native order.
+        check("RPUSH sort:ids", c.cmd("RPUSH", "sort:ids", "1", "2", "3", "4"), 4)
+        check("SET w:1", c.cmd("SET", "w:1", "30"), "OK")
+        check("SET w:2", c.cmd("SET", "w:2", "10"), "OK")
+        check("SET w:4", c.cmd("SET", "w:4", "20"), "OK")
+        # w:3 is missing, so its weight is 0 and it sorts first.
+        check("SORT BY weights", c.cmd("SORT", "sort:ids", "BY", "w:*"),
+              ["3", "2", "4", "1"])
+        check("SORT BY weights DESC",
+              c.cmd("SORT", "sort:ids", "BY", "w:*", "DESC"),
+              ["1", "4", "2", "3"])
+        check("SORT BY weights LIMIT",
+              c.cmd("SORT", "sort:ids", "BY", "w:*", "LIMIT", "1", "2"),
+              ["2", "4"])
+        check("SORT BY missing pattern", c.cmd("SORT", "sort:ids", "BY"),
+              ("error", "ERR syntax error"))
+        check("SORT GET missing pattern", c.cmd("SORT", "sort:ids", "GET"),
+              ("error", "ERR syntax error"))
+        # A wrong-type weight counts as missing, not an error.
+        check("RPUSH w:3", c.cmd("RPUSH", "w:3", "x"), 1)
+        check("SORT BY wrong-type weight",
+              c.cmd("SORT", "sort:ids", "BY", "w:*"), ["3", "2", "4", "1"])
+        check("DEL w:3", c.cmd("DEL", "w:3"), 1)
+        # A non-numeric weight is the scores error, over the whole
+        # key even when LIMIT would return nothing.
+        check("SET w:2 heavy", c.cmd("SET", "w:2", "heavy"), "OK")
+        check("SORT BY non-numeric weight",
+              c.cmd("SORT", "sort:ids", "BY", "w:*"),
+              ("error", "ERR One or more scores can't be converted into double"))
+        check("SORT BY non-numeric LIMIT 0 still errors",
+              c.cmd("SORT", "sort:ids", "BY", "w:*", "LIMIT", "0", "0"),
+              ("error", "ERR One or more scores can't be converted into double"))
+        check("SET w:2 back", c.cmd("SET", "w:2", "10"), "OK")
+        # ALPHA BY compares the external values bytewise, a missing
+        # one sorting before any present one.
+        check("SET name:1", c.cmd("SET", "name:1", "pear"), "OK")
+        check("SET name:2", c.cmd("SET", "name:2", "apple"), "OK")
+        check("SET name:4", c.cmd("SET", "name:4", "kiwi"), "OK")
+        check("SORT BY name ALPHA",
+              c.cmd("SORT", "sort:ids", "BY", "name:*", "ALPHA"),
+              ["3", "2", "4", "1"])
+        # Hash fields: BY user:*->score, GET user:*->name.
+        check("HSET user:1", c.cmd("HSET", "user:1", "score", "5", "name", "ann"), 2)
+        check("HSET user:2", c.cmd("HSET", "user:2", "score", "1", "name", "bob"), 2)
+        check("HSET user:3", c.cmd("HSET", "user:3", "score", "9"), 1)
+        check("HSET user:4", c.cmd("HSET", "user:4", "score", "3", "name", "dee"), 2)
+        check("SORT BY hash field",
+              c.cmd("SORT", "sort:ids", "BY", "user:*->score"),
+              ["2", "4", "1", "3"])
+        check("SORT GET hash field",
+              c.cmd("SORT", "sort:ids", "BY", "user:*->score",
+                    "GET", "user:*->name"),
+              ["bob", "dee", "ann", None])
+        check("SORT GET # and hash field",
+              c.cmd("SORT", "sort:ids", "BY", "user:*->score",
+                    "GET", "#", "GET", "user:*->name"),
+              ["2", "bob", "4", "dee", "1", "ann", "3", None])
+        # GET external strings: missing and wrong-type lookups are
+        # nil, a pattern with no * is nil, GET # is the element.
+        check("SET obj:1", c.cmd("SET", "obj:1", "one"), "OK")
+        check("SET obj:2", c.cmd("SET", "obj:2", "two"), "OK")
+        check("SET obj:4", c.cmd("SET", "obj:4", "four"), "OK")
+        check("RPUSH obj:3", c.cmd("RPUSH", "obj:3", "y"), 1)
+        check("SORT BY GET objects",
+              c.cmd("SORT", "sort:ids", "BY", "w:*", "GET", "obj:*"),
+              [None, "two", "four", "one"])
+        check("SORT GET # only",
+              c.cmd("SORT", "sort:ids", "BY", "w:*", "GET", "#"),
+              ["3", "2", "4", "1"])
+        check("SORT GET fixed pattern",
+              c.cmd("SORT", "sort:ids", "BY", "w:*", "GET", "obj:1",
+                    "LIMIT", "0", "2"),
+              [None, None])
+        check("DEL obj:3", c.cmd("DEL", "obj:3"), 1)
+        # BY nosort keeps native order (and needs no numeric
+        # elements); DESC reverses it. Any pattern without *
+        # behaves the same.
+        check("SORT BY nosort words",
+              c.cmd("SORT", "sort:words", "BY", "nosort"),
+              ["pear", "apple"])
+        check("SORT BY nosort DESC",
+              c.cmd("SORT", "sort:words", "BY", "nosort", "DESC"),
+              ["apple", "pear"])
+        check("SORT BY constant pattern",
+              c.cmd("SORT", "sort:words", "BY", "whatever", "GET", "#"),
+              ["pear", "apple"])
+        check("SORT zset BY nosort score order",
+              c.cmd("SORT", "sort:z", "BY", "nosort"), ["4", "30"])
+        check("SORT zset BY nosort DESC",
+              c.cmd("SORT", "sort:z", "BY", "nosort", "DESC"), ["30", "4"])
+        # A set has no native order, so BY nosort with STORE
+        # forces ALPHA, as in Redis.
+        check("SADD sort:ns",
+              c.cmd("SADD", "sort:ns", "banana", "apple", "cherry"), 3)
+        check("SORT set BY nosort STORE",
+              c.cmd("SORT", "sort:ns", "BY", "nosort", "STORE", "sort:nsout"), 3)
+        check("SORT set BY nosort stored alpha",
+              c.cmd("LRANGE", "sort:nsout", "0", "-1"),
+              ["apple", "banana", "cherry"])
+        check("SORT set BY nosort STORE DESC",
+              c.cmd("SORT", "sort:ns", "BY", "nosort", "DESC",
+                    "STORE", "sort:nsout"), 3)
+        check("SORT set BY nosort stored DESC",
+              c.cmd("LRANGE", "sort:nsout", "0", "-1"),
+              ["cherry", "banana", "apple"])
+        # STORE with GET stores the fetched values, a nil as an
+        # empty string, and answers how many were stored.
+        check("SORT BY GET STORE",
+              c.cmd("SORT", "sort:ids", "BY", "w:*", "GET", "obj:*",
+                    "STORE", "sort:gout"), 4)
+        check("SORT BY GET stored",
+              c.cmd("LRANGE", "sort:gout", "0", "-1"),
+              ["", "two", "four", "one"])
+        # Repeating it reproduces the destination, so it does not
+        # invalidate a WATCH on it.
+        check("WATCH sort:gout", c.cmd("WATCH", "sort:gout"), "OK")
+        check("SORT BY GET STORE identical",
+              c.cmd("SORT", "sort:ids", "BY", "w:*", "GET", "obj:*",
+                    "STORE", "sort:gout"), 4)
+        check("MULTI sort gout watch", c.cmd("MULTI"), "OK")
+        check("MULTI sort gout SET queued",
+              c.cmd("SET", "sort:tx", "1"), "QUEUED")
+        check("EXEC identical GET STORE watch runs", c.cmd("EXEC"), ["OK"])
+        check("DEL sort:tx gout", c.cmd("DEL", "sort:tx"), 1)
+        # The destination may be a GET key: values are copied out
+        # before it is overwritten.
+        check("SORT GET STORE over GET key",
+              c.cmd("SORT", "sort:ids", "BY", "w:*", "GET", "obj:*",
+                    "STORE", "obj:2"), 4)
+        check("SORT GET STORE over GET key list",
+              c.cmd("LRANGE", "obj:2", "0", "-1"),
+              ["", "two", "four", "one"])
+        check("SORT BY/GET cleanup",
+              c.cmd("DEL", "sort:ids", "w:1", "w:2", "w:4",
+                    "name:1", "name:2", "name:4",
+                    "user:1", "user:2", "user:3", "user:4",
+                    "obj:1", "obj:2", "obj:4",
+                    "sort:ns", "sort:nsout", "sort:gout"), 17)
         check("SORT cleanup",
               c.cmd("DEL", "sort:l", "sort:s", "sort:z", "sort:words",
                     "sort:str", "sort:h", "sort:dest"), 7)
@@ -6871,7 +7014,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.127.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.128.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

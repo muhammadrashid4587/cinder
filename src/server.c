@@ -41,7 +41,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.127.0"
+#define CINDER_VERSION "0.128.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -334,22 +334,82 @@ static int cmp_zunion_entry(const void *a, const void *b) {
     return strcmp(x->member, y->member);
 }
 
+/* One element of a SORT, with the external BY value it sorts by
+   (NULL when there is no BY pattern or the lookup missed) and its
+   original position, the final tie-break so duplicate members keep
+   their relative order. */
+struct sort_entry {
+    char *member;
+    char *byval;
+    double score;
+    size_t orig;
+};
+
 /* qsort comparators for SORT, both ascending (DESC is served by
    walking the sorted array backwards, so it is the exact reverse of
-   ASC): ALPHA compares member names bytewise; the numeric form
-   compares the parsed scores and breaks ties by member name, so
-   equal scores still order deterministically (Redis leaves the
-   order of equal scores unspecified). */
+   ASC): ALPHA compares the BY values bytewise when a BY pattern
+   supplied them (a missing BY value sorts before any present one,
+   as in Redis), else the member names; the numeric form compares
+   the parsed scores. Both break ties by member name, then original
+   position, so the order is deterministic (Redis leaves the order
+   of equal scores unspecified). */
 static int cmp_sort_alpha(const void *a, const void *b) {
-    const struct zunion_entry *x = a, *y = b;
-    return strcmp(x->member, y->member);
+    const struct sort_entry *x = a, *y = b;
+    int c;
+    if (x->byval || y->byval) {
+        if (!x->byval) return -1;
+        if (!y->byval) return 1;
+        c = strcmp(x->byval, y->byval);
+    } else {
+        c = strcmp(x->member, y->member);
+    }
+    if (c != 0) return c;
+    c = strcmp(x->member, y->member);
+    if (c != 0) return c;
+    return x->orig < y->orig ? -1 : x->orig > y->orig;
 }
 
 static int cmp_sort_numeric(const void *a, const void *b) {
-    const struct zunion_entry *x = a, *y = b;
+    const struct sort_entry *x = a, *y = b;
     if (x->score < y->score) return -1;
     if (x->score > y->score) return 1;
-    return strcmp(x->member, y->member);
+    int c = strcmp(x->member, y->member);
+    if (c != 0) return c;
+    return x->orig < y->orig ? -1 : x->orig > y->orig;
+}
+
+/* SORT BY/GET pattern lookup, as in Redis: the pattern "#" is the
+   element itself; otherwise the first '*' is replaced by the
+   element to name a key, and a "->field" after the '*' (with a
+   non-empty field) reads that field of the hash at the key instead
+   of the string at the key. A pattern with no '*' (other than "#")
+   names nothing. Returns a malloc'd copy of the value, or NULL
+   when the key or field is missing or holds the wrong type. */
+static char *sort_lookup(const char *pattern, const char *member) {
+    if (strcmp(pattern, "#") == 0) return strdup(member);
+    const char *star = strchr(pattern, '*');
+    if (!star) return NULL;
+    const char *arrow = strstr(star + 1, "->");
+    const char *field = NULL;
+    size_t postfix_len;
+    if (arrow && arrow[2] != '\0') {
+        field = arrow + 2;
+        postfix_len = (size_t)(arrow - (star + 1));
+    } else {
+        postfix_len = strlen(star + 1);
+    }
+    size_t prefix_len = (size_t)(star - pattern);
+    size_t member_len = strlen(member);
+    char *key = malloc(prefix_len + member_len + postfix_len + 1);
+    if (!key) return NULL;
+    memcpy(key, pattern, prefix_len);
+    memcpy(key + prefix_len, member, member_len);
+    memcpy(key + prefix_len + member_len, star + 1, postfix_len);
+    key[prefix_len + member_len + postfix_len] = '\0';
+    char *val = field ? store_hget(g_store, key, field)
+                      : store_get(g_store, key);
+    free(key);
+    return val;
 }
 
 /* ---------- command dispatch ----------
@@ -7251,40 +7311,60 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         return 0;
     }
     if (strcasecmp(cmd, "SORT") == 0) {
-        /* SORT key [LIMIT offset count] [ASC | DESC] [ALPHA]
+        /* SORT key [BY pattern] [LIMIT offset count]
+           [GET pattern ...] [ASC | DESC] [ALPHA]
            [STORE destination] — the elements of a list, set, or
            sorted set in sorted order, as in Redis. The default
-           order is numeric ascending: every element must parse as
-           a double, and one that does not is Redis's "One or more
-           scores can't be converted into double" error (checked
-           over the whole key, before LIMIT applies, as in Redis).
-           ALPHA compares bytewise instead, DESC is the exact
-           reverse of ASC, and equal numeric scores break ties by
-           member name so the order is deterministic. LIMIT skips
-           offset elements of the ordered result and returns at
-           most count (a negative count means all the rest, a
-           negative offset is clamped to 0, as in Redis). A missing
-           key answers an empty array; a string, hash, or stream
-           key is WRONGTYPE. Options may come in any order and the
-           last of a repeated option wins, as in Redis. STORE
-           writes the ordered slice to the destination as a list —
-           overwriting whatever it held, clearing its TTL, deleting
-           it when the slice is empty — and answers the slice
-           length instead of the elements; the destination may be
-           the source key, since the elements are copied out before
-           it is touched. Only a real change is a mutation: a STORE
-           that reproduces the destination list exactly (same
-           elements in order, no TTL to clear), or an empty slice
-           stored to a missing destination, changes nothing, so it
-           is not AOF-logged or replicated and invalidates no
-           WATCH, like the no-op SDIFFSTORE. A plain SORT is a read.
-           BY and GET patterns are not implemented yet and are a
-           syntax error, like any other unknown option. */
+           order is numeric ascending: every element (or, with BY,
+           every external weight) must parse as a double, and one
+           that does not is Redis's "One or more scores can't be
+           converted into double" error (checked over the whole
+           key, before LIMIT applies, as in Redis). BY pattern
+           sorts by the external values the pattern names (first
+           '*' replaced by the element, "->field" after it reading
+           a hash field); a missing or wrong-type weight counts as
+           0 numerically and sorts before any present value under
+           ALPHA. A BY pattern with no '*' (BY nosort) skips
+           sorting: a list keeps its order, a sorted set its score
+           order, DESC reversing either, and a set stored with
+           STORE is forced ALPHA, as in Redis, so the stored list
+           is deterministic. Each GET pattern answers one value
+           per element in the slice, in pattern order ("#" is the
+           element itself, a missing or wrong-type lookup, or a
+           pattern with no '*', is nil); without GET the elements
+           themselves are answered. ALPHA compares bytewise
+           instead, DESC is the exact reverse of ASC, and equal
+           scores break ties by member name so the order is
+           deterministic. LIMIT skips offset elements of the
+           ordered result and returns at most count (a negative
+           count means all the rest, a negative offset is clamped
+           to 0, as in Redis). A missing key answers an empty
+           array; a string, hash, or stream key is WRONGTYPE.
+           Options may come in any order and the last of a
+           repeated option wins, as in Redis (GET accumulates).
+           STORE writes the answered values to the destination as
+           a list — overwriting whatever it held, clearing its
+           TTL, deleting it when the slice is empty, a nil GET
+           stored as an empty string, as in Redis — and answers
+           how many values were stored; the destination may be
+           the source key or a BY/GET key, since every value is
+           copied out before it is touched. Only a real change is
+           a mutation: a STORE that reproduces the destination
+           list exactly (same values in order, no TTL to clear),
+           or an empty slice stored to a missing destination,
+           changes nothing, so it is not AOF-logged or replicated
+           and invalidates no WATCH, like the no-op SDIFFSTORE.
+           A plain SORT is a read. */
         if (argc < 2)
             return dbuf_error(reply, "wrong number of arguments for 'sort' command"), 0;
         long long limit_offset = 0, limit_count = -1;
-        int desc = 0, alpha = 0;
+        int desc = 0, alpha = 0, dontsort = 0;
         const char *store_dest = NULL;
+        const char *by_pattern = NULL;
+        const char **get_patterns = malloc((size_t)argc * sizeof(*get_patterns));
+        if (!get_patterns)
+            return dbuf_error(reply, "out of memory"), 0;
+        int nget = 0;
         for (int i = 2; i < argc; i++) {
             if (strcasecmp(argv[i], "ASC") == 0) {
                 desc = 0;
@@ -7293,17 +7373,37 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             } else if (strcasecmp(argv[i], "ALPHA") == 0) {
                 alpha = 1;
             } else if (strcasecmp(argv[i], "LIMIT") == 0) {
-                if (i + 2 >= argc)
+                if (i + 2 >= argc) {
+                    free(get_patterns);
                     return dbuf_error(reply, "syntax error"), 0;
+                }
                 if (!parse_ll(argv[i + 1], &limit_offset) ||
-                    !parse_ll(argv[i + 2], &limit_count))
+                    !parse_ll(argv[i + 2], &limit_count)) {
+                    free(get_patterns);
                     return dbuf_error(reply, "value is not an integer or out of range"), 0;
+                }
                 i += 2;
             } else if (strcasecmp(argv[i], "STORE") == 0) {
-                if (i + 1 >= argc)
+                if (i + 1 >= argc) {
+                    free(get_patterns);
                     return dbuf_error(reply, "syntax error"), 0;
+                }
                 store_dest = argv[++i];
+            } else if (strcasecmp(argv[i], "BY") == 0) {
+                if (i + 1 >= argc) {
+                    free(get_patterns);
+                    return dbuf_error(reply, "syntax error"), 0;
+                }
+                by_pattern = argv[++i];
+                dontsort = strchr(by_pattern, '*') == NULL;
+            } else if (strcasecmp(argv[i], "GET") == 0) {
+                if (i + 1 >= argc) {
+                    free(get_patterns);
+                    return dbuf_error(reply, "syntax error"), 0;
+                }
+                get_patterns[nget++] = argv[++i];
             } else {
+                free(get_patterns);
                 return dbuf_error(reply, "syntax error"), 0;
             }
         }
@@ -7321,35 +7421,59 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
                               &members, &scores, &n);
             free(scores); /* SORT orders by the members, not scores */
         } else if (t != 0) {
+            free(get_patterns);
             return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
         }
-        if (rc == -1)
+        if (rc == -1) {
             /* Unreachable: the type check above already rejected
                non-sortable keys, and the loop is single-threaded. */
+            free(get_patterns);
             return dbuf_error(reply, "WRONGTYPE Operation against a key holding the wrong kind of value"), 0;
-        if (rc == -2)
+        }
+        if (rc == -2) {
+            free(get_patterns);
             return dbuf_error(reply, "out of memory"), 0;
-        struct zunion_entry *entries = NULL;
+        }
+        /* A set has no order to keep, so BY nosort with STORE
+           forces an ALPHA sort of the members, as in Redis. */
+        if (dontsort && t == 3 && store_dest) {
+            dontsort = 0;
+            alpha = 1;
+            by_pattern = NULL;
+        }
+        struct sort_entry *entries = NULL;
         if (n > 0) {
-            entries = malloc(n * sizeof(*entries));
+            entries = calloc(n, sizeof(*entries));
             if (!entries) {
                 for (size_t i = 0; i < n; i++) free(members[i]);
                 free(members);
+                free(get_patterns);
                 return dbuf_error(reply, "out of memory"), 0;
             }
         }
         for (size_t i = 0; i < n; i++) {
             entries[i].member = members[i];
-            entries[i].score = 0;
-            if (!alpha && !parse_double(members[i], &entries[i].score)) {
-                for (size_t j = 0; j < n; j++) free(members[j]);
+            entries[i].orig = i;
+            if (dontsort) continue;
+            const char *weight = members[i];
+            if (by_pattern) {
+                entries[i].byval = sort_lookup(by_pattern, members[i]);
+                weight = entries[i].byval; /* NULL: score stays 0 */
+            }
+            if (!alpha && weight &&
+                !parse_double(weight, &entries[i].score)) {
+                for (size_t j = 0; j < n; j++) {
+                    free(members[j]);
+                    free(entries[j].byval);
+                }
                 free(members);
                 free(entries);
+                free(get_patterns);
                 return dbuf_error(reply, "One or more scores can't be converted into double"), 0;
             }
         }
         free(members);
-        if (n > 1)
+        if (!dontsort && n > 1)
             qsort(entries, n, sizeof(*entries),
                   alpha ? cmp_sort_alpha : cmp_sort_numeric);
         /* The LIMIT slice of the ordered result: ordered index k
@@ -7362,23 +7486,59 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             if (limit_count >= 0 && (unsigned long long)limit_count < slice)
                 slice = (size_t)limit_count;
         }
-        if (!store_dest) {
-            dbuf_array_header(reply, (long long)slice);
-            for (size_t k = 0; k < slice; k++) {
-                size_t idx = desc ? n - 1 - start - k : start + k;
-                dbuf_bulk(reply, entries[idx].member,
-                          strlen(entries[idx].member));
+        /* Materialize the answered values (the elements, or one
+           GET lookup per pattern per element, NULL for nil)
+           before STORE can overwrite a key they came from. */
+        size_t width = nget ? (size_t)nget : 1;
+        size_t nout = slice * width;
+        char **out = NULL;
+        if (nout > 0) {
+            out = calloc(nout, sizeof(*out));
+            if (!out) {
+                for (size_t i = 0; i < n; i++) {
+                    free(entries[i].member);
+                    free(entries[i].byval);
+                }
+                free(entries);
+                free(get_patterns);
+                return dbuf_error(reply, "out of memory"), 0;
             }
-            for (size_t i = 0; i < n; i++) free(entries[i].member);
-            free(entries);
+        }
+        for (size_t k = 0; k < slice; k++) {
+            size_t idx = desc ? n - 1 - start - k : start + k;
+            if (!nget) {
+                out[k] = strdup(entries[idx].member);
+            } else {
+                for (int g = 0; g < nget; g++)
+                    out[k * width + (size_t)g] =
+                        sort_lookup(get_patterns[g], entries[idx].member);
+            }
+        }
+        free(get_patterns);
+        for (size_t i = 0; i < n; i++) {
+            free(entries[i].member);
+            free(entries[i].byval);
+        }
+        free(entries);
+        if (!store_dest) {
+            dbuf_array_header(reply, (long long)nout);
+            for (size_t k = 0; k < nout; k++) {
+                if (out[k])
+                    dbuf_bulk(reply, out[k], strlen(out[k]));
+                else
+                    dbuf_null(reply);
+                free(out[k]);
+            }
+            free(out);
             return 0;
         }
         /* STORE: only a real change is written, as in SDIFFSTORE.
-           An empty slice to a missing destination, or a slice the
-           destination already holds as a list with no TTL to clear,
-           changes nothing. */
+           An empty slice to a missing destination, or values the
+           destination already holds as a list with no TTL to
+           clear, changes nothing. A nil GET is stored as an
+           empty string, as in Redis. */
         int changed = 1;
-        if (slice == 0 && store_type(g_store, store_dest) == 0) {
+        if (nout == 0 && store_type(g_store, store_dest) == 0) {
             changed = 0;
         } else if (store_type(g_store, store_dest) == 2 &&
                    store_ttl_ms(g_store, store_dest) == -1) {
@@ -7387,15 +7547,14 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
             int drc = store_lrange(g_store, store_dest, 0, -1,
                                    &dmembers, &dn);
             if (drc == -2) {
-                for (size_t i = 0; i < n; i++) free(entries[i].member);
-                free(entries);
+                for (size_t k = 0; k < nout; k++) free(out[k]);
+                free(out);
                 return dbuf_error(reply, "out of memory"), 0;
             }
-            if (drc == 0 && dn == slice) {
+            if (drc == 0 && dn == nout) {
                 changed = 0;
-                for (size_t k = 0; k < slice; k++) {
-                    size_t idx = desc ? n - 1 - start - k : start + k;
-                    if (strcmp(dmembers[k], entries[idx].member) != 0) {
+                for (size_t k = 0; k < nout; k++) {
+                    if (strcmp(dmembers[k], out[k] ? out[k] : "") != 0) {
                         changed = 1;
                         break;
                     }
@@ -7406,20 +7565,19 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
         }
         if (changed) {
             store_del(g_store, store_dest);
-            for (size_t k = 0; k < slice; k++) {
-                size_t idx = desc ? n - 1 - start - k : start + k;
+            for (size_t k = 0; k < nout; k++) {
                 if (store_rpush(g_store, store_dest,
-                                entries[idx].member) == -2) {
-                    for (size_t i = 0; i < n; i++) free(entries[i].member);
-                    free(entries);
+                                out[k] ? out[k] : "") == -2) {
+                    for (size_t j = 0; j < nout; j++) free(out[j]);
+                    free(out);
                     return dbuf_error(reply, "out of memory"), 0;
                 }
             }
             if (g_max_entries) store_evict_lru(g_store, g_max_entries);
         }
-        for (size_t i = 0; i < n; i++) free(entries[i].member);
-        free(entries);
-        dbuf_int(reply, (long long)slice);
+        for (size_t k = 0; k < nout; k++) free(out[k]);
+        free(out);
+        dbuf_int(reply, (long long)nout);
         return changed ? 1 : 0;
     }
     if (strcasecmp(cmd, "SELECT") == 0) {
