@@ -1342,6 +1342,174 @@ def main():
         check("EXEC self kill array", sk.cmd("EXEC"), [1])
         expect_closed("CLIENT KILL EXEC self closed", sk)
         sk.close()
+        # CLIENT PAUSE/UNPAUSE: hold commands unexecuted, as in
+        # Redis. ALL (the default) holds everything but CLIENT
+        # itself (and AUTH/HELLO/QUIT/RESET); WRITE holds only
+        # writes, reads keep answering. Held commands stay in
+        # order and run when the pause ends, by UNPAUSE or timeout.
+        import select as _select
+        def send_raw(cl, *args):
+            parts = [f"*{len(args)}\r\n".encode()]
+            for a in args:
+                b = str(a).encode()
+                parts.append(f"${len(b)}\r\n".encode() + b + b"\r\n")
+            cl.s.sendall(b"".join(parts))
+        def no_reply(cl, wait=0.3):
+            if cl.buf:
+                return False
+            r, _, _ = _select.select([cl.s], [], [], wait)
+            return not r
+        check("CLIENT HELP lists PAUSE",
+              any(line.startswith("PAUSE") for line in c.cmd("CLIENT", "HELP")),
+              True)
+        check("CLIENT HELP lists UNPAUSE",
+              any(line.startswith("UNPAUSE")
+                  for line in c.cmd("CLIENT", "HELP")), True)
+        check("CLIENT PAUSE no timeout", c.cmd("CLIENT", "PAUSE"),
+              unknown_client)
+        check("CLIENT PAUSE negative", c.cmd("CLIENT", "PAUSE", "-1"),
+              ("error", "ERR timeout is negative"))
+        check("CLIENT PAUSE not a number", c.cmd("CLIENT", "PAUSE", "x"),
+              ("error", "ERR value is not an integer or out of range"))
+        check("CLIENT PAUSE bogus mode",
+              c.cmd("CLIENT", "PAUSE", "100", "bogus"),
+              ("error", "ERR syntax error"))
+        check("CLIENT PAUSE extra arg",
+              c.cmd("CLIENT", "PAUSE", "100", "ALL", "extra"),
+              unknown_client)
+        check("CLIENT UNPAUSE extra arg",
+              c.cmd("CLIENT", "UNPAUSE", "x"), unknown_client)
+        check("CLIENT UNPAUSE not paused", c.cmd("CLIENT", "UNPAUSE"),
+              "OK")
+        check("CLIENT PAUSE 0", c.cmd("CLIENT", "PAUSE", "0"), "OK")
+        check("PING after PAUSE 0", c.cmd("PING"), "PONG")
+        v = Client(PORT)
+        try:
+            # ALL: another client's SET and PING wait; CLIENT on the
+            # pausing connection still answers, and UNPAUSE releases
+            # the held commands in order.
+            check("SET pause:all before", c.cmd("SET", "pause:all", "0"),
+                  "OK")
+            check("CLIENT PAUSE all", c.cmd("CLIENT", "PAUSE", "10000"),
+                  "OK")
+            send_raw(v, "SET", "pause:all", "1")
+            send_raw(v, "PING")
+            check("CLIENT PAUSE all holds SET/PING", no_reply(v), True)
+            check("CLIENT exempt during PAUSE",
+                  isinstance(c.cmd("CLIENT", "ID"), int), True)
+            check("CLIENT LIST exempt during PAUSE",
+                  "id=" in c.cmd("CLIENT", "LIST"), True)
+            check("CLIENT UNPAUSE", c.cmd("CLIENT", "UNPAUSE"), "OK")
+            check("held SET runs after UNPAUSE", v._read_reply(), "OK")
+            check("held PING runs after UNPAUSE", v._read_reply(),
+                  "PONG")
+            check("GET pause:all", c.cmd("GET", "pause:all"), "1")
+            # Pipelined behind the PAUSE on the same connection: the
+            # SET waits too, and another connection unpauses it.
+            send_raw(v, "CLIENT", "PAUSE", "10000")
+            send_raw(v, "SET", "pause:pipe", "1")
+            check("pipelined PAUSE answers", v._read_reply(), "OK")
+            check("pipelined SET held", no_reply(v), True)
+            check("UNPAUSE from other client",
+                  c.cmd("CLIENT", "UNPAUSE"), "OK")
+            check("pipelined SET runs", v._read_reply(), "OK")
+            check("GET pause:pipe", c.cmd("GET", "pause:pipe"), "1")
+            # WRITE: reads answer, writes wait, and a read pipelined
+            # behind a held write waits with it (order is kept).
+            check("CLIENT PAUSE write",
+                  c.cmd("CLIENT", "PAUSE", "10000", "WRITE"), "OK")
+            check("GET during WRITE pause", v.cmd("GET", "pause:all"),
+                  "1")
+            check("PING during WRITE pause", v.cmd("PING"), "PONG")
+            send_raw(v, "SET", "pause:write", "2")
+            send_raw(v, "PING")
+            check("WRITE pause holds SET and pipelined PING",
+                  no_reply(v), True)
+            check("UNPAUSE write", c.cmd("CLIENT", "UNPAUSE"), "OK")
+            check("held write SET runs", v._read_reply(), "OK")
+            check("held write PING runs", v._read_reply(), "PONG")
+            check("GET pause:write", c.cmd("GET", "pause:write"), "2")
+            # EXEC cannot sneak queued writes past a WRITE pause.
+            check("MULTI before WRITE pause", v.cmd("MULTI"), "OK")
+            check("queued SET before WRITE pause",
+                  v.cmd("SET", "pause:exec", "1"), "QUEUED")
+            check("CLIENT PAUSE write for EXEC",
+                  c.cmd("CLIENT", "PAUSE", "10000", "write"), "OK")
+            send_raw(v, "EXEC")
+            check("WRITE pause holds EXEC", no_reply(v), True)
+            check("UNPAUSE for EXEC", c.cmd("CLIENT", "UNPAUSE"), "OK")
+            check("held EXEC runs", v._read_reply(), ["OK"])
+            check("GET pause:exec", c.cmd("GET", "pause:exec"), "1")
+            # A write inside MULTI is held before it can queue.
+            check("MULTI for held queue", v.cmd("MULTI"), "OK")
+            check("CLIENT PAUSE write for queue",
+                  c.cmd("CLIENT", "PAUSE", "10000", "WRITE"), "OK")
+            send_raw(v, "SET", "pause:queued", "1")
+            check("WRITE pause holds queueing SET", no_reply(v), True)
+            check("UNPAUSE for queue", c.cmd("CLIENT", "UNPAUSE"), "OK")
+            check("held SET queues after UNPAUSE", v._read_reply(),
+                  "QUEUED")
+            check("EXEC held queue", v.cmd("EXEC"), ["OK"])
+            # Re-PAUSE never shortens or downgrades: WRITE then ALL
+            # upgrades, a short WRITE after that changes nothing.
+            check("CLIENT PAUSE write again",
+                  c.cmd("CLIENT", "PAUSE", "10000", "WRITE"), "OK")
+            check("CLIENT PAUSE all upgrade",
+                  c.cmd("CLIENT", "PAUSE", "10000", "ALL"), "OK")
+            send_raw(v, "GET", "pause:all")
+            check("ALL upgrade holds GET", no_reply(v), True)
+            check("CLIENT PAUSE short write no downgrade",
+                  c.cmd("CLIENT", "PAUSE", "10", "WRITE"), "OK")
+            check("still held after short WRITE", no_reply(v), True)
+            check("UNPAUSE upgrade", c.cmd("CLIENT", "UNPAUSE"), "OK")
+            check("held GET runs after UNPAUSE", v._read_reply(), "1")
+            # Timeout expiry releases held commands on its own.
+            check("CLIENT PAUSE short", c.cmd("CLIENT", "PAUSE", "400"),
+                  "OK")
+            t0 = time.time()
+            send_raw(v, "PING")
+            check("held PING after timeout", v._read_reply(), "PONG")
+            check("pause timeout honoured",
+                  0.25 <= time.time() - t0 < 4, True)
+            # PAUSE queued in MULTI starts at EXEC.
+            check("MULTI pause", c.cmd("MULTI"), "OK")
+            check("MULTI CLIENT PAUSE queued",
+                  c.cmd("CLIENT", "PAUSE", "10000"), "QUEUED")
+            check("PING before EXEC pause", v.cmd("PING"), "PONG")
+            check("EXEC pause", c.cmd("EXEC"), ["OK"])
+            send_raw(v, "PING")
+            check("EXEC PAUSE holds PING", no_reply(v), True)
+            check("UNPAUSE EXEC pause", c.cmd("CLIENT", "UNPAUSE"),
+                  "OK")
+            check("held PING after EXEC pause", v._read_reply(),
+                  "PONG")
+            # A client that disconnects while its command is held is
+            # dropped with the held command, not parked until the
+            # pause ends.
+            gone = Client(PORT)
+            gid = gone.cmd("CLIENT", "ID")
+            check("CLIENT PAUSE for disconnect",
+                  c.cmd("CLIENT", "PAUSE", "10000"), "OK")
+            send_raw(gone, "SET", "pause:gone", "1")
+            check("disconnect SET held", no_reply(gone), True)
+            gone.close()
+            time.sleep(0.3)
+            check("held client gone after disconnect",
+                  c.cmd("CLIENT", "LIST", "ID", str(gid)), "")
+            check("UNPAUSE disconnect", c.cmd("CLIENT", "UNPAUSE"),
+                  "OK")
+            check("GET pause:gone never landed",
+                  c.cmd("GET", "pause:gone"), None)
+            check("DEL pause keys",
+                  c.cmd("DEL", "pause:all", "pause:pipe", "pause:write",
+                        "pause:exec", "pause:queued"), 5)
+        finally:
+            # Never leave the server paused for the rest of the run.
+            try:
+                c.cmd("CLIENT", "UNPAUSE")
+            except Exception:
+                pass
+            v.close()
         # Inside MULTI, CLIENT queues and runs at EXEC: the SETNAME
         # lands only when the transaction runs.
         check("MULTI client", c.cmd("MULTI"), "OK")
@@ -7801,7 +7969,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.134.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.135.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -8371,6 +8539,10 @@ def main():
         check("auth CLIENT gated", a.cmd("CLIENT", "ID"), noauth)
         check("auth CLIENT KILL gated",
               a.cmd("CLIENT", "KILL", "TYPE", "normal"), noauth)
+        check("auth CLIENT PAUSE gated",
+              a.cmd("CLIENT", "PAUSE", "100"), noauth)
+        check("auth CLIENT UNPAUSE gated",
+              a.cmd("CLIENT", "UNPAUSE"), noauth)
         check("auth PSYNC gated", a.cmd("PSYNC", "?", "-1"), noauth)
         check("auth HELLO bare gated", a.cmd("HELLO"), noauth)
         check("auth HELLO 3 NOPROTO", a.cmd("HELLO", "3"),

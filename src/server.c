@@ -42,7 +42,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.134.0"
+#define CINDER_VERSION "0.135.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -60,6 +60,17 @@ static char *g_requirepass; /* --requirepass: clients must AUTH first;
 static char *g_masterauth;  /* --masterauth: password this node sends
                                as AUTH to its primary before PSYNC, for
                                a primary that itself has --requirepass */
+/* CLIENT PAUSE state: commands from normal clients are held (left
+   unexecuted in their input buffers, replies and all) until
+   g_pause_until_ms, or until CLIENT UNPAUSE clears it early.
+   g_pause_write_only is the WRITE mode: read-only and admin
+   commands still run, writes wait. 0 = not paused.
+   g_pause_resume_pending asks the event loop to re-present clients
+   whose buffered commands were held, since their bytes are already
+   in userspace and no epoll readiness will fire for them. */
+static long long g_pause_until_ms;
+static int g_pause_write_only;
+static int g_pause_resume_pending;
 
 /* Replication offsets and backlog. The primary counts every byte of
    the live write stream it forwards (g_master_repl_offset) under its
@@ -8499,6 +8510,11 @@ typedef struct Client {
         with nothing to pop yet: the parsed request, with an
         absolute deadline (-1 = timeout 0, wait forever). A real
         pop at wake time is logged rewritten as the plain pop. */
+    int pause_blocked;  /* a complete command sits unexecuted in
+        inbuf because CLIENT PAUSE held it; EPOLLIN is suppressed
+        while the pause lasts (level-triggered readiness would
+        otherwise spin on the buffered bytes), and the loop
+        re-presents this client when the pause ends */
     int epoll_registered; /* this fd is registered with epoll (its
         interest may currently be 0 events while blocked) */
     int is_replica;     /* primary side: this client is a replica (SYNC'd);
@@ -8654,6 +8670,111 @@ static int watch_dirty(Client *c) {
     return 0;
 }
 
+/* ---------- CLIENT PAUSE / UNPAUSE ----------
+ * CLIENT PAUSE <timeout-ms> [WRITE|ALL] holds commands from normal
+ * clients unexecuted until the timeout passes or CLIENT UNPAUSE
+ * resumes them, as in Redis: ALL (the default) holds everything,
+ * WRITE holds only writes so reads keep answering — the failover
+ * shape, where writes stop while a replica catches up. A held
+ * command is not consumed: it stays at the head of its client's
+ * input buffer, everything pipelined behind it waits in order, and
+ * it runs (and is counted, stamped, AOF-logged) only when the pause
+ * ends, exactly as if it had arrived then. CLIENT itself is exempt,
+ * as in Redis, so UNPAUSE (and LIST/KILL) can always get through;
+ * AUTH/HELLO/QUIT/RESET are exempt too, so a fresh connection can
+ * authenticate and unpause, and a pooled one can still be reset or
+ * closed. The replication link is exempt (a primary's stream must
+ * keep applying) and so is a replica connection, which only ever
+ * sends PING. A second PAUSE never shortens a pause already running
+ * and a WRITE pause never downgrades an ALL pause, matching Redis's
+ * pauseClients; PAUSE 0 therefore does not unpause. Parked blocking
+ * commands keep their deadlines during a pause (their wake-up write
+ * is held like any other, so they time out on schedule), and key
+ * expiry keeps running: only command execution is held. */
+
+static int client_pause_active(void) {
+    if (!g_pause_until_ms) return 0;
+    if (now_ms() >= g_pause_until_ms) {
+        g_pause_until_ms = 0;
+        g_pause_write_only = 0;
+        g_pause_resume_pending = 1;
+        return 0;
+    }
+    return 1;
+}
+
+/* Is this command safe to run during a WRITE pause: a read, or an
+   admin/connection command Redis does not flag as a write (SAVE,
+   SYNC, MULTI, ...). Everything not listed is held, unknown
+   commands included, so a write can never sneak through under a
+   name this list forgot. EXEC is held (it runs whatever was
+   queued, writes included); a write command inside MULTI is held
+   before it can queue, so it answers QUEUED only after the pause.
+   SORT and GEORADIUS/BYMEMBER read unless they STORE; GETEX reads
+   unless it sets a TTL. */
+static int command_runs_during_write_pause(char **argv, int argc) {
+    static const char *readonly[] = {
+        "PING", "ECHO", "QUIT", "SHUTDOWN", "GET", "MGET", "STRLEN",
+        "GETRANGE", "GETBIT", "BITCOUNT", "EXISTS", "TYPE", "DUMP",
+        "OBJECT", "TTL", "PTTL", "LLEN", "LRANGE", "LINDEX", "LPOS",
+        "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER",
+        "SCARD", "SDIFF", "SINTER", "SINTERCARD", "SUNION",
+        "PFCOUNT", "GEODIST", "GEOPOS", "GEOHASH", "GEOSEARCH",
+        "GEORADIUS_RO", "GEORADIUSBYMEMBER_RO", "HGET", "HEXISTS",
+        "HLEN", "HSTRLEN", "HGETALL", "HMGET", "HKEYS", "HVALS",
+        "HRANDFIELD", "HSCAN", "HTTL", "HPTTL", "XRANGE", "XREVRANGE",
+        "XLEN", "XREAD", "XPENDING", "XINFO", "ZSCORE", "ZMSCORE",
+        "ZDIFF", "ZUNION", "ZINTER", "ZINTERCARD", "ZCARD", "ZRANGE",
+        "ZREVRANGE", "ZRANGEBYSCORE", "ZREVRANGEBYSCORE",
+        "ZRANGEBYLEX", "ZREVRANGEBYLEX", "ZLEXCOUNT", "ZCOUNT",
+        "ZRANK", "ZREVRANK", "ZRANDMEMBER", "ZSCAN", "KEYS", "SCAN",
+        "RANDOMKEY", "SORT_RO", "DBSIZE", "INFO", "COMMAND", "SAVE",
+        "BGSAVE", "LASTSAVE", "MULTI", "DISCARD", "WATCH", "UNWATCH",
+        "SELECT", "RESET", "AUTH", "HELLO", "CLIENT", "SYNC",
+        "PSYNC", "REPLICAOF",
+    };
+    const char *cmd = argv[0];
+    if (strcasecmp(cmd, "SORT") == 0 ||
+        strcasecmp(cmd, "GEORADIUS") == 0 ||
+        strcasecmp(cmd, "GEORADIUSBYMEMBER") == 0) {
+        for (int i = 1; i < argc; i++)
+            if (strcasecmp(argv[i], "STORE") == 0 ||
+                strcasecmp(argv[i], "STOREDIST") == 0)
+                return 0;
+        return 1;
+    }
+    if (strcasecmp(cmd, "GETEX") == 0) {
+        for (int i = 2; i < argc; i++)
+            if (strcasecmp(argv[i], "EX") == 0 ||
+                strcasecmp(argv[i], "PX") == 0 ||
+                strcasecmp(argv[i], "EXAT") == 0 ||
+                strcasecmp(argv[i], "PXAT") == 0 ||
+                strcasecmp(argv[i], "PERSIST") == 0)
+                return 0;
+        return 1;
+    }
+    for (size_t i = 0; i < sizeof(readonly) / sizeof(readonly[0]); i++)
+        if (strcasecmp(cmd, readonly[i]) == 0) return 1;
+    return 0;
+}
+
+/* Should this client's next command wait out the pause? */
+static int command_pause_held(Client *c, char **argv, int argc) {
+    if (c->is_repl_link || c->is_replica) return 0;
+    if (!client_pause_active()) return 0;
+    const char *cmd = argv[0];
+    if (strcasecmp(cmd, "CLIENT") == 0 ||
+        strcasecmp(cmd, "AUTH") == 0 ||
+        strcasecmp(cmd, "HELLO") == 0 ||
+        strcasecmp(cmd, "QUIT") == 0 ||
+        strcasecmp(cmd, "RESET") == 0)
+        return 0;
+    if (g_pause_write_only &&
+        command_runs_during_write_pause(argv, argc))
+        return 0;
+    return 1;
+}
+
 /* Recompute a client's epoll interest from its current state and
    update the registration only when it changed. Called once per loop
    iteration for every client, before epoll_wait: the poll() loop this
@@ -8668,9 +8789,14 @@ static void client_sync_interest(Client *c) {
        waits: with level-triggered epoll a pipelined byte behind the
        block would otherwise wake the loop forever. EPOLLRDHUP
        stays, so a peer that goes away while blocked is noticed and
-       dropped instead of parked until its deadline. */
+       dropped instead of parked until its deadline. A client whose
+       next command CLIENT PAUSE is holding gets the same treatment
+       for the same reason; a client with nothing held keeps EPOLLIN
+       so its CLIENT UNPAUSE can still arrive. */
     uint32_t want = (c->xread_block || c->xreadgroup_block ||
-                     c->mpop_block) ? EPOLLRDHUP : EPOLLIN;
+                     c->mpop_block ||
+                     (c->pause_blocked && client_pause_active()))
+                        ? EPOLLRDHUP : EPOLLIN;
     if (c->out.len > 0 || c->repl_connecting) want |= EPOLLOUT;
     if (want == c->epoll_events) return;
     struct epoll_event ev;
@@ -9835,8 +9961,10 @@ static void client_info_line(Client *cl, Dbuf *out) {
               cl->lib_ver ? cl->lib_ver : "");
 }
 
-/* CLIENT ID|INFO|LIST|SETNAME|GETNAME|SETINFO|KILL|HELP, as in
-   Redis: inspect and label connections, and terminate them. Per-
+/* CLIENT ID|INFO|LIST|SETNAME|GETNAME|SETINFO|KILL|PAUSE|UNPAUSE|
+   HELP, as in Redis: inspect and label connections, terminate
+   them, and hold or resume their commands (PAUSE/UNPAUSE, whose
+   mechanics live with the pause helpers above). Per-
    client state, so it is handled here rather than in dispatch,
    queues inside MULTI and runs at EXEC, and is never AOF-logged or
    replicated. CLIENT LIST takes Redis's [TYPE
@@ -9856,9 +9984,9 @@ static void client_info_line(Client *cl, Dbuf *out) {
    end of the loop iteration, dropping its MULTI queue, WATCH set,
    and any parked blocking request with it, exactly as a disconnect
    does; a connection already dead (killed earlier in the same
-   iteration, say) is not counted again. PAUSE/UNPAUSE, TRACKING and
-   friends are not implemented yet and answer the unknown-
-   subcommand error, which CLIENT HELP states rather than hiding. */
+   iteration, say) is not counted again. TRACKING and friends are
+   not implemented yet and answer the unknown-subcommand error,
+   which CLIENT HELP states rather than hiding. */
 static void handle_client(Client *c, char **argv, int argc, Dbuf *reply) {
     if (argc < 2) {
         dbuf_error(reply, "wrong number of arguments for 'client' command");
@@ -9887,10 +10015,15 @@ static void handle_client(Client *c, char **argv, int argc, Dbuf *reply) {
             "     [SKIPME <yes|no>] [MAXAGE <seconds>]",
             "    Kill connections matching every filter given and return",
             "    how many were killed (SKIPME defaults to yes).",
+            "PAUSE <timeout> [WRITE|ALL]",
+            "    Suspend commands from clients for <timeout> ms",
+            "    (WRITE suspends only write commands).",
+            "UNPAUSE",
+            "    Resume commands suspended by CLIENT PAUSE.",
             "HELP",
             "    Return this help.",
-            "PAUSE, UNPAUSE, TRACKING and the other Redis CLIENT",
-            "    subcommands are not implemented yet.",
+            "TRACKING and the other Redis CLIENT subcommands are",
+            "    not implemented yet.",
         };
         dbuf_array_header(reply, (long long)(sizeof(help) / sizeof(help[0])));
         for (size_t i = 0; i < sizeof(help) / sizeof(help[0]); i++)
@@ -10121,6 +10254,48 @@ static void handle_client(Client *c, char **argv, int argc, Dbuf *reply) {
             else cl->dead = 1;
         }
         dbuf_int(reply, killed);
+        return;
+    }
+    if (strcasecmp(sub, "PAUSE") == 0 && (argc == 3 || argc == 4)) {
+        long long timeout;
+        if (!parse_ll(argv[2], &timeout)) {
+            dbuf_error(reply, "value is not an integer or out of range");
+            return;
+        }
+        if (timeout < 0) {
+            dbuf_error(reply, "timeout is negative");
+            return;
+        }
+        int write_only = 0; /* ALL is the default, as in Redis */
+        if (argc == 4) {
+            if (strcasecmp(argv[3], "WRITE") == 0) write_only = 1;
+            else if (strcasecmp(argv[3], "ALL") == 0) write_only = 0;
+            else {
+                dbuf_error(reply, "syntax error");
+                return;
+            }
+        }
+        long long now = now_ms();
+        long long until = timeout > LLONG_MAX - now ? LLONG_MAX
+                                                    : now + timeout;
+        /* A pause already running is never shortened, and WRITE
+           never downgrades ALL, as in Redis's pauseClients. */
+        int was_active = client_pause_active();
+        if (!was_active || until > g_pause_until_ms)
+            g_pause_until_ms = until;
+        if (!was_active || !write_only || g_pause_write_only)
+            g_pause_write_only = write_only;
+        dbuf_simple(reply, "OK");
+        return;
+    }
+    if (strcasecmp(sub, "UNPAUSE") == 0 && argc == 2) {
+        /* Resuming when nothing is paused is still OK, as in
+           Redis. The held commands themselves run on the next
+           loop iteration, which the resume flag makes immediate. */
+        if (g_pause_until_ms) g_pause_resume_pending = 1;
+        g_pause_until_ms = 0;
+        g_pause_write_only = 0;
+        dbuf_simple(reply, "OK");
         return;
     }
     dbuf_error(reply, "Unknown subcommand or wrong number of arguments "
@@ -10790,14 +10965,57 @@ int main(int argc, char **argv) {
            can send its next command without waiting out a timeout. */
         xread_blocked_check();
         mpop_blocked_check();
+        /* A CLIENT PAUSE whose timeout just passed ends here, before
+           the interest sync re-enables EPOLLIN on the clients it
+           held; client_pause_active flags the resume so their
+           buffered commands are re-presented below. */
+        client_pause_active();
         for (size_t i = 0; i < g_nclients; i++)
             client_sync_interest(&g_clients[i]);
+        /* Wake at the pause deadline, not up to 100 ms after it,
+           and at once when held commands are waiting to resume. */
+        int wait_ms = 100;
+        if (g_pause_resume_pending && !g_pause_until_ms) wait_ms = 0;
+        else if (g_pause_until_ms) {
+            long long left = g_pause_until_ms - now_ms();
+            if (left < wait_ms) wait_ms = left > 0 ? (int)left : 0;
+        }
         struct epoll_event events[128];
-        int nev = epoll_wait(g_epollfd, events, 128, 100);
+        int nev = epoll_wait(g_epollfd, events, 128, wait_ms);
         if (nev < 0) {
             if (errno == EINTR) continue;
             perror("epoll_wait");
             break;
+        }
+        if (g_pause_resume_pending && !client_pause_active()) {
+            /* Held commands already sit in their clients' input
+               buffers, so no socket readiness will ever fire for
+               them: present those clients to the event handling
+               below as if readable. The read there finds nothing
+               new (EAGAIN) and falls through to the buffered
+               bytes. If the event array filled up, the rest wait
+               for the next iteration, which the still-set flag
+               makes immediate. */
+            int room = 128 - nev;
+            int presented = 0, remaining = 0;
+            for (size_t i = 0; i < g_nclients; i++) {
+                Client *cl = &g_clients[i];
+                if (!cl->pause_blocked || cl->dead) continue;
+                if (presented >= room) { remaining = 1; break; }
+                /* A real event for this fd may already be in the
+                   array (new bytes arrived as the pause ended);
+                   that event processes the buffer in order, so a
+                   second presentation would only re-read EAGAIN. */
+                int already = 0;
+                for (int e = 0; e < nev; e++)
+                    if (events[e].data.fd == cl->fd) already = 1;
+                if (already) continue;
+                events[nev].events = EPOLLIN;
+                events[nev].data.fd = cl->fd;
+                nev++;
+                presented++;
+            }
+            if (!remaining) g_pause_resume_pending = 0;
         }
         for (int e = 0; e < nev; e++) {
             uint32_t re = events[e].events;
@@ -10835,14 +11053,17 @@ int main(int argc, char **argv) {
             if (g_clients[idx].dead) continue;
             Client *c = &g_clients[idx];
             if (re & (EPOLLERR | EPOLLHUP)) { c->dead = 1; continue; }
-            if ((c->xread_block || c->xreadgroup_block || c->mpop_block) &&
+            if ((c->xread_block || c->xreadgroup_block || c->mpop_block ||
+                 c->pause_blocked) &&
                 (re & EPOLLRDHUP)) {
-                /* A client parked on XREAD or XREADGROUP BLOCK went
-                   away: drop the parked request with it instead of
+                /* A client parked on XREAD or XREADGROUP BLOCK, or
+                   held by CLIENT PAUSE, went away: drop the parked
+                   request (or held command) with it instead of
                    waiting out its deadline (its EPOLLIN is
                    suppressed while blocked, so without this the
                    half-close would not be noticed until the read
-                   timed out). */
+                   timed out, and level-triggered RDHUP would spin
+                   the loop meanwhile). */
                 c->dead = 1;
                 continue;
             }
@@ -10872,13 +11093,28 @@ int main(int argc, char **argv) {
                 }
             }
             if (re & EPOLLIN) {
-                ssize_t r = read(c->fd, c->inbuf + c->inlen, sizeof(c->inbuf) - c->inlen);
+                /* A full buffer (a held CLIENT PAUSE pipeline can
+                   fill it) must not read with size 0: that returns
+                   0 and would look like a disconnect. The buffered
+                   commands run first and make room. */
+                ssize_t r = c->inlen < sizeof(c->inbuf)
+                    ? read(c->fd, c->inbuf + c->inlen,
+                           sizeof(c->inbuf) - c->inlen)
+                    : (errno = EAGAIN, -1);
                 if (r == 0) { c->dead = 1; continue; }
                 if (r < 0) {
-                    if (errno != EAGAIN && errno != EWOULDBLOCK) c->dead = 1;
-                    continue;
+                    if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                        c->dead = 1;
+                        continue;
+                    }
+                    /* Nothing new on the socket. Normally that is
+                       the end of it, but a client re-presented
+                       after CLIENT PAUSE holds its commands in
+                       inbuf already: fall through and run those. */
+                    if (c->inlen == 0) continue;
+                } else {
+                    c->inlen += (size_t)r;
                 }
-                c->inlen += (size_t)r;
                 /* Execute every complete command in the buffer. */
                 size_t off = 0;
                 int shutdown = 0;
@@ -10970,6 +11206,20 @@ int main(int argc, char **argv) {
                         c->dead = 1;
                         break;
                     }
+                    if (command_pause_held(c, cargv, cargc)) {
+                        /* CLIENT PAUSE holds this command: leave it
+                           unconsumed at the head of the buffer (and
+                           everything pipelined behind it in order)
+                           until the pause ends. It is counted and
+                           stamped only when it finally runs. Replies
+                           already made in this batch still flush
+                           below. */
+                        c->pause_blocked = 1;
+                        for (int k = 0; k < cargc; k++) free(cargv[k]);
+                        free(cargv);
+                        break;
+                    }
+                    c->pause_blocked = 0;
                     g_commands_processed++;
                     /* CLIENT INFO's idle/cmd: stamp every command
                        this connection sends (the replication link's
