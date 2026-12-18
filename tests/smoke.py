@@ -1250,9 +1250,11 @@ def main():
                   abs(float(v["usec_per_call"]) -
                       int(v["usec"]) / int(v["calls"])) < 0.01
                   for v in cs.values()), True)
-        check("INFO commandstats omits rejected/failed",
-              "rejected_calls" in cs_raw or
-              "failed_calls" in cs_raw, False)
+        check("INFO commandstats omits rejected_calls",
+              "rejected_calls" in cs_raw, False)
+        check("INFO commandstats failed_calls zero on success",
+              {k: v["failed_calls"] for k, v in cs.items()},
+              {"ping": "0", "set": "0", "config": "0"})
         # The INFO above recorded itself after answering.
         check("INFO commandstats counts prior INFO",
               cmdstats(c.cmd("INFO", "COMMANDSTATS"))["info"]["calls"],
@@ -1338,11 +1340,30 @@ def main():
               ["Server", "Commandstats", "Errorstats"])
         check("INFO server has no errorstat lines",
               "errorstat_" in c.cmd("INFO", "server"), False)
+        # failed_calls rides the same dispatch point: the direct
+        # and queued INCR failures both land on incr (at EXEC for
+        # the queued one), successes stay at zero, and the unknown
+        # command and transaction control get no line at all.
+        fc = cmdstats(c.cmd("INFO", "commandstats"))
+        check("INFO commandstats failed_calls exact",
+              {k: (v["calls"], v["failed_calls"])
+               for k, v in fc.items()},
+              {"config": ("1", "0"), "set": ("1", "0"),
+               "incr": ("2", "2"), "lpush": ("1", "1"),
+               "get": ("1", "1"), "dump": ("1", "0"),
+               "restore": ("1", "1"), "info": ("5", "0")})
+        check("INFO commandstats no line for unknown/txn control",
+              any(k in fc for k in ("nosuchcmd", "multi", "exec")),
+              False)
         check("DEL es:k", c.cmd("DEL", "es:k"), 1)
         check("CONFIG RESETSTAT zeroes errorstats",
               c.cmd("CONFIG", "RESETSTAT"), "OK")
         check("INFO errorstats empty after second reset",
               errorstats(c.cmd("INFO", "errorstats")), {})
+        check("CONFIG RESETSTAT zeroes failed_calls",
+              {k: (v["calls"], v["failed_calls"]) for k, v in
+               cmdstats(c.cmd("INFO", "commandstats")).items()},
+              {"config": ("1", "0"), "info": ("1", "0")})
         # The RESETSTATs above cleared the latency histograms;
         # restore the ping sample the LATENCY checks below assume.
         check("PING after keyspace stats", c.cmd("PING"), "PONG")
@@ -9499,7 +9520,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.148.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.149.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

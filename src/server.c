@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.148.0"
+#define CINDER_VERSION "0.149.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -1944,9 +1944,15 @@ static const char *const g_command_names[] = {"PING", "ECHO", "QUIT", "SHUTDOWN"
  * nothing. The recorder runs after dispatch, so an INFO
  * commandstats reply does not include the INFO call asking, and
  * CONFIG RESETSTAT restarts CONFIG's own line at the reset call.
- * Redis's rejected_calls/failed_calls are not tracked separately
- * here and are omitted from the reply rather than reported as
- * invented zeros. CONFIG RESETSTAT zeroes both halves.
+ * Each line also carries Redis's failed_calls: the dispatched
+ * calls of that command whose reply was a top-level error, read
+ * back from the reply at the same point errorstats counts it
+ * (below), so a queued command's failure lands at EXEC and an
+ * unknown name -- no line at all -- fails nowhere here, though
+ * errorstats still counts its ERR. Redis's rejected_calls (calls
+ * refused before execution) has no counterpart in cinder yet and
+ * is omitted from the reply rather than reported as an invented
+ * zero. CONFIG RESETSTAT zeroes both halves.
  *
  * INFO errorstats is the companion, as in Redis: one
  * errorstat_<code>:count=<n> line per error code seen, where the
@@ -2034,6 +2040,9 @@ typedef struct {
                             call, tracking on or off */
     long long usec;      /* INFO commandstats: total execution
                             microseconds over those calls */
+    long long failed_calls; /* INFO commandstats: of those calls,
+                               the ones whose reply was a
+                               top-level error */
     long long hist_calls; /* LATENCY HISTOGRAM: calls recorded
                              while latency-tracking was on; the
                              buckets below sum to this */
@@ -2090,15 +2099,18 @@ static long latency_histogram_index(const char *name) {
     return -1;
 }
 
-/* Record one dispatched call: commandstats always, the
-   histogram bucket only while latency-tracking is on. */
+/* Record one dispatched call: commandstats always (failed when
+   the reply was a top-level error, as errorstats counted it),
+   the histogram bucket only while latency-tracking is on. */
 static void latency_histogram_record(const char *cmd,
-                                     long long duration_us) {
+                                     long long duration_us,
+                                     int failed) {
     long i = latency_histogram_index(cmd);
     if (i < 0) return; /* unknown command: no entry */
     LatencyHistogram *h = &g_latency_histograms[i];
     h->calls++;
     h->usec += duration_us;
+    if (failed) h->failed_calls++;
     if (!g_latency_tracking) return;
     int bucket = 0;
     while (bucket < LATENCY_HIST_BUCKETS - 1 &&
@@ -2125,10 +2137,12 @@ static size_t g_errorstats_len;
    is the token after the leading '-', up to the first space or
    the end of the line. Anything else (a simple string, an
    integer, a bulk or array reply -- including an array holding
-   error elements some handler built itself) counts nothing. */
-static void errorstats_record(const Dbuf *reply) {
+   error elements some handler built itself) counts nothing.
+   Answers whether the reply was such an error, which is also
+   commandstats' failed_calls test for the command. */
+static int errorstats_record(const Dbuf *reply) {
     if (!reply->data || reply->len < 2 || reply->data[0] != '-')
-        return;
+        return 0;
     char code[ERRORSTAT_CODE_CAP];
     size_t n = 0;
     while (1 + n < reply->len && n < sizeof(code) - 1) {
@@ -2139,24 +2153,28 @@ static void errorstats_record(const Dbuf *reply) {
             break;
         code[n++] = ch;
     }
-    if (n == 0) return;
+    if (n == 0) return 0;
     /* The token must end at a space or the line end; a longer
        token than the cap is not a code cinder emits, and
        truncating it could merge two codes into one line. */
     if (1 + n < reply->len && reply->data[1 + n] != ' ' &&
         reply->data[1 + n] != '\r')
-        return;
+        return 0;
     code[n] = '\0';
     for (size_t i = 0; i < g_errorstats_len; i++) {
         if (strcmp(g_errorstats[i].code, code) == 0) {
             g_errorstats[i].count++;
-            return;
+            return 1;
         }
     }
-    if (g_errorstats_len >= ERRORSTAT_MAX_CODES) return;
-    memcpy(g_errorstats[g_errorstats_len].code, code, n + 1);
-    g_errorstats[g_errorstats_len].count = 1;
-    g_errorstats_len++;
+    /* A full table leaves the code uncounted in errorstats, but
+       the call still failed, so the answer stands. */
+    if (g_errorstats_len < ERRORSTAT_MAX_CODES) {
+        memcpy(g_errorstats[g_errorstats_len].code, code, n + 1);
+        g_errorstats[g_errorstats_len].count = 1;
+        g_errorstats_len++;
+    }
+    return 1;
 }
 
 static void errorstats_reset(void) {
@@ -9536,10 +9554,10 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            `INFO server bogus` answers the Server section alone.
            Commandstats is one `cmdstat_<command>` line per
            command with recorded calls, in COMMAND-table order,
-           in Redis's shape (`calls`, `usec`, `usec_per_call`;
-           rejected/failed calls are not tracked separately and
-           are omitted, not zeroed — see the LATENCY section
-           above dispatch_inner). Errorstats is one
+           in Redis's shape (`calls`, `usec`, `usec_per_call`,
+           `failed_calls`; rejected calls have no counterpart
+           here yet and are omitted, not zeroed — see the
+           LATENCY section above dispatch_inner). Errorstats is one
            `errorstat_<code>:count=<n>` line per wire error code
            seen since the last CONFIG RESETSTAT, in code order,
            counted at the same dispatch point (same section of
@@ -9661,9 +9679,10 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 lower[li] = '\0';
                 dbuf_putf(&info,
                           "cmdstat_%s:calls=%lld,usec=%lld,"
-                          "usec_per_call=%.2f\r\n",
+                          "usec_per_call=%.2f,failed_calls=%lld\r\n",
                           lower, h->calls, h->usec,
-                          (double)h->usec / (double)h->calls);
+                          (double)h->usec / (double)h->calls,
+                          h->failed_calls);
             }
         }
         if (want_errorstats) {
@@ -9777,7 +9796,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
 /* Time one command's execution and record it in the slow log,
    as a latency sample, and/or in its command's latency
    histogram, whichever are on, always in its commandstats
-   line, and -- when the reply is an error -- in INFO
+   line (as a failed call when the reply is a top-level error),
+   and -- when the reply is an error -- in INFO
    errorstats under the reply's wire code (see the SLOWLOG and
    LATENCY sections above
    dispatch_inner). SLOWLOG itself is never slow-logged and
@@ -9800,8 +9820,8 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
                    (t1.tv_nsec - t0.tv_nsec) / 1000;
     if (want_slowlog) slowlog_record(argv, argc, us);
     if (want_latency) latency_record_command(us);
-    latency_histogram_record(argv[0], us);
-    errorstats_record(reply);
+    int failed = errorstats_record(reply);
+    latency_histogram_record(argv[0], us, failed);
     return rc;
 }
 
