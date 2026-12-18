@@ -582,7 +582,8 @@ def main():
         all_config = config_get("*")
         check("CONFIG GET * params", sorted(all_config),
               ["appendfsync", "appendonly", "databases", "dir",
-               "latency-monitor-threshold", "masterauth",
+               "latency-monitor-threshold", "latency-tracking",
+               "masterauth",
                "max-entries", "port", "repl-backlog-size",
                "requirepass", "slowlog-log-slower-than",
                "slowlog-max-len", "threads"])
@@ -592,9 +593,10 @@ def main():
                all_config["repl-backlog-size"], all_config["threads"],
                all_config["slowlog-log-slower-than"],
                all_config["slowlog-max-len"],
-               all_config["latency-monitor-threshold"]),
+               all_config["latency-monitor-threshold"],
+               all_config["latency-tracking"]),
               ("always", "0", "", "", "1048576", "1", "10000", "128",
-               "0"))
+               "0", "yes"))
         check("CONFIG SET appendfsync everysec",
               c.cmd("CONFIG", "SET", "appendfsync", "everysec"), "OK")
         check("CONFIG GET appendfsync everysec",
@@ -905,10 +907,71 @@ def main():
         check("LATENCY DOCTOR reports event",
               "command" in c.cmd("LATENCY", "DOCTOR") and
               "highest" in c.cmd("LATENCY", "DOCTOR"), True)
-        check("LATENCY HISTOGRAM unsupported",
-              c.cmd("LATENCY", "HISTOGRAM")[0], "error")
-        check("LATENCY HISTOGRAM command unsupported",
-              c.cmd("LATENCY", "HISTOGRAM", "ping")[0], "error")
+        # LATENCY HISTOGRAM: tracking is on by default, so every
+        # dispatched command has been counted since startup. The
+        # reply is the flattened map [name, ["calls", n,
+        # "histogram", [bucket-us, cumulative, ...]], ...].
+        def histogram(*names):
+            flat = c.cmd("LATENCY", "HISTOGRAM", *names)
+            return {flat[i]: flat[i + 1]
+                    for i in range(0, len(flat), 2)}
+        ping_hist = histogram("ping")
+        check("LATENCY HISTOGRAM ping shape",
+              (list(ping_hist), ping_hist["ping"][0],
+               ping_hist["ping"][2]),
+              (["ping"], "calls", "histogram"))
+        ping_calls = ping_hist["ping"][1]
+        check("LATENCY HISTOGRAM ping counted", ping_calls >= 1, True)
+        buckets = ping_hist["ping"][3]
+        bounds = buckets[::2]
+        cumulative = buckets[1::2]
+        check("LATENCY HISTOGRAM buckets powers of two",
+              all(b & (b - 1) == 0 for b in bounds) and
+              bounds == sorted(set(bounds)), True)
+        check("LATENCY HISTOGRAM cumulative ends at calls",
+              cumulative == sorted(cumulative) and
+              cumulative[-1] == ping_calls, True)
+        c.cmd("PING")
+        c.cmd("PING")
+        c.cmd("PING")
+        check("LATENCY HISTOGRAM counts each call",
+              histogram("PING")["ping"][1], ping_calls + 3)
+        check("LATENCY HISTOGRAM unknown left out",
+              histogram("nosuchcommand"), {})
+        check("LATENCY HISTOGRAM duplicate named once",
+              list(histogram("ping", "PING", "nosuchcommand")),
+              ["ping"])
+        check("LATENCY HISTOGRAM named order",
+              list(histogram("set", "ping")), ["set", "ping"])
+        all_hist = histogram()
+        check("LATENCY HISTOGRAM all has ping and set",
+              "ping" in all_hist and "set" in all_hist, True)
+        check("LATENCY HISTOGRAM all cumulative ends at calls",
+              all(v[3][-1] == v[1] for v in all_hist.values()), True)
+        # A command with no calls yet is left out (nothing above
+        # has run GEORADIUSBYMEMBER_RO).
+        check("LATENCY HISTOGRAM uncalled left out",
+              histogram("georadiusbymember_ro"), {})
+        # latency-tracking off stops recording (the counts already
+        # gathered stay); back on resumes.
+        check("CONFIG SET latency-tracking junk",
+              c.cmd("CONFIG", "SET", "latency-tracking",
+                    "maybe")[0], "error")
+        check("CONFIG SET latency-tracking no",
+              c.cmd("CONFIG", "SET", "latency-tracking", "no"), "OK")
+        check("CONFIG GET latency-tracking no",
+              config_get("latency-tracking"),
+              {"latency-tracking": "no"})
+        ping_calls = histogram("ping")["ping"][1]
+        c.cmd("PING")
+        check("LATENCY HISTOGRAM tracking off records nothing",
+              histogram("ping")["ping"][1], ping_calls)
+        check("CONFIG SET latency-tracking yes",
+              c.cmd("CONFIG", "SET", "latency-tracking", "yes"),
+              "OK")
+        c.cmd("PING")
+        check("LATENCY HISTOGRAM tracking back on records",
+              histogram("ping")["ping"][1], ping_calls + 1)
         check("LATENCY RESET command",
               c.cmd("LATENCY", "RESET", "command"), 1)
         check("LATENCY LATEST after RESET",
@@ -920,6 +983,8 @@ def main():
               c.cmd("LATENCY", "RESET"), 1)
         check("LATENCY RESET unknown after samples",
               c.cmd("LATENCY", "RESET", "fork"), 0)
+        check("LATENCY RESET keeps histograms",
+              histogram("ping")["ping"][1] >= 1, True)
         # Back to disabled: the same heavy command records nothing.
         check("CONFIG SET latency threshold 0",
               c.cmd("CONFIG", "SET", "latency-monitor-threshold",
@@ -956,6 +1021,8 @@ def main():
         pause_start = time.time()
         check("LATENCY LATEST during WRITE pause",
               c.cmd("LATENCY", "LATEST"), [])
+        check("LATENCY HISTOGRAM during WRITE pause",
+              "ping" in histogram("ping"), True)
         check("LATENCY LATEST not held by WRITE pause",
               time.time() - pause_start < 0.3, True)
         check("LATENCY RESET held by WRITE pause",

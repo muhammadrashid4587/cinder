@@ -1833,6 +1833,43 @@ static void slowlog_record(char **argv, int argc, long long duration_us) {
     slowlog_trim();
 }
 
+/* Every command name cinder answers to, in COMMAND reply order.
+   File scope because the latency histograms below key their
+   buckets by this table: an unknown command name gets no
+   histogram, so a client cannot grow the table with invented
+   names. Commands handled outside dispatch (MULTI/EXEC and
+   friends, SYNC/PSYNC/REPLICAOF, the per-client family) are
+   listed for COMMAND but never reach the histogram recorder. */
+static const char *const g_command_names[] = {"PING", "ECHO", "QUIT", "SHUTDOWN", "SET", "GET",
+    "MSET", "MGET", "GETDEL", "GETEX",
+    "SETNX", "SETEX", "GETSET", "APPEND", "STRLEN",
+    "GETRANGE", "SETRANGE", "SETBIT", "GETBIT", "BITCOUNT", "BITOP", "BITFIELD",
+    "DEL", "EXISTS", "TYPE", "RENAME", "RENAMENX", "COPY", "DUMP", "RESTORE", "MIGRATE", "UNLINK", "OBJECT", "MEMORY", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "PERSIST", "INCR", "DECR",
+    "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
+    "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM", "LPOS", "LREM",
+    "LMOVE", "BLMOVE", "RPOPLPUSH", "BRPOPLPUSH", "LMPOP", "BLMPOP", "BLPOP", "BRPOP",
+    "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SPOP", "SCARD", "SDIFF", "SDIFFSTORE", "SINTER", "SINTERSTORE", "SINTERCARD", "SUNION", "SUNIONSTORE", "SMOVE",
+    "PFADD", "PFCOUNT", "PFMERGE",
+    "GEOADD", "GEODIST", "GEOPOS", "GEOHASH",
+    "GEOSEARCH", "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER",
+    "GEORADIUS_RO", "GEORADIUSBYMEMBER_RO",
+    "HSET", "HGET", "HDEL", "HEXISTS", "HLEN", "HSTRLEN", "HGETALL",
+    "HMSET", "HMGET", "HSETNX", "HINCRBY", "HKEYS", "HVALS", "HRANDFIELD",
+    "HINCRBYFLOAT", "HSCAN",
+    "HEXPIRE", "HPEXPIRE", "HEXPIREAT", "HPEXPIREAT",
+    "HTTL", "HPTTL", "HPERSIST",
+    "XADD", "XTRIM", "XRANGE", "XREVRANGE", "XLEN", "XREAD",
+    "XGROUP", "XREADGROUP", "XACK", "XDEL", "XPENDING", "XCLAIM", "XAUTOCLAIM", "XINFO",
+    "ZADD", "ZSCORE", "ZMSCORE", "ZDIFF", "ZUNION", "ZINTER", "ZINTERCARD", "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE", "ZCARD", "ZRANGE", "ZREVRANGE", "ZRANGEBYSCORE",
+    "ZREVRANGEBYSCORE", "ZRANGEBYLEX", "ZREVRANGEBYLEX", "ZLEXCOUNT", "ZCOUNT", "ZREM",
+    "ZREMRANGEBYSCORE", "ZREMRANGEBYRANK", "ZREMRANGEBYLEX",
+    "ZRANK", "ZREVRANK", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZMPOP", "BZMPOP", "BZPOPMIN", "BZPOPMAX", "ZRANDMEMBER", "ZSCAN",
+    "KEYS", "SCAN", "FLUSHALL", "FLUSHDB", "RANDOMKEY", "SORT", "SORT_RO", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
+    "LASTSAVE",
+    "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH", "SELECT", "RESET",
+    "AUTH", "HELLO", "CLIENT", "CONFIG", "SLOWLOG", "LATENCY",
+    "SYNC", "PSYNC", "REPLICAOF"};
+
 /* ---------- LATENCY ----------
 
  * The latency monitor, as in Redis: when latency-monitor-threshold
@@ -1856,11 +1893,32 @@ static void slowlog_record(char **argv, int argc, long long duration_us) {
  * worker), and the AOF fsync runs on the flush thread, so
  * Redis's fork / aof-fsync events have no counterpart here and
  * are never invented -- HISTORY of an unknown event is an empty
- * array and GRAPH of one is an error, as in Redis. LATENCY
- * HISTOGRAM is likewise an honest error for now: no per-command
- * histogram buckets are kept yet. Per-node admin state like
- * SLOWLOG: never AOF-logged or replicated, not persisted across
- * a restart, NOAUTH-gated by the caller, queued inside MULTI. */
+ * array and GRAPH of one is an error, as in Redis. Per-node
+ * admin state like SLOWLOG: never AOF-logged or replicated, not
+ * persisted across a restart, NOAUTH-gated by the caller, queued
+ * inside MULTI.
+ *
+ * LATENCY HISTOGRAM is the other half, as in Redis: while
+ * latency-tracking (a CONFIG parameter, yes by default, as in
+ * Redis) is on, every command that runs through dispatch -- the
+ * same timing point as above, so execution only, a queued
+ * command timed at EXEC, a replicated command counted on the
+ * replica, AOF replay never -- adds its duration to its own
+ * command's histogram, whether or not it crossed the monitor
+ * threshold and whether it succeeded or errored. Buckets are
+ * powers of two microseconds, 1, 2, 4, ... 2^30, a call landing
+ * in the smallest bucket at or above its duration (the top
+ * bucket also catches anything slower, so the cumulative counts
+ * always end at the call count). Keyed by the top-level command
+ * name only: cinder does not split subcommands the way Redis
+ * splits config|get, so CONFIG is one histogram. Commands
+ * handled outside dispatch (the per-client family, transaction
+ * control, a blocking command's wait) and unknown command names
+ * get no histogram; a blocking command queued in MULTI records
+ * its single try at EXEC. LATENCY RESET does not clear the
+ * histograms, as in Redis, and neither does turning tracking
+ * off -- that only stops recording until it is turned back on.
+ * The counts live for the life of the process. */
 #define LATENCY_SAMPLES 160
 
 typedef struct {
@@ -1922,6 +1980,76 @@ static const LatencySample *latency_sample_at(const LatencyEvent *e,
     return &e->samples[(start + i) % LATENCY_SAMPLES];
 }
 
+#define LATENCY_HIST_BUCKETS 31 /* 2^0 .. 2^30 microseconds */
+
+typedef struct {
+    long long calls;
+    long long buckets[LATENCY_HIST_BUCKETS]; /* per-bucket counts;
+                                                the reply makes
+                                                them cumulative */
+} LatencyHistogram;
+
+/* One histogram per command name, parallel to g_command_names. */
+static LatencyHistogram g_latency_histograms[
+    sizeof(g_command_names) / sizeof(g_command_names[0])];
+static int g_latency_tracking = 1; /* CONFIG latency-tracking */
+
+/* Command-name lookup for the histogram table: a small
+   open-addressing hash over g_command_names, built on first use,
+   so recording a call is not a linear scan of every name. Slots
+   hold an index + 1; 0 is empty. */
+#define LATENCY_HIST_SLOTS 512
+static size_t g_latency_hist_slots[LATENCY_HIST_SLOTS];
+static int g_latency_hist_slots_built;
+
+static unsigned latency_name_hash(const char *name) {
+    unsigned h = 2166136261u; /* FNV-1a, case-insensitive */
+    for (const unsigned char *p = (const unsigned char *)name; *p;
+         p++) {
+        h ^= (unsigned)tolower(*p);
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/* Index into g_command_names / g_latency_histograms, or -1 for a
+   name cinder does not answer to. */
+static long latency_histogram_index(const char *name) {
+    if (!g_latency_hist_slots_built) {
+        for (size_t i = 0;
+             i < sizeof(g_command_names) / sizeof(g_command_names[0]);
+             i++) {
+            size_t slot = latency_name_hash(g_command_names[i]) &
+                          (LATENCY_HIST_SLOTS - 1);
+            while (g_latency_hist_slots[slot])
+                slot = (slot + 1) & (LATENCY_HIST_SLOTS - 1);
+            g_latency_hist_slots[slot] = i + 1;
+        }
+        g_latency_hist_slots_built = 1;
+    }
+    size_t slot = latency_name_hash(name) & (LATENCY_HIST_SLOTS - 1);
+    while (g_latency_hist_slots[slot]) {
+        size_t i = g_latency_hist_slots[slot] - 1;
+        if (strcasecmp(name, g_command_names[i]) == 0)
+            return (long)i;
+        slot = (slot + 1) & (LATENCY_HIST_SLOTS - 1);
+    }
+    return -1;
+}
+
+static void latency_histogram_record(const char *cmd,
+                                     long long duration_us) {
+    long i = latency_histogram_index(cmd);
+    if (i < 0) return; /* unknown command: no histogram */
+    LatencyHistogram *h = &g_latency_histograms[i];
+    int bucket = 0;
+    while (bucket < LATENCY_HIST_BUCKETS - 1 &&
+           duration_us > (1LL << bucket))
+        bucket++;
+    h->calls++;
+    h->buckets[bucket]++;
+}
+
 /* ---------- CONFIG ----------
  * The parameters cinder actually has, under their Redis names where
  * the meaning is the same (port, dir, databases, appendonly,
@@ -1943,7 +2071,7 @@ static const char *const g_config_params[] = {
     "port", "dir", "databases", "appendonly", "appendfsync",
     "requirepass", "masterauth", "max-entries", "repl-backlog-size",
     "threads", "slowlog-log-slower-than", "slowlog-max-len",
-    "latency-monitor-threshold",
+    "latency-monitor-threshold", "latency-tracking",
 };
 
 /* Case-insensitive glob with '*' and '?', for CONFIG GET patterns
@@ -2002,6 +2130,8 @@ static void config_value(const char *name, char *buf, size_t cap) {
         snprintf(buf, cap, "%lld", g_slowlog_max_len);
     else if (strcasecmp(name, "latency-monitor-threshold") == 0)
         snprintf(buf, cap, "%lld", g_latency_threshold_ms);
+    else if (strcasecmp(name, "latency-tracking") == 0)
+        snprintf(buf, cap, "%s", g_latency_tracking ? "yes" : "no");
     else if (cap)
         buf[0] = '\0';
 }
@@ -2073,6 +2203,16 @@ static int config_validate_set(const char *name, const char *value,
         }
         return 1;
     }
+    if (strcasecmp(name, "latency-tracking") == 0) {
+        if (strcasecmp(value, "yes") != 0 &&
+            strcasecmp(value, "no") != 0) {
+            snprintf(msg, sizeof(msg),
+                     "Invalid argument '%s' for CONFIG SET "
+                     "'latency-tracking': want yes or no", value);
+            return dbuf_error(reply, msg), 0;
+        }
+        return 1;
+    }
     /* Known but startup-fixed parameters, each with its flag. */
     static const struct { const char *name, *why; } fixed[] = {
         {"port", "the listener is already bound; restart with --port"},
@@ -2140,6 +2280,12 @@ static int config_apply_set(const char *name, const char *value) {
     }
     if (strcasecmp(name, "latency-monitor-threshold") == 0) {
         parse_ll(value, &g_latency_threshold_ms); /* validated */
+        return 0;
+    }
+    if (strcasecmp(name, "latency-tracking") == 0) {
+        /* Turning tracking off stops recording; the histograms
+           already gathered stay until the process ends. */
+        g_latency_tracking = strcasecmp(value, "yes") == 0;
         return 0;
     }
     return -1; /* unreachable after validation */
@@ -3267,9 +3413,10 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "SET <parameter> <value> [<parameter> <value> ...]",
                 "    Set parameters at runtime: appendfsync, requirepass,",
                 "    masterauth, max-entries, slowlog-log-slower-than,",
-                "    slowlog-max-len and latency-monitor-threshold. port,",
-                "    dir, databases, appendonly, repl-backlog-size and",
-                "    threads are fixed at",
+                "    slowlog-max-len, latency-monitor-threshold and",
+                "    latency-tracking. port, dir, databases,",
+                "    appendonly, repl-backlog-size and threads are",
+                "    fixed at",
                 "    startup and answer an error naming the startup flag.",
                 "    Every pair is validated before any is applied.",
                 "RESETSTAT",
@@ -3402,11 +3549,12 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
     }
     if (strcasecmp(cmd, "LATENCY") == 0) {
         /* LATENCY LATEST / HISTORY event / GRAPH event / DOCTOR /
-           RESET [event ...] / HELP, as in Redis, over the events
-           in g_latency_events (see the LATENCY section above
+           RESET [event ...] / HISTOGRAM [command ...] / HELP, as
+           in Redis, over the events in g_latency_events and the
+           per-command histograms (see the LATENCY section above
            dispatch_inner): "command" is the only event cinder
-           measures. HISTOGRAM is an honest error: no per-command
-           histogram buckets are kept yet. */
+           measures, and histograms key on the top-level command
+           name. */
         if (argc == 2 && strcasecmp(argv[1], "HELP") == 0) {
             static const char *help[] = {
                 "LATENCY <subcommand> [<arg> ...]. Subcommands are:",
@@ -3427,13 +3575,18 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    them with no argument) and return how many",
                 "    events were reset.",
                 "HISTOGRAM [<command> ...]",
-                "    Not supported: cinder keeps no per-command",
-                "    latency histograms yet.",
+                "    Return the per-command latency histograms, as",
+                "    command name / calls / cumulative microsecond",
+                "    buckets. With no argument, every command with",
+                "    recorded calls; an unknown command, or one with",
+                "    none, is left out.",
                 "HELP",
                 "    Return this help.",
                 "Samples are recorded while the CONFIG parameter",
                 "latency-monitor-threshold is positive; the only",
-                "event cinder measures is \"command\".",
+                "event cinder measures is \"command\". Histograms",
+                "are recorded while latency-tracking is yes (the",
+                "default).",
             };
             dbuf_array_header(reply, (long long)(sizeof(help) / sizeof(help[0])));
             for (size_t i = 0; i < sizeof(help) / sizeof(help[0]); i++)
@@ -3592,8 +3745,71 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             dbuf_int(reply, reset);
             return 0;
         }
-        if (argc >= 2 && strcasecmp(argv[1], "HISTOGRAM") == 0)
-            return dbuf_error(reply, "LATENCY HISTOGRAM is not supported: cinder keeps no per-command latency histograms yet"), 0;
+        if (argc >= 2 && strcasecmp(argv[1], "HISTOGRAM") == 0) {
+            /* The Redis reply, flattened as RESP2 carries a map:
+               [name, ["calls", n, "histogram",
+               [bucket-us, cumulative-count, ...]], ...], empty
+               buckets left out. No argument means every command
+               with recorded calls, in COMMAND-table order; named
+               commands answer in the order asked, each once, and
+               an unknown name or one with no calls is left out,
+               as in Redis. Names answer lower-case. This very
+               call is recorded after it answers, so it shows up
+               from the next HISTOGRAM on. */
+            /* Selected histogram indexes, in reply order: table
+               order with no argument, asked order (first mention
+               only) with names. At most one per known command. */
+            long selected[sizeof(g_command_names) /
+                          sizeof(g_command_names[0])];
+            size_t entries = 0;
+            if (argc == 2) {
+                for (size_t i = 0;
+                     i < sizeof(g_latency_histograms) /
+                             sizeof(g_latency_histograms[0]);
+                     i++)
+                    if (g_latency_histograms[i].calls > 0)
+                        selected[entries++] = (long)i;
+            } else {
+                for (int j = 2; j < argc; j++) {
+                    long i = latency_histogram_index(argv[j]);
+                    if (i < 0 ||
+                        g_latency_histograms[i].calls == 0)
+                        continue;
+                    size_t k = 0;
+                    while (k < entries && selected[k] != i) k++;
+                    if (k == entries) selected[entries++] = i;
+                }
+            }
+            dbuf_array_header(reply, (long long)entries * 2);
+            for (size_t e = 0; e < entries; e++) {
+                long idx = selected[e];
+                const LatencyHistogram *h =
+                    &g_latency_histograms[idx];
+                char lower[64];
+                size_t li = 0;
+                for (const char *p = g_command_names[idx];
+                     *p && li < sizeof(lower) - 1; p++)
+                    lower[li++] = (char)tolower((unsigned char)*p);
+                lower[li] = '\0';
+                dbuf_bulk(reply, lower, li);
+                dbuf_array_header(reply, 4);
+                dbuf_bulk(reply, "calls", 5);
+                dbuf_int(reply, h->calls);
+                dbuf_bulk(reply, "histogram", 9);
+                long long nonempty = 0;
+                for (int b = 0; b < LATENCY_HIST_BUCKETS; b++)
+                    if (h->buckets[b] > 0) nonempty++;
+                dbuf_array_header(reply, nonempty * 2);
+                long long cumulative = 0;
+                for (int b = 0; b < LATENCY_HIST_BUCKETS; b++) {
+                    if (h->buckets[b] == 0) continue;
+                    cumulative += h->buckets[b];
+                    dbuf_int(reply, 1LL << b);
+                    dbuf_int(reply, cumulative);
+                }
+            }
+            return 0;
+        }
         if (argc < 2)
             return dbuf_error(reply, "wrong number of arguments for 'latency' command"), 0;
         return dbuf_error(reply, "Unknown subcommand or wrong number of arguments for 'latency'. Try LATENCY HELP."), 0;
@@ -9212,38 +9428,14 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
         return 0;
     }
     if (strcasecmp(cmd, "COMMAND") == 0) {
-        static const char *names[] = {"PING", "ECHO", "QUIT", "SHUTDOWN", "SET", "GET",
-            "MSET", "MGET", "GETDEL", "GETEX",
-            "SETNX", "SETEX", "GETSET", "APPEND", "STRLEN",
-            "GETRANGE", "SETRANGE", "SETBIT", "GETBIT", "BITCOUNT", "BITOP", "BITFIELD",
-            "DEL", "EXISTS", "TYPE", "RENAME", "RENAMENX", "COPY", "DUMP", "RESTORE", "MIGRATE", "UNLINK", "OBJECT", "MEMORY", "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "TTL", "PTTL", "PERSIST", "INCR", "DECR",
-            "INCRBY", "DECRBY", "LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LRANGE",
-            "LINDEX", "LSET", "LINSERT", "LPUSHX", "RPUSHX", "LTRIM", "LPOS", "LREM",
-            "LMOVE", "BLMOVE", "RPOPLPUSH", "BRPOPLPUSH", "LMPOP", "BLMPOP", "BLPOP", "BRPOP",
-            "SADD", "SREM", "SMEMBERS", "SSCAN", "SISMEMBER", "SMISMEMBER", "SRANDMEMBER", "SPOP", "SCARD", "SDIFF", "SDIFFSTORE", "SINTER", "SINTERSTORE", "SINTERCARD", "SUNION", "SUNIONSTORE", "SMOVE",
-            "PFADD", "PFCOUNT", "PFMERGE",
-            "GEOADD", "GEODIST", "GEOPOS", "GEOHASH",
-            "GEOSEARCH", "GEOSEARCHSTORE", "GEORADIUS", "GEORADIUSBYMEMBER",
-            "GEORADIUS_RO", "GEORADIUSBYMEMBER_RO",
-            "HSET", "HGET", "HDEL", "HEXISTS", "HLEN", "HSTRLEN", "HGETALL",
-            "HMSET", "HMGET", "HSETNX", "HINCRBY", "HKEYS", "HVALS", "HRANDFIELD",
-            "HINCRBYFLOAT", "HSCAN",
-            "HEXPIRE", "HPEXPIRE", "HEXPIREAT", "HPEXPIREAT",
-            "HTTL", "HPTTL", "HPERSIST",
-            "XADD", "XTRIM", "XRANGE", "XREVRANGE", "XLEN", "XREAD",
-            "XGROUP", "XREADGROUP", "XACK", "XDEL", "XPENDING", "XCLAIM", "XAUTOCLAIM", "XINFO",
-            "ZADD", "ZSCORE", "ZMSCORE", "ZDIFF", "ZUNION", "ZINTER", "ZINTERCARD", "ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE", "ZCARD", "ZRANGE", "ZREVRANGE", "ZRANGEBYSCORE",
-            "ZREVRANGEBYSCORE", "ZRANGEBYLEX", "ZREVRANGEBYLEX", "ZLEXCOUNT", "ZCOUNT", "ZREM",
-            "ZREMRANGEBYSCORE", "ZREMRANGEBYRANK", "ZREMRANGEBYLEX",
-            "ZRANK", "ZREVRANK", "ZINCRBY", "ZPOPMIN", "ZPOPMAX", "ZMPOP", "BZMPOP", "BZPOPMIN", "BZPOPMAX", "ZRANDMEMBER", "ZSCAN",
-            "KEYS", "SCAN", "FLUSHALL", "FLUSHDB", "RANDOMKEY", "SORT", "SORT_RO", "DBSIZE", "INFO", "COMMAND", "SAVE", "BGSAVE",
-            "LASTSAVE",
-            "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH", "SELECT", "RESET",
-            "AUTH", "HELLO", "CLIENT", "CONFIG", "SLOWLOG", "LATENCY",
-            "SYNC", "PSYNC", "REPLICAOF"};
-        dbuf_array_header(reply, (long long)(sizeof(names) / sizeof(names[0])));
-        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
-            dbuf_bulk(reply, names[i], strlen(names[i]));
+        dbuf_array_header(reply,
+                          (long long)(sizeof(g_command_names) /
+                                      sizeof(g_command_names[0])));
+        for (size_t i = 0;
+             i < sizeof(g_command_names) / sizeof(g_command_names[0]);
+             i++)
+            dbuf_bulk(reply, g_command_names[i],
+                      strlen(g_command_names[i]));
         return 0;
     }
     if (strcasecmp(cmd, "SAVE") == 0) {
@@ -9318,19 +9510,23 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
 }
 
 
-/* Time one command's execution and record it in the slow log
-   and/or as a latency sample when it crosses the respective
-   threshold (see the SLOWLOG and LATENCY sections above
-   dispatch_inner). SLOWLOG itself is never slow-logged and
-   LATENCY itself is never sampled, an AOF replay is neither,
-   and when both are disabled the clock is skipped entirely. */
+/* Time one command's execution and record it in the slow log,
+   as a latency sample, and/or in its command's latency
+   histogram, whichever are on (see the SLOWLOG and LATENCY
+   sections above dispatch_inner). SLOWLOG itself is never
+   slow-logged and LATENCY itself is never sampled, but both are
+   histogrammed like any other command, as in Redis. An AOF
+   replay is none of the three, and when all three are off the
+   clock is skipped entirely. */
 static int dispatch(char **argv, int argc, Dbuf *reply) {
     int want_slowlog = g_slowlog_threshold_us >= 0 &&
                        g_slowlog_max_len > 0 &&
                        strcasecmp(argv[0], "SLOWLOG") != 0;
     int want_latency = g_latency_threshold_ms > 0 &&
                        strcasecmp(argv[0], "LATENCY") != 0;
-    if (g_replaying || (!want_slowlog && !want_latency))
+    int want_histogram = g_latency_tracking;
+    if (g_replaying ||
+        (!want_slowlog && !want_latency && !want_histogram))
         return dispatch_inner(argv, argc, reply);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -9340,6 +9536,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
                    (t1.tv_nsec - t0.tv_nsec) / 1000;
     if (want_slowlog) slowlog_record(argv, argc, us);
     if (want_latency) latency_record_command(us);
+    if (want_histogram) latency_histogram_record(argv[0], us);
     return rc;
 }
 
@@ -9895,7 +10092,8 @@ static int client_pause_active(void) {
    SORT and GEORADIUS/BYMEMBER read unless they STORE; GETEX reads
    unless it sets a TTL; CONFIG reads only for GET/HELP, a SET waits;
    SLOWLOG reads for GET/LEN/HELP, a RESET waits; LATENCY reads
-   for LATEST/HISTORY/GRAPH/DOCTOR/HELP, a RESET waits. */
+   for LATEST/HISTORY/GRAPH/DOCTOR/HISTOGRAM/HELP, a RESET
+   waits. */
 static int command_runs_during_write_pause(char **argv, int argc) {
     static const char *readonly[] = {
         "PING", "ECHO", "QUIT", "SHUTDOWN", "GET", "MGET", "STRLEN",
@@ -9939,6 +10137,7 @@ static int command_runs_during_write_pause(char **argv, int argc) {
                              strcasecmp(argv[1], "HISTORY") == 0 ||
                              strcasecmp(argv[1], "GRAPH") == 0 ||
                              strcasecmp(argv[1], "DOCTOR") == 0 ||
+                             strcasecmp(argv[1], "HISTOGRAM") == 0 ||
                              strcasecmp(argv[1], "HELP") == 0);
     if (strcasecmp(cmd, "GETEX") == 0) {
         for (int i = 2; i < argc; i++)
