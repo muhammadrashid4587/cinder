@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.158.0"
+#define CINDER_VERSION "0.159.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -467,7 +467,8 @@ static void info_clients_counts(size_t *connected, size_t *blocked,
                                 size_t *tracking, size_t *watching,
                                 size_t *watching_keys,
                                 size_t *blocking_keys,
-                                size_t *blocking_keys_on_nokey);
+                                size_t *blocking_keys_on_nokey,
+                                size_t *in_timeout_table);
 static void repl_info_replicas(Dbuf *info);
 
 /* Parse the "FIELDS numfields field ..." tail of a hash-field TTL
@@ -9761,7 +9762,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            Clients is `connected_clients` / `blocked_clients` /
            `tracking_clients` / `watching_clients` /
            `total_watching_keys` / `total_blocking_keys` /
-           `total_blocking_keys_on_nokey` counted live
+           `total_blocking_keys_on_nokey` /
+           `clients_in_timeout_table` counted live
            off the connection table (see info_clients_counts):
            normal clients only, replica connections and this
            node's link to its primary excluded, as in Redis,
@@ -9775,7 +9777,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            parked keys that do not exist in the store at the
            moment INFO runs (checked per parked key with a
            side-effect-free peek, so the report counts no
-           keyspace lookup and purges nothing). Commandstats is one
+           keyspace lookup and purges nothing), and
+           clients_in_timeout_table the subset of the blocked
+           clients whose parked command carries a deadline (a
+           non-zero timeout/BLOCK; timeout 0 waits forever and
+           is not in the table, as in Redis -- cinder has no
+           WAIT, so blocking commands are the only entries).
+           Commandstats is one
            `cmdstat_<command>` line per command with recorded
            calls, in COMMAND-table order,
            in Redis's shape (`calls`, `usec`, `usec_per_call`,
@@ -9855,11 +9863,12 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
         if (want_clients) {
             size_t connected = 0, blocked = 0, tracking = 0, watching = 0;
             size_t watching_keys = 0, blocking_keys = 0;
-            size_t blocking_keys_on_nokey = 0;
+            size_t blocking_keys_on_nokey = 0, in_timeout_table = 0;
             info_clients_counts(&connected, &blocked, &tracking,
                                 &watching, &watching_keys,
                                 &blocking_keys,
-                                &blocking_keys_on_nokey);
+                                &blocking_keys_on_nokey,
+                                &in_timeout_table);
             dbuf_putf(&info, "# Clients\r\n");
             dbuf_putf(&info, "connected_clients:%zu\r\n", connected);
             dbuf_putf(&info, "blocked_clients:%zu\r\n", blocked);
@@ -9872,6 +9881,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             dbuf_putf(&info,
                           "total_blocking_keys_on_nokey:%zu\r\n",
                           blocking_keys_on_nokey);
+            dbuf_putf(&info, "clients_in_timeout_table:%zu\r\n",
+                          in_timeout_table);
         }
         if (want_keyspace) {
             dbuf_putf(&info, "# Keyspace\r\n");
@@ -11265,10 +11276,26 @@ static size_t repl_connected_replicas(void) {
    wrong-type value a blocking pop skips -- drops out of
    this count while staying in total_blocking_keys, and
    deleting it puts it back. The same missing key waited
-   on by two connections counts twice here too. All are
-   counted off the same walk so all seven counts always
-   describe one moment. State, not statistics: CONFIG
-   RESETSTAT leaves all seven alone.
+   on by two connections counts twice here too.
+   clients_in_timeout_table is the subset of the blocked
+   clients whose parked command carries a deadline, as in
+   Redis, whose timeout table holds exactly the clients
+   that will be woken by a timeout: a non-zero timeout on
+   a blocking pop/move or a non-zero BLOCK on XREAD /
+   XREADGROUP (deadline_ms >= 0 on the parked request).
+   Timeout 0 / BLOCK 0 waits forever, carries no deadline,
+   and is not counted, however long it parks; nor is a
+   BLOCK so large its deadline would overflow, which
+   cinder parks with no deadline rather than a wrapped
+   one. Cinder has no WAIT/WAITAOF, so parked blocking
+   commands are the only entries its table can hold, and
+   a command held by CLIENT PAUSE is not an entry either
+   (the pause deadline is the server's, not the client's).
+   Waking, timing out, CLIENT UNBLOCK, and disconnect
+   drop the entry with the park. All are counted off the
+   same walk so all eight counts always describe one
+   moment. State, not statistics: CONFIG RESETSTAT
+   leaves all eight alone.
    Fields Redis reports that cinder does not track
    (maxclients -- cinder sets no client limit -- the recent
    buffer peaks, ...) are omitted rather than invented. */
@@ -11276,9 +11303,10 @@ static void info_clients_counts(size_t *connected, size_t *blocked,
                                 size_t *tracking, size_t *watching,
                                 size_t *watching_keys,
                                 size_t *blocking_keys,
-                                size_t *blocking_keys_on_nokey) {
+                                size_t *blocking_keys_on_nokey,
+                                size_t *in_timeout_table) {
     size_t conn = 0, blk = 0, trk = 0, wat = 0, wkeys = 0, bkeys = 0;
-    size_t bkeys_nokey = 0;
+    size_t bkeys_nokey = 0, timeout_table = 0;
     for (size_t i = 0; i < g_nclients; i++) {
         Client *cl = &g_clients[i];
         if (cl->dead || cl->is_replica || cl->is_repl_link)
@@ -11286,6 +11314,11 @@ static void info_clients_counts(size_t *connected, size_t *blocked,
         conn++;
         if (cl->xread_block || cl->xreadgroup_block || cl->mpop_block)
             blk++;
+        if ((cl->xread_block && cl->xread_block->deadline_ms >= 0) ||
+            (cl->xreadgroup_block &&
+             cl->xreadgroup_block->args.deadline_ms >= 0) ||
+            (cl->mpop_block && cl->mpop_block->deadline_ms >= 0))
+            timeout_table++;
         if (cl->xread_block) {
             bkeys += cl->xread_block->nstreams;
             for (size_t k = 0; k < cl->xread_block->nstreams; k++)
@@ -11322,6 +11355,7 @@ static void info_clients_counts(size_t *connected, size_t *blocked,
     *watching_keys = wkeys;
     *blocking_keys = bkeys;
     *blocking_keys_on_nokey = bkeys_nokey;
+    *in_timeout_table = timeout_table;
 }
 
 /* Mark the outbound replication link dead; the sweep at the end of
