@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.147.0"
+#define CINDER_VERSION "0.148.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -1946,7 +1946,26 @@ static const char *const g_command_names[] = {"PING", "ECHO", "QUIT", "SHUTDOWN"
  * CONFIG RESETSTAT restarts CONFIG's own line at the reset call.
  * Redis's rejected_calls/failed_calls are not tracked separately
  * here and are omitted from the reply rather than reported as
- * invented zeros. CONFIG RESETSTAT zeroes both halves. */
+ * invented zeros. CONFIG RESETSTAT zeroes both halves.
+ *
+ * INFO errorstats is the companion, as in Redis: one
+ * errorstat_<code>:count=<n> line per error code seen, where the
+ * code is the first token of the error reply on the wire (ERR for
+ * most cinder errors, BUSYKEY and IOERR where the reply carries
+ * those codes). It is counted at the same dispatch point, from
+ * the reply dispatch_inner just produced: a top-level error reply
+ * counts once under its code, a queued command counts at EXEC
+ * (an error element in the EXEC array was a top-level error in
+ * its own dispatch), a replicated command counts on the replica,
+ * and AOF replay never counts. An unknown command name counts
+ * under ERR, as its reply says, even though it gets no
+ * commandstats line. Errors answered outside dispatch -- the
+ * NOAUTH gate, AUTH's WRONGPASS, HELLO's NOPROTO, a blocking
+ * client's UNBLOCKED -- are not counted, the same boundary
+ * commandstats draws. Lines answer in code order (alphabetical),
+ * so the section is deterministic whatever order errors arrived
+ * in; a code with no errors since the last CONFIG RESETSTAT
+ * (which zeroes the section, as in Redis) has no line. */
 #define LATENCY_SAMPLES 160
 
 typedef struct {
@@ -2087,6 +2106,62 @@ static void latency_histogram_record(const char *cmd,
         bucket++;
     h->hist_calls++;
     h->buckets[bucket]++;
+}
+
+/* INFO errorstats: counts by wire error code (see above). The
+   codes are server-generated, so a small fixed table holds every
+   code cinder can emit; a code that somehow found the table full
+   would go uncounted rather than evict a real count. */
+#define ERRORSTAT_MAX_CODES 64
+#define ERRORSTAT_CODE_CAP 32
+typedef struct {
+    char code[ERRORSTAT_CODE_CAP];
+    long long count;
+} ErrorStat;
+static ErrorStat g_errorstats[ERRORSTAT_MAX_CODES];
+static size_t g_errorstats_len;
+
+/* Count one dispatched reply if it is a top-level error: the code
+   is the token after the leading '-', up to the first space or
+   the end of the line. Anything else (a simple string, an
+   integer, a bulk or array reply -- including an array holding
+   error elements some handler built itself) counts nothing. */
+static void errorstats_record(const Dbuf *reply) {
+    if (!reply->data || reply->len < 2 || reply->data[0] != '-')
+        return;
+    char code[ERRORSTAT_CODE_CAP];
+    size_t n = 0;
+    while (1 + n < reply->len && n < sizeof(code) - 1) {
+        char ch = reply->data[1 + n];
+        if (!((ch >= 'A' && ch <= 'Z') ||
+              (ch >= 'a' && ch <= 'z') ||
+              (ch >= '0' && ch <= '9') || ch == '_'))
+            break;
+        code[n++] = ch;
+    }
+    if (n == 0) return;
+    /* The token must end at a space or the line end; a longer
+       token than the cap is not a code cinder emits, and
+       truncating it could merge two codes into one line. */
+    if (1 + n < reply->len && reply->data[1 + n] != ' ' &&
+        reply->data[1 + n] != '\r')
+        return;
+    code[n] = '\0';
+    for (size_t i = 0; i < g_errorstats_len; i++) {
+        if (strcmp(g_errorstats[i].code, code) == 0) {
+            g_errorstats[i].count++;
+            return;
+        }
+    }
+    if (g_errorstats_len >= ERRORSTAT_MAX_CODES) return;
+    memcpy(g_errorstats[g_errorstats_len].code, code, n + 1);
+    g_errorstats[g_errorstats_len].count = 1;
+    g_errorstats_len++;
+}
+
+static void errorstats_reset(void) {
+    memset(g_errorstats, 0, sizeof(g_errorstats));
+    g_errorstats_len = 0;
 }
 
 /* ---------- CONFIG ----------
@@ -3441,7 +3516,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            the startup limit is enforced. RESETSTAT zeroes the
            cumulative counters cinder actually keeps -- commands
            processed, the per-command latency histograms and
-           INFO commandstats, finished
+           INFO commandstats and errorstats, finished
            thread-pool jobs, completed AOF syncs, and INFO's
            keyspace hits/misses and expired/evicted keys -- and
            nothing
@@ -3469,7 +3544,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "RESETSTAT",
                 "    Zero the statistics: commands processed, the",
                 "    per-command latency histograms and INFO",
-                "    commandstats, finished",
+                "    commandstats and errorstats, finished",
                 "    thread-pool jobs, completed AOF syncs, and",
                 "    INFO's keyspace hits/misses and",
                 "    expired/evicted keys.",
@@ -3539,6 +3614,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             g_net_output_bytes = 0;
             memset(g_latency_histograms, 0,
                    sizeof(g_latency_histograms));
+            errorstats_reset();
             tp_reset_jobs_completed(g_pool);
             aof_reset_flush_count();
             store_stats_reset(g_store);
@@ -9440,18 +9516,19 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
     }
     if (strcasecmp(cmd, "INFO") == 0) {
         /* INFO [section ...] — section filtering, as in Redis
-           (multiple sections since Redis 7.0). cinder emits four
+           (multiple sections since Redis 7.0). cinder emits five
            sections — Server, Keyspace, Replication,
-           Commandstats — and those names (case-insensitive,
-           duplicates collapsed, output in that canonical order
-           whatever order they were asked in) select them. No
-           argument, `default`, `all`, and `everything` all
-           answer the four: cinder has no non-default or module
-           sections for `all`/`everything` to add. A name cinder
-           does not emit — a Redis section it has no counterpart
-           for (`clients`, `memory`, `persistence`, `stats`,
-           `cpu`, `latencystats`, `cluster`, `sentinel`,
-           `modules`, `errorstats`; the counters Redis files
+           Commandstats, Errorstats — and those names
+           (case-insensitive, duplicates collapsed, output in
+           that canonical order whatever order they were asked
+           in) select them. No argument, `default`, `all`, and
+           `everything` all answer the five: cinder has no
+           non-default or module sections for
+           `all`/`everything` to add. A name cinder does not
+           emit — a Redis section it has no counterpart for
+           (`clients`, `memory`, `persistence`, `stats`, `cpu`,
+           `latencystats`, `cluster`, `sentinel`, `modules`; the
+           counters Redis files
            under Stats and Persistence live under Server/Keyspace
            here), or any other unknown word — is ignored, as
            Redis ignores a section it does not know, so
@@ -9462,7 +9539,11 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            in Redis's shape (`calls`, `usec`, `usec_per_call`;
            rejected/failed calls are not tracked separately and
            are omitted, not zeroed — see the LATENCY section
-           above dispatch_inner). This INFO call itself is
+           above dispatch_inner). Errorstats is one
+           `errorstat_<code>:count=<n>` line per wire error code
+           seen since the last CONFIG RESETSTAT, in code order,
+           counted at the same dispatch point (same section of
+           the code). This INFO call itself is
            recorded after it answers, so it appears from the next
            INFO on. Read-only: nothing is logged or replicated,
            and it is safe to run on a replica. */
@@ -9470,6 +9551,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
         int want_keyspace = argc == 1;
         int want_replication = argc == 1;
         int want_commandstats = argc == 1;
+        int want_errorstats = argc == 1;
         for (int i = 1; i < argc; i++) {
             if (strcasecmp(argv[i], "server") == 0)
                 want_server = 1;
@@ -9479,11 +9561,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 want_replication = 1;
             else if (strcasecmp(argv[i], "commandstats") == 0)
                 want_commandstats = 1;
+            else if (strcasecmp(argv[i], "errorstats") == 0)
+                want_errorstats = 1;
             else if (strcasecmp(argv[i], "default") == 0 ||
                      strcasecmp(argv[i], "all") == 0 ||
                      strcasecmp(argv[i], "everything") == 0)
                 want_server = want_keyspace = want_replication =
-                    want_commandstats = 1;
+                    want_commandstats = want_errorstats = 1;
             /* Unknown section: ignored, as in Redis. */
         }
         Dbuf info = {0};
@@ -9582,6 +9666,27 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                           (double)h->usec / (double)h->calls);
             }
         }
+        if (want_errorstats) {
+            dbuf_putf(&info, "# Errorstats\r\n");
+            /* Code order, not arrival order: selection-sort the
+               (tiny) table's indices by code for the reply. */
+            size_t order[ERRORSTAT_MAX_CODES];
+            for (size_t i = 0; i < g_errorstats_len; i++)
+                order[i] = i;
+            for (size_t i = 0; i < g_errorstats_len; i++)
+                for (size_t j = i + 1; j < g_errorstats_len; j++)
+                    if (strcmp(g_errorstats[order[j]].code,
+                               g_errorstats[order[i]].code) < 0) {
+                        size_t t = order[i];
+                        order[i] = order[j];
+                        order[j] = t;
+                    }
+            for (size_t i = 0; i < g_errorstats_len; i++) {
+                const ErrorStat *e = &g_errorstats[order[i]];
+                dbuf_putf(&info, "errorstat_%s:count=%lld\r\n",
+                          e->code, e->count);
+            }
+        }
         dbuf_bulk(reply, info.data ? info.data : "", info.len);
         free(info.data);
         return 0;
@@ -9671,8 +9776,10 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
 
 /* Time one command's execution and record it in the slow log,
    as a latency sample, and/or in its command's latency
-   histogram, whichever are on, and always in its commandstats
-   line (see the SLOWLOG and LATENCY sections above
+   histogram, whichever are on, always in its commandstats
+   line, and -- when the reply is an error -- in INFO
+   errorstats under the reply's wire code (see the SLOWLOG and
+   LATENCY sections above
    dispatch_inner). SLOWLOG itself is never slow-logged and
    LATENCY itself is never sampled, but both are histogrammed
    and commandstats-counted like any other command, as in
@@ -9694,6 +9801,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
     if (want_slowlog) slowlog_record(argv, argc, us);
     if (want_latency) latency_record_command(us);
     latency_histogram_record(argv[0], us);
+    errorstats_record(reply);
     return rc;
 }
 

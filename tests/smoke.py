@@ -1170,10 +1170,10 @@ def main():
                net["total_net_output_bytes"]),
               ("1", "42", str(5 + info_wire + len("+PONG\r\n"))))
         c2.close()
-        # INFO [section ...] filtering: the four sections cinder
+        # INFO [section ...] filtering: the five sections cinder
         # emits, selected case-insensitively, duplicates collapsed
         # and output in canonical order; default/all/everything
-        # answer all four (no non-default or module sections to
+        # answer all five (no non-default or module sections to
         # add); an unknown section — including a Redis section
         # cinder does not emit, like stats — is ignored, as in
         # Redis, so it alone answers an empty bulk string.
@@ -1181,7 +1181,7 @@ def main():
             return [line[2:] for line in raw.split("\r\n")
                     if line.startswith("# ")]
         all_sections = ["Server", "Keyspace", "Replication",
-                        "Commandstats"]
+                        "Commandstats", "Errorstats"]
         check("INFO default sections",
               info_sections(c.cmd("INFO")), all_sections)
         server_info = c.cmd("INFO", "server")
@@ -1275,6 +1275,74 @@ def main():
         check("CONFIG SET latency-tracking yes after commandstats",
               c.cmd("CONFIG", "SET", "latency-tracking", "yes"), "OK")
         check("DEL cs:k", c.cmd("DEL", "cs:k"), 1)
+        # INFO errorstats: one errorstat_<code>:count=<n> line per
+        # wire error code, counted at the same dispatch point as
+        # commandstats -- a queued command at EXEC, an unknown
+        # command under ERR (its reply's code, though it has no
+        # commandstats line), successes never -- in code order,
+        # zeroed by CONFIG RESETSTAT.
+        def errorstats(raw):
+            stats = {}
+            for line in raw.split("\r\n"):
+                if line.startswith("errorstat_"):
+                    code, rest = line[len("errorstat_"):].split(":", 1)
+                    stats[code] = rest
+            return stats
+        check("CONFIG RESETSTAT for errorstats",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        es_raw = c.cmd("INFO", "errorstats")
+        check("INFO errorstats section only, empty after reset",
+              (info_sections(es_raw), errorstats(es_raw)),
+              (["Errorstats"], {}))
+        check("SET for errorstats", c.cmd("SET", "es:k", "v"), "OK")
+        check("INCR non-integer for errorstats",
+              c.cmd("INCR", "es:k"),
+              ("error", "ERR value is not an integer or out of range"))
+        check("LPUSH wrong type for errorstats",
+              c.cmd("LPUSH", "es:k", "x"),
+              ("error", "ERR WRONGTYPE Operation against a key "
+                        "holding the wrong kind of value"))
+        check("GET wrong args for errorstats", c.cmd("GET"),
+              ("error", "ERR wrong number of arguments for 'get' "
+                        "command"))
+        check("unknown command for errorstats",
+              c.cmd("NOSUCHCMD"),
+              ("error", "ERR unknown command"))
+        # A queued error counts at EXEC, as an error element.
+        check("MULTI for errorstats", c.cmd("MULTI"), "OK")
+        check("queue INCR for errorstats", c.cmd("INCR", "es:k"),
+              "QUEUED")
+        check("EXEC error element for errorstats", c.cmd("EXEC"),
+              [("error",
+                "ERR value is not an integer or out of range")])
+        # BUSYKEY carries its own wire code, not ERR.
+        es_payload = c.cmd("DUMP", "es:k")
+        check("RESTORE busykey for errorstats",
+              c.cmd("RESTORE", "es:k", "0", es_payload),
+              ("error", "BUSYKEY Target key name already exists."))
+        es_raw = c.cmd("INFO", "ERRORSTATS")
+        check("INFO errorstats exact counts",
+              errorstats(es_raw),
+              {"BUSYKEY": "count=1", "ERR": "count=5"})
+        check("INFO errorstats code order",
+              [line.split(":")[0] for line in es_raw.split("\r\n")
+               if line.startswith("errorstat_")],
+              ["errorstat_BUSYKEY", "errorstat_ERR"])
+        # A successful INFO adds nothing; the counts stand.
+        check("INFO errorstats success not counted",
+              errorstats(c.cmd("INFO", "errorstats")),
+              {"BUSYKEY": "count=1", "ERR": "count=5"})
+        check("INFO errorstats canonical order",
+              info_sections(c.cmd("INFO", "errorstats",
+                                  "commandstats", "server")),
+              ["Server", "Commandstats", "Errorstats"])
+        check("INFO server has no errorstat lines",
+              "errorstat_" in c.cmd("INFO", "server"), False)
+        check("DEL es:k", c.cmd("DEL", "es:k"), 1)
+        check("CONFIG RESETSTAT zeroes errorstats",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("INFO errorstats empty after second reset",
+              errorstats(c.cmd("INFO", "errorstats")), {})
         # The RESETSTATs above cleared the latency histograms;
         # restore the ping sample the LATENCY checks below assume.
         check("PING after keyspace stats", c.cmd("PING"), "PONG")
@@ -9431,7 +9499,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.147.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.148.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
