@@ -413,6 +413,12 @@ void aof_flush_info(AofFlushInfo *out) {
     pthread_mutex_unlock(&aof_mu);
 }
 
+void aof_reset_flush_count(void) {
+    pthread_mutex_lock(&aof_mu);
+    aof_flush_count = 0;
+    pthread_mutex_unlock(&aof_mu);
+}
+
 void aof_close(void) {
     if (aof_fd < 0) return;
     /* Flush any staged bytes to the file before stopping the thread:

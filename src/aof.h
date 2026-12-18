@@ -79,6 +79,11 @@ typedef struct {
 } AofFlushInfo;
 void aof_flush_info(AofFlushInfo *out);
 
+/* Zero the completed-sync count INFO reports (CONFIG RESETSTAT).
+   Only the statistic: the append/synced counts deferred replies
+   wait on are untouched, so no waiter is released or stranded. */
+void aof_reset_flush_count(void);
+
 void aof_close(void);
 
 #endif

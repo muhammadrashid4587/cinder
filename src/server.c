@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.141.0"
+#define CINDER_VERSION "0.143.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -1918,7 +1918,7 @@ static const char *const g_command_names[] = {"PING", "ECHO", "QUIT", "SHUTDOWN"
  * its single try at EXEC. LATENCY RESET does not clear the
  * histograms, as in Redis, and neither does turning tracking
  * off -- that only stops recording until it is turned back on.
- * The counts live for the life of the process. */
+ * CONFIG RESETSTAT is the reset, as in Redis. */
 #define LATENCY_SAMPLES 160
 
 typedef struct {
@@ -3399,11 +3399,16 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            connections (and RESET) at once; connections already
            authenticated stay authenticated, as in Redis. A lowered
            max-entries evicts from the next write on, the same point
-           the startup limit is enforced. RESETSTAT and REWRITE are
-           honest errors: the counters RESETSTAT would zero are
-           scattered across subsystems with no single reset, and
-           there is no config file to rewrite (settings come from
-           the command line and do not persist across a restart). */
+           the startup limit is enforced. RESETSTAT zeroes the
+           cumulative counters cinder actually keeps -- commands
+           processed, the per-command latency histograms, finished
+           thread-pool jobs, completed AOF syncs -- and nothing
+           else: the slow log and the latency monitor have their
+           own RESETs, and uptime, key count, replication offsets
+           and last-save state are state, not statistics. REWRITE
+           stays an honest error: there is no config file to
+           rewrite (settings come from the command line and do not
+           persist across a restart). */
         if (argc == 2 && strcasecmp(argv[1], "HELP") == 0) {
             static const char *help[] = {
                 "CONFIG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
@@ -3420,7 +3425,11 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    startup and answer an error naming the startup flag.",
                 "    Every pair is validated before any is applied.",
                 "RESETSTAT",
-                "    Not supported: cinder's counters have no single reset.",
+                "    Zero the statistics: commands processed, the",
+                "    per-command latency histograms, finished",
+                "    thread-pool jobs and completed AOF syncs.",
+                "    The slow log and latency monitor keep their",
+                "    own RESETs and are not cleared.",
                 "REWRITE",
                 "    Not supported: cinder has no config file to rewrite.",
                 "HELP",
@@ -3472,8 +3481,21 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             dbuf_simple(reply, "OK");
             return 0;
         }
-        if (argc == 2 && strcasecmp(argv[1], "RESETSTAT") == 0)
-            return dbuf_error(reply, "CONFIG RESETSTAT is not supported: cinder's counters are kept per subsystem with no single reset"), 0;
+        if (argc == 2 && strcasecmp(argv[1], "RESETSTAT") == 0) {
+            /* As in Redis, the reset counts itself away: the
+               command counter was bumped before dispatch, so it
+               goes back to 0 with everything else (the next
+               INFO reads 1, itself), while the histogram
+               recorder runs after dispatch, so CONFIG's own
+               histogram restarts at this very call. */
+            g_commands_processed = 0;
+            memset(g_latency_histograms, 0,
+                   sizeof(g_latency_histograms));
+            tp_reset_jobs_completed(g_pool);
+            aof_reset_flush_count();
+            dbuf_simple(reply, "OK");
+            return 0;
+        }
         if (argc == 2 && strcasecmp(argv[1], "REWRITE") == 0)
             return dbuf_error(reply, "CONFIG REWRITE is not supported: cinder has no config file; settings come from the command line"), 0;
         if (argc < 2)

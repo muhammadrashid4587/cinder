@@ -14,7 +14,7 @@ so a slow disk never stalls the loop. No dependencies
 beyond libc. Real `redis-cli` and any RESP
 client library can talk to it.
 
-Version 0.142.0.
+Version 0.143.0.
 
 ## Why
 
@@ -95,7 +95,8 @@ OK
 | `MEMORY HELP` | The subcommands above, as a list of lines |
 | `CONFIG GET pattern [pattern ...]` | The server parameters cinder actually has, as name/value pairs matching the glob pattern(s) (`*`/`?`, case-insensitive, each parameter once however patterns overlap; an unmatched pattern contributes nothing): `port`, `dir`, `databases` (always `1`), `appendonly` (always `yes`), `appendfsync`, `requirepass`, `masterauth`, `max-entries` (cinder's key-count limit, not Redis's byte-denominated `maxmemory`, which is not listed), `repl-backlog-size`, `threads`, `slowlog-log-slower-than`, `slowlog-max-len`, `latency-monitor-threshold`, `latency-tracking`. A parameter cinder does not implement is absent, never reported with an invented value |
 | `CONFIG SET param value [param value ...]` | Set parameters at runtime, every pair validated before any is applied (one bad pair changes nothing): `appendfsync` (`always`/`everysec`; `no` is refused), `requirepass` and `masterauth` (empty clears; a new `requirepass` gates new connections and `RESET` at once, already-authenticated connections stay authenticated), `max-entries` (non-negative, `0` = unlimited; a lowered limit evicts from the next write on), `slowlog-log-slower-than` / `slowlog-max-len` (see `SLOWLOG` below; a lowered `slowlog-max-len` drops the oldest entries at once), `latency-monitor-threshold` (see `LATENCY` below; non-negative milliseconds, `0` = disabled), and `latency-tracking` (`yes`/`no`, default `yes`; turning it off stops histogram recording, the counts already gathered stay). `port`, `dir`, `databases`, `appendonly`, `repl-backlog-size` and `threads` are fixed at startup and answer an error naming the startup flag; an unknown parameter is Redis's `Unknown option...` error. Per-node admin state: never AOF-logged or replicated, does not persist across a restart, queues inside `MULTI`, `CONFIG GET` answers during a `CLIENT PAUSE ... WRITE` while `CONFIG SET` waits |
-| `CONFIG RESETSTAT`, `CONFIG REWRITE` | Not supported, and answered with an error rather than a pretend success: the counters are kept per subsystem with no single reset, and there is no config file to rewrite (settings come from the command line) |
+| `CONFIG RESETSTAT` | Zero the cumulative statistics cinder actually keeps and answer `OK`, as in Redis: `INFO`'s `total_commands_processed`, the per-command latency histograms, `threadpool_jobs_completed`, and `aof_flushes_completed`. Nothing else moves: the slow log and the latency monitor keep their entries and samples (they have their own `RESET`s, as in Redis), and uptime, key count, replication offsets/backlog, and last-save state are state, not statistics, so they stand. Counters cinder does not keep (keyspace hits/misses, expired/evicted keys, connections received, network bytes) are not invented for `INFO` and so are not reset either. The reset counts itself away — the next `INFO` reads `total_commands_processed:1`, itself — while `CONFIG`'s own histogram restarts at the `RESETSTAT` call, since the recorder runs after dispatch. Per-node admin state: never AOF-logged or replicated, queues inside `MULTI`, and waits out a `CLIENT PAUSE ... WRITE` like `CONFIG SET` |
+| `CONFIG REWRITE` | Not supported, and answered with an error rather than a pretend success: there is no config file to rewrite (settings come from the command line) |
 | `CONFIG HELP` | The subcommands above, as a list of lines |
 | `SLOWLOG GET [count]` | The newest slow log entries first (10 by default, `-1` for all), each `[id, timestamp, duration-us, argv, client-addr, client-name]` — the six-element form Redis used before 8.10. A command is recorded when its execution (dispatch only: no network or reply time; a queued command is timed at `EXEC`) takes at least `slowlog-log-slower-than` microseconds (default `10000`; `0` records everything, a negative value disables the log), keeping the newest `slowlog-max-len` entries (default `128`; `0` records nothing), both settable through `CONFIG SET`. The stored argv is capped at 32 arguments, each truncated to 128 bytes with a `... (N more bytes)` suffix, as in Redis. `SLOWLOG` itself, the per-client family (`CLIENT`/`AUTH`/`HELLO`), transaction control, the blocking commands (whose wait is not execution), and AOF replay are not recorded; a command applied from the replication link is recorded on the replica with the primary's address. Per-node admin state: never AOF-logged or replicated, not persisted across a restart, queues inside `MULTI`, `GET`/`LEN`/`HELP` answer during a `CLIENT PAUSE ... WRITE` while `RESET` waits |
 | `SLOWLOG LEN` | The number of entries in the slow log |
@@ -106,7 +107,7 @@ OK
 | `LATENCY GRAPH event` | An ASCII graph of the event's samples, one bar per sample scaled to the highest, under a `high` / `low` / all-time-high header; an event with no samples is an error (`No latency samples available for event '...'`), as in Redis |
 | `LATENCY DOCTOR` | A short human-readable report: that monitoring is disabled, that no event at or above the threshold has been observed, or per event its sample count, latest and highest latency, pointing at `SLOWLOG GET` for the commands behind the spikes |
 | `LATENCY RESET [event ...]` | Drop the samples of the named events (all of them with no argument) and answer how many events were reset; an event counts once it has ever recorded a sample, and keeps counting on later resets, as in Redis, while an unknown event counts for nothing |
-| `LATENCY HISTOGRAM [command ...]` | Per-command latency histograms, in the Redis reply shape (flattened, as RESP2 carries a map): `[name, ["calls", n, "histogram", [bucket-us, cumulative-count, ...]], ...]`, empty buckets left out, names lower-case. While `latency-tracking` is `yes` (the `CONFIG` default, as in Redis) every command that runs through dispatch — execution only, a queued command timed at `EXEC`, a replicated command counted on the replica, AOF replay never, success or error alike, `LATENCY` and `SLOWLOG` themselves included — adds its duration to its command's histogram, whether or not it crossed the monitor threshold. Buckets are powers of two microseconds (`1`, `2`, `4`, … `2^30`), a call landing in the smallest bucket at or above its duration, the top bucket also catching anything slower so the cumulative counts always end at `calls`. With no argument, every command with recorded calls, in `COMMAND`-table order; named commands answer in the order asked, each once, and an unknown name or one with no calls is left out. Keyed by the top-level command name only — cinder does not split subcommands the way Redis splits `config\|get`, so `CONFIG` is one histogram — and commands handled outside dispatch (the per-client family, transaction control, a blocking command's wait) and unknown command names get no histogram, though a blocking command queued in `MULTI` records its single try at `EXEC`. `LATENCY RESET` does not clear the histograms, as in Redis, and neither does turning tracking off; the counts live for the life of the process, per node, never AOF-logged or replicated |
+| `LATENCY HISTOGRAM [command ...]` | Per-command latency histograms, in the Redis reply shape (flattened, as RESP2 carries a map): `[name, ["calls", n, "histogram", [bucket-us, cumulative-count, ...]], ...]`, empty buckets left out, names lower-case. While `latency-tracking` is `yes` (the `CONFIG` default, as in Redis) every command that runs through dispatch — execution only, a queued command timed at `EXEC`, a replicated command counted on the replica, AOF replay never, success or error alike, `LATENCY` and `SLOWLOG` themselves included — adds its duration to its command's histogram, whether or not it crossed the monitor threshold. Buckets are powers of two microseconds (`1`, `2`, `4`, … `2^30`), a call landing in the smallest bucket at or above its duration, the top bucket also catching anything slower so the cumulative counts always end at `calls`. With no argument, every command with recorded calls, in `COMMAND`-table order; named commands answer in the order asked, each once, and an unknown name or one with no calls is left out. Keyed by the top-level command name only — cinder does not split subcommands the way Redis splits `config\|get`, so `CONFIG` is one histogram — and commands handled outside dispatch (the per-client family, transaction control, a blocking command's wait) and unknown command names get no histogram, though a blocking command queued in `MULTI` records its single try at `EXEC`. `LATENCY RESET` does not clear the histograms, as in Redis, and neither does turning tracking off; `CONFIG RESETSTAT` is the reset. Per node, never AOF-logged or replicated |
 | `LATENCY HELP` | The subcommands above, as a list of lines |
 | `EXPIRE key s [NX \| XX \| GT \| LT]`, `PEXPIRE key ms [NX \| XX \| GT \| LT]` | Set a TTL, with the Redis 7 conditions: `NX` only when the key has no expiry, `XX` only when it has one, `GT` only when the new expiry is later than the current one, `LT` only when it is earlier (a key with no expiry counts as infinite, so `GT` never accepts it and `LT` always does); answers `1` when the expiry was set, `0` when the key is missing or the condition was not met, and a condition not met changes nothing, so it is not logged and does not invalidate a `WATCH` |
 | `EXPIREAT key unix-time-s [NX \| XX \| GT \| LT]`, `PEXPIREAT key unix-time-ms [NX \| XX \| GT \| LT]` | The same expiry, as an absolute Unix time (seconds / milliseconds) instead of a relative one, with the same `NX` / `XX` / `GT` / `LT` conditions; an absolute time already past deletes the key at once and answers `1`, as in Redis; a time too large to convert to milliseconds is an error |
@@ -3555,3 +3556,31 @@ make test   # builds, then runs tests/smoke.py: 30+ RESP checks, including
       Next: `CONFIG RESETSTAT`, now that the histograms are a
       counter set with an obvious reset, deciding which other
       counters it zeroes with them.
+- [x] `CONFIG RESETSTAT` (0.143.0): the statistics reset, now
+      that the histograms gave it a counter set with an obvious
+      reset. It zeroes exactly the cumulative counters cinder
+      keeps -- `total_commands_processed`, the per-command
+      latency histograms, `threadpool_jobs_completed`, and
+      `aof_flushes_completed` (the last two through new reset
+      entry points in the thread pool and the AOF, each under
+      the lock its counter already lives behind; the AOF's
+      append/synced counts deferred replies wait on are
+      untouched, so no waiter is released or stranded) -- and
+      nothing else: the slow log and latency monitor keep
+      their entries and samples (their own `RESET`s, as in
+      Redis), and uptime, keys, replication offsets, and
+      last-save state stand, being state rather than
+      statistics. Counters cinder does not keep (keyspace
+      hits/misses, expired/evicted, connections, network
+      bytes) stay uninvented in `INFO` and unreset here. The
+      reset counts itself away (the next `INFO` reads 1,
+      itself) while `CONFIG`'s histogram restarts at the
+      `RESETSTAT` call, the recorder running after dispatch.
+      Per-node admin state: never AOF-logged or replicated,
+      queued inside `MULTI`, held by a `CLIENT PAUSE ...
+      WRITE` like `CONFIG SET`. (Also fixed `CINDER_VERSION`,
+      still 0.141.0 after the 0.142.0 histogram release.)
+      Next: the `INFO` counters Redis reports that cinder
+      does not keep yet -- keyspace hits/misses and
+      expired/evicted keys first -- so `RESETSTAT` has the
+      full set to zero.

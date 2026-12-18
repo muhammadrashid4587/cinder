@@ -125,3 +125,10 @@ long long tp_jobs_completed(ThreadPool *tp) {
     pthread_mutex_unlock(&tp->mu);
     return n;
 }
+
+void tp_reset_jobs_completed(ThreadPool *tp) {
+    if (!tp) return;
+    pthread_mutex_lock(&tp->mu);
+    tp->completed = 0;
+    pthread_mutex_unlock(&tp->mu);
+}

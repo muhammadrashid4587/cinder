@@ -678,8 +678,10 @@ def main():
         check("CONFIG bad subcommand", c.cmd("CONFIG", "BOGUS"),
               ("error", "ERR Unknown subcommand or wrong number of "
                         "arguments for 'config'. Try CONFIG HELP."))
-        check("CONFIG RESETSTAT unsupported",
-              c.cmd("CONFIG", "RESETSTAT")[0], "error")
+        check("CONFIG RESETSTAT extra arg refused",
+              c.cmd("CONFIG", "RESETSTAT", "x"),
+              ("error", "ERR Unknown subcommand or wrong number of "
+                        "arguments for 'config'. Try CONFIG HELP."))
         check("CONFIG REWRITE unsupported",
               c.cmd("CONFIG", "REWRITE")[0], "error")
         check("CONFIG HELP",
@@ -985,6 +987,83 @@ def main():
               c.cmd("LATENCY", "RESET", "fork"), 0)
         check("LATENCY RESET keeps histograms",
               histogram("ping")["ping"][1] >= 1, True)
+        # CONFIG RESETSTAT: zeroes the cumulative counters cinder
+        # keeps (commands processed, latency histograms, finished
+        # thread-pool jobs, completed AOF syncs) and nothing else:
+        # the slow log and the latency monitor keep their samples.
+        def info_fields():
+            fields = {}
+            for line in c.cmd("INFO").split("\r\n"):
+                if ":" in line and not line.startswith("#"):
+                    k, v = line.split(":", 1)
+                    fields[k] = v
+            return fields
+        check("CONFIG SET slowlog threshold 0 for RESETSTAT",
+              c.cmd("CONFIG", "SET", "slowlog-log-slower-than", "0"),
+              "OK")
+        check("SLOWLOG RESET for RESETSTAT",
+              c.cmd("SLOWLOG", "RESET"), "OK")
+        c.cmd("PING")
+        for _ in range(50):  # a latency-monitor sample, as above
+            c.cmd("BITCOUNT", "latkey")
+            if c.cmd("LATENCY", "LATEST"):
+                break
+        check("SLOWLOG has entries before RESETSTAT",
+              c.cmd("SLOWLOG", "LEN") >= 1, True)
+        check("LATENCY LATEST before RESETSTAT",
+              c.cmd("LATENCY", "LATEST") != [], True)
+        before = info_fields()
+        check("INFO commands before RESETSTAT",
+              int(before["total_commands_processed"]) > 10, True)
+        check("CONFIG RESETSTAT", c.cmd("CONFIG", "RESETSTAT"), "OK")
+        # The reset counted itself away; INFO is the first command
+        # counted since, so it reads 1.
+        after = info_fields()
+        check("INFO commands after RESETSTAT",
+              after["total_commands_processed"], "1")
+        check("INFO threadpool jobs after RESETSTAT",
+              after["threadpool_jobs_completed"], "0")
+        check("INFO aof flushes after RESETSTAT",
+              int(after["aof_flushes_completed"]) <= 1 and
+              int(after["aof_flushes_completed"]) <
+              int(before["aof_flushes_completed"]), True)
+        check("INFO keys survive RESETSTAT",
+              after["keys"], before["keys"])
+        check("HISTOGRAM ping cleared by RESETSTAT",
+              histogram("ping"), {})
+        # The histogram recorder runs after dispatch, so CONFIG's
+        # own histogram restarts at the RESETSTAT call itself.
+        check("HISTOGRAM config restarts at RESETSTAT",
+              histogram("config")["config"][1], 1)
+        check("SLOWLOG survives RESETSTAT",
+              c.cmd("SLOWLOG", "LEN") >= 1, True)
+        check("LATENCY LATEST survives RESETSTAT",
+              c.cmd("LATENCY", "LATEST") != [], True)
+        check("CONFIG SET slowlog threshold restored",
+              c.cmd("CONFIG", "SET", "slowlog-log-slower-than",
+                    "10000"), "OK")
+        check("SLOWLOG RESET after RESETSTAT",
+              c.cmd("SLOWLOG", "RESET"), "OK")
+        # Queues inside MULTI and runs at EXEC.
+        check("MULTI for RESETSTAT", c.cmd("MULTI"), "OK")
+        check("CONFIG RESETSTAT queued",
+              c.cmd("CONFIG", "RESETSTAT"), "QUEUED")
+        check("EXEC RESETSTAT element", c.cmd("EXEC"), ["OK"])
+        check("INFO commands after EXEC RESETSTAT",
+              info_fields()["total_commands_processed"], "1")
+        # A write-side admin command: held by a WRITE pause.
+        check("CLIENT PAUSE write for RESETSTAT",
+              c.cmd("CLIENT", "PAUSE", "400", "WRITE"), "OK")
+        pause_start = time.time()
+        check("CONFIG RESETSTAT held by WRITE pause",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("CONFIG RESETSTAT waited out pause",
+              time.time() - pause_start >= 0.35, True)
+        # Restore the state the checks below assume: no latency
+        # samples, and a ping in the histograms.
+        check("LATENCY RESET after RESETSTAT",
+              c.cmd("LATENCY", "RESET"), 1)
+        check("PING after RESETSTAT", c.cmd("PING"), "PONG")
         # Back to disabled: the same heavy command records nothing.
         check("CONFIG SET latency threshold 0",
               c.cmd("CONFIG", "SET", "latency-monitor-threshold",
@@ -9138,7 +9217,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.141.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.143.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

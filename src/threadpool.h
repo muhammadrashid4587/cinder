@@ -32,4 +32,8 @@ void tp_shutdown(ThreadPool *tp);
 /* Number of jobs that have finished running. */
 long long tp_jobs_completed(ThreadPool *tp);
 
+/* Zero the finished-job count (CONFIG RESETSTAT). Jobs still
+   queued or running count when they finish, as usual. */
+void tp_reset_jobs_completed(ThreadPool *tp);
+
 #endif
