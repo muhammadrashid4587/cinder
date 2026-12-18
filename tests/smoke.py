@@ -1170,10 +1170,10 @@ def main():
                net["total_net_output_bytes"]),
               ("1", "42", str(5 + info_wire + len("+PONG\r\n"))))
         c2.close()
-        # INFO [section ...] filtering: the five sections cinder
+        # INFO [section ...] filtering: the six sections cinder
         # emits, selected case-insensitively, duplicates collapsed
         # and output in canonical order; default/all/everything
-        # answer all five (no non-default or module sections to
+        # answer all six (no non-default or module sections to
         # add); an unknown section — including a Redis section
         # cinder does not emit, like stats — is ignored, as in
         # Redis, so it alone answers an empty bulk string.
@@ -1181,7 +1181,7 @@ def main():
             return [line[2:] for line in raw.split("\r\n")
                     if line.startswith("# ")]
         all_sections = ["Server", "Keyspace", "Replication",
-                        "Commandstats", "Errorstats"]
+                        "Commandstats", "Latencystats", "Errorstats"]
         check("INFO default sections",
               info_sections(c.cmd("INFO")), all_sections)
         server_info = c.cmd("INFO", "server")
@@ -1365,6 +1365,88 @@ def main():
               {k: (v["calls"], v["failed_calls"]) for k, v in
                cmdstats(c.cmd("INFO", "commandstats")).items()},
               {"config": ("1", "0"), "info": ("1", "0")})
+        # INFO latencystats: one latency_percentiles_usec_<command>
+        # line per command with histogrammed calls, p50/p99/p99.9
+        # as power-of-two bucket bounds read off the same
+        # histograms LATENCY HISTOGRAM exposes -- so
+        # latency-tracking gates it, the asking INFO appears from
+        # the next one on, and CONFIG RESETSTAT zeroes it (the
+        # reset call's own CONFIG line restarts it).
+        def latencystats(raw):
+            stats = {}
+            for line in raw.split("\r\n"):
+                if line.startswith("latency_percentiles_usec_"):
+                    name, rest = line[len(
+                        "latency_percentiles_usec_"):].split(":", 1)
+                    stats[name] = dict(
+                        kv.split("=", 1) for kv in rest.split(","))
+            return stats
+        check("CONFIG RESETSTAT for latencystats",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        ls_raw = c.cmd("INFO", "latencystats")
+        check("INFO latencystats section only, config after reset",
+              (info_sections(ls_raw), sorted(latencystats(ls_raw))),
+              (["Latencystats"], ["config"]))
+        c.cmd("PING")
+        c.cmd("PING")
+        c.cmd("PING")
+        check("SET for latencystats", c.cmd("SET", "ls:k", "v"), "OK")
+        ls_raw = c.cmd("INFO", "LATENCYSTATS")
+        ls = latencystats(ls_raw)
+        check("INFO latencystats exact commands",
+              sorted(ls), ["config", "info", "ping", "set"])
+        check("INFO latencystats percentile shape",
+              all(sorted(v) == ["p50", "p99", "p99.9"] and
+                  float(v["p50"]) <= float(v["p99"]) <=
+                  float(v["p99.9"]) and
+                  all(float(x) >= 1 and
+                      float(x).is_integer() and
+                      int(float(x)) & (int(float(x)) - 1) == 0
+                      for x in v.values())
+                  for v in ls.values()), True)
+        # The ping percentiles agree with its LATENCY HISTOGRAM:
+        # each is the smallest bucket bound whose cumulative
+        # count reaches ceil(percentile * calls).
+        ping_hist = histogram("ping")["ping"]
+        ping_buckets = list(zip(ping_hist[3][::2],
+                                ping_hist[3][1::2]))
+        def expected_percentile(permille):
+            rank = -(-permille * ping_hist[1] // 1000)
+            return float(next(bound for bound, cum in ping_buckets
+                              if cum >= rank))
+        check("INFO latencystats agrees with LATENCY HISTOGRAM",
+              {k: float(v) for k, v in ls["ping"].items()},
+              {"p50": expected_percentile(500),
+               "p99": expected_percentile(990),
+               "p99.9": expected_percentile(999)})
+        check("INFO latencystats canonical order",
+              info_sections(c.cmd("INFO", "errorstats",
+                                  "latencystats", "commandstats",
+                                  "server")),
+              ["Server", "Commandstats", "Latencystats",
+               "Errorstats"])
+        check("INFO server has no latency percentile lines",
+              "latency_percentiles_usec_" in c.cmd("INFO", "server"),
+              False)
+        # Tracking off: commandstats keeps counting ping, its
+        # percentiles do not move.
+        check("CONFIG SET latency-tracking no for latencystats",
+              c.cmd("CONFIG", "SET", "latency-tracking", "no"), "OK")
+        ping_line = latencystats(
+            c.cmd("INFO", "latencystats"))["ping"]
+        c.cmd("PING")
+        check("INFO latencystats gated by tracking",
+              latencystats(c.cmd("INFO", "latencystats"))["ping"],
+              ping_line)
+        check("CONFIG SET latency-tracking yes after latencystats",
+              c.cmd("CONFIG", "SET", "latency-tracking", "yes"),
+              "OK")
+        check("DEL ls:k", c.cmd("DEL", "ls:k"), 1)
+        check("CONFIG RESETSTAT zeroes latencystats",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("INFO latencystats after reset",
+              sorted(latencystats(c.cmd("INFO", "latencystats"))),
+              ["config"])
         # The RESETSTATs above cleared the latency histograms;
         # restore the ping sample the LATENCY checks below assume.
         check("PING after keyspace stats", c.cmd("PING"), "PONG")
@@ -9521,7 +9603,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.150.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.151.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

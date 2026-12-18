@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.150.0"
+#define CINDER_VERSION "0.151.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -1978,7 +1978,23 @@ static const char *const g_command_names[] = {"PING", "ECHO", "QUIT", "SHUTDOWN"
  * commandstats draws. Lines answer in code order (alphabetical),
  * so the section is deterministic whatever order errors arrived
  * in; a code with no errors since the last CONFIG RESETSTAT
- * (which zeroes the section, as in Redis) has no line. */
+ * (which zeroes the section, as in Redis) has no line.
+ *
+ * INFO latencystats is the third companion, as in Redis: one
+ * latency_percentiles_usec_<command>:p50=<usec>,p99=<usec>,
+ * p99.9=<usec> line per command with histogrammed calls, in
+ * COMMAND-table order, read straight off the histograms above
+ * -- so latency-tracking gates it (calls made while tracking
+ * was off are in commandstats but in no percentile), a queued
+ * command lands at EXEC, a replicated command on the replica,
+ * AOF replay and rejected calls never, and CONFIG RESETSTAT
+ * zeroes it with the histograms. Each percentile is the upper
+ * bound of the smallest power-of-two bucket whose cumulative
+ * count reaches that percentile's rank: the resolution the
+ * histogram actually keeps, as LATENCY HISTOGRAM exposes it,
+ * not an interpolated value. Redis's configurable
+ * latency-tracking-info-percentiles is not implemented; the
+ * percentiles are Redis's default p50/p99/p99.9. */
 #define LATENCY_SAMPLES 160
 
 typedef struct {
@@ -2137,6 +2153,28 @@ static void commandstats_record_rejected(const char *cmd) {
     long i = latency_histogram_index(cmd);
     if (i < 0) return; /* unknown command: no entry */
     g_latency_histograms[i].rejected_calls++;
+}
+
+/* INFO latencystats percentile, in microseconds: the upper
+   bound of the smallest histogram bucket whose cumulative count
+   reaches the percentile's rank (ceil of permille/1000 of the
+   histogrammed calls, at least the first call). The buckets are
+   powers of two, so the answer is one of those bounds -- the
+   same resolution LATENCY HISTOGRAM exposes, not an
+   interpolation the histogram cannot support. Only calls
+   recorded while latency-tracking was on are in the histogram,
+   so a command with none has no latencystats line, however many
+   calls commandstats counted for it. Caller checks hist_calls. */
+static long long latency_percentile_usec(const LatencyHistogram *h,
+                                         long long permille) {
+    long long rank = (permille * h->hist_calls + 999) / 1000;
+    if (rank < 1) rank = 1;
+    long long cumulative = 0;
+    for (int b = 0; b < LATENCY_HIST_BUCKETS; b++) {
+        cumulative += h->buckets[b];
+        if (cumulative >= rank) return 1LL << b;
+    }
+    return 1LL << (LATENCY_HIST_BUCKETS - 1);
 }
 
 /* INFO errorstats: counts by wire error code (see above). The
@@ -3553,7 +3591,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            the startup limit is enforced. RESETSTAT zeroes the
            cumulative counters cinder actually keeps -- commands
            processed, the per-command latency histograms and
-           INFO commandstats and errorstats, finished
+           INFO commandstats, latencystats and errorstats, finished
            thread-pool jobs, completed AOF syncs, and INFO's
            keyspace hits/misses and expired/evicted keys -- and
            nothing
@@ -3581,7 +3619,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "RESETSTAT",
                 "    Zero the statistics: commands processed, the",
                 "    per-command latency histograms and INFO",
-                "    commandstats and errorstats, finished",
+                "    commandstats, latencystats and errorstats,",
                 "    thread-pool jobs, completed AOF syncs, and",
                 "    INFO's keyspace hits/misses and",
                 "    expired/evicted keys.",
@@ -9553,20 +9591,20 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
     }
     if (strcasecmp(cmd, "INFO") == 0) {
         /* INFO [section ...] — section filtering, as in Redis
-           (multiple sections since Redis 7.0). cinder emits five
+           (multiple sections since Redis 7.0). cinder emits six
            sections — Server, Keyspace, Replication,
-           Commandstats, Errorstats — and those names
-           (case-insensitive, duplicates collapsed, output in
-           that canonical order whatever order they were asked
-           in) select them. No argument, `default`, `all`, and
-           `everything` all answer the five: cinder has no
+           Commandstats, Latencystats, Errorstats — and those
+           names (case-insensitive, duplicates collapsed, output
+           in that canonical order whatever order they were
+           asked in) select them. No argument, `default`, `all`,
+           and `everything` all answer the six: cinder has no
            non-default or module sections for
            `all`/`everything` to add. A name cinder does not
            emit — a Redis section it has no counterpart for
            (`clients`, `memory`, `persistence`, `stats`, `cpu`,
-           `latencystats`, `cluster`, `sentinel`, `modules`; the
-           counters Redis files
-           under Stats and Persistence live under Server/Keyspace
+           `cluster`, `sentinel`, `modules`; the counters Redis
+           files under Stats and Persistence live under
+           Server/Keyspace
            here), or any other unknown word — is ignored, as
            Redis ignores a section it does not know, so
            `INFO bogus` answers an empty bulk string and
@@ -9577,7 +9615,10 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            `rejected_calls`, `failed_calls`; a command only ever
            refused at the NOAUTH gate still gets a line, with
            calls=0 -- see the LATENCY section above
-           dispatch_inner). Errorstats is one
+           dispatch_inner). Latencystats is one
+           `latency_percentiles_usec_<command>` line per command
+           with histogrammed calls (p50/p99/p99.9 bucket bounds,
+           same section of the code). Errorstats is one
            `errorstat_<code>:count=<n>` line per wire error code
            seen since the last CONFIG RESETSTAT, in code order,
            counted at the same dispatch point (same section of
@@ -9589,6 +9630,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
         int want_keyspace = argc == 1;
         int want_replication = argc == 1;
         int want_commandstats = argc == 1;
+        int want_latencystats = argc == 1;
         int want_errorstats = argc == 1;
         for (int i = 1; i < argc; i++) {
             if (strcasecmp(argv[i], "server") == 0)
@@ -9599,13 +9641,16 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 want_replication = 1;
             else if (strcasecmp(argv[i], "commandstats") == 0)
                 want_commandstats = 1;
+            else if (strcasecmp(argv[i], "latencystats") == 0)
+                want_latencystats = 1;
             else if (strcasecmp(argv[i], "errorstats") == 0)
                 want_errorstats = 1;
             else if (strcasecmp(argv[i], "default") == 0 ||
                      strcasecmp(argv[i], "all") == 0 ||
                      strcasecmp(argv[i], "everything") == 0)
                 want_server = want_keyspace = want_replication =
-                    want_commandstats = want_errorstats = 1;
+                    want_commandstats = want_latencystats =
+                        want_errorstats = 1;
             /* Unknown section: ignored, as in Redis. */
         }
         Dbuf info = {0};
@@ -9707,6 +9752,30 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                               ? (double)h->usec / (double)h->calls
                               : 0.0,
                           h->rejected_calls, h->failed_calls);
+            }
+        }
+        if (want_latencystats) {
+            dbuf_putf(&info, "# Latencystats\r\n");
+            for (size_t i = 0;
+                 i < sizeof(g_command_names) /
+                         sizeof(g_command_names[0]);
+                 i++) {
+                const LatencyHistogram *h = &g_latency_histograms[i];
+                if (h->hist_calls == 0)
+                    continue;
+                char lower[64];
+                size_t li = 0;
+                for (const char *p = g_command_names[i];
+                     *p && li < sizeof(lower) - 1; p++)
+                    lower[li++] = (char)tolower((unsigned char)*p);
+                lower[li] = '\0';
+                dbuf_putf(&info,
+                          "latency_percentiles_usec_%s:"
+                          "p50=%.3f,p99=%.3f,p99.9=%.3f\r\n",
+                          lower,
+                          (double)latency_percentile_usec(h, 500),
+                          (double)latency_percentile_usec(h, 990),
+                          (double)latency_percentile_usec(h, 999));
             }
         }
         if (want_errorstats) {
