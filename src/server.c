@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.159.0"
+#define CINDER_VERSION "0.160.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -464,6 +464,7 @@ static size_t g_deferred_count; /* replies parked across all clients;
 static int repl_is_replica(void);
 static size_t repl_connected_replicas(void);
 static void info_clients_counts(size_t *connected, size_t *blocked,
+                                size_t *recent_max_input_buffer,
                                 size_t *tracking, size_t *watching,
                                 size_t *watching_keys,
                                 size_t *blocking_keys,
@@ -9759,7 +9760,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            Redis ignores a section it does not know, so
            `INFO bogus` answers an empty bulk string and
            `INFO server bogus` answers the Server section alone.
-           Clients is `connected_clients` / `blocked_clients` /
+           Clients is `connected_clients` /
+           `client_recent_max_input_buffer` /
+           `blocked_clients` /
            `tracking_clients` / `watching_clients` /
            `total_watching_keys` / `total_blocking_keys` /
            `total_blocking_keys_on_nokey` /
@@ -9782,7 +9785,16 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            clients whose parked command carries a deadline (a
            non-zero timeout/BLOCK; timeout 0 waits forever and
            is not in the table, as in Redis -- cinder has no
-           WAIT, so blocking commands are the only entries).
+           WAIT, so blocking commands are the only entries),
+           and client_recent_max_input_buffer the biggest
+           pending input buffer among the counted clients
+           (the qbuf CLIENT INFO/LIST reports per connection:
+           bytes read but not yet executed -- a partial
+           command, a CLIENT PAUSE-held command and whatever
+           is pipelined behind it, or commands pipelined
+           behind a parked blocking command; the INFO request
+           itself is already consumed and does not count, so
+           an idle server reads 0, as in Redis).
            Commandstats is one
            `cmdstat_<command>` line per command with recorded
            calls, in COMMAND-table order,
@@ -9864,13 +9876,19 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             size_t connected = 0, blocked = 0, tracking = 0, watching = 0;
             size_t watching_keys = 0, blocking_keys = 0;
             size_t blocking_keys_on_nokey = 0, in_timeout_table = 0;
-            info_clients_counts(&connected, &blocked, &tracking,
-                                &watching, &watching_keys,
+            size_t recent_max_input_buffer = 0;
+            info_clients_counts(&connected, &blocked,
+                                &recent_max_input_buffer,
+                                &tracking, &watching,
+                                &watching_keys,
                                 &blocking_keys,
                                 &blocking_keys_on_nokey,
                                 &in_timeout_table);
             dbuf_putf(&info, "# Clients\r\n");
             dbuf_putf(&info, "connected_clients:%zu\r\n", connected);
+            dbuf_putf(&info,
+                          "client_recent_max_input_buffer:%zu\r\n",
+                          recent_max_input_buffer);
             dbuf_putf(&info, "blocked_clients:%zu\r\n", blocked);
             dbuf_putf(&info, "tracking_clients:%zu\r\n", tracking);
             dbuf_putf(&info, "watching_clients:%zu\r\n", watching);
@@ -10155,6 +10173,18 @@ typedef struct Client {
                                the wrong connection */
     char inbuf[INBUF_CAP];
     size_t inlen;
+    size_t in_consumed; /* bytes at the head of inbuf already
+        executed in the batch currently running (the running
+        command included), so inlen - in_consumed is the pending
+        input -- a partial command, a pause-held command and
+        whatever is pipelined behind it, or commands pipelined
+        behind a parked blocking command. That pending count is
+        CLIENT INFO/LIST's qbuf and what INFO clients'
+        client_recent_max_input_buffer takes the max of, as in
+        Redis, where the running command is already consumed
+        and does not count. Reset to 0 when the batch's consumed
+        head is memmoved away, so between batches the whole
+        inlen is pending. */
     Dbuf out;
     int dead;
     int close_after_reply; /* CLIENT KILL matched this connection
@@ -11292,26 +11322,42 @@ static size_t repl_connected_replicas(void) {
    a command held by CLIENT PAUSE is not an entry either
    (the pause deadline is the server's, not the client's).
    Waking, timing out, CLIENT UNBLOCK, and disconnect
-   drop the entry with the park. All are counted off the
-   same walk so all eight counts always describe one
-   moment. State, not statistics: CONFIG RESETSTAT
-   leaves all eight alone.
+   drop the entry with the park.
+   client_recent_max_input_buffer is the biggest pending
+   input buffer among the counted clients, as in Redis:
+   the qbuf CLIENT INFO/LIST reports per connection
+   (inlen - in_consumed -- bytes read but not yet
+   executed: a partial command, a CLIENT PAUSE-held
+   command and whatever is pipelined behind it, or
+   commands pipelined behind a parked blocking command).
+   The running INFO request is already consumed, so it
+   does not count and an idle server reads 0; a buffer
+   drains out of the max as its command completes, and
+   disconnect drops it with the connection. All are
+   counted off the same walk so all nine values always
+   describe one moment. State, not statistics: CONFIG
+   RESETSTAT leaves all nine alone.
    Fields Redis reports that cinder does not track
-   (maxclients -- cinder sets no client limit -- the recent
-   buffer peaks, ...) are omitted rather than invented. */
+   (maxclients -- cinder sets no client limit --
+   client_recent_max_output_buffer, ...) are omitted
+   rather than invented. */
 static void info_clients_counts(size_t *connected, size_t *blocked,
+                                size_t *recent_max_input_buffer,
                                 size_t *tracking, size_t *watching,
                                 size_t *watching_keys,
                                 size_t *blocking_keys,
                                 size_t *blocking_keys_on_nokey,
                                 size_t *in_timeout_table) {
     size_t conn = 0, blk = 0, trk = 0, wat = 0, wkeys = 0, bkeys = 0;
-    size_t bkeys_nokey = 0, timeout_table = 0;
+    size_t bkeys_nokey = 0, timeout_table = 0, max_input = 0;
     for (size_t i = 0; i < g_nclients; i++) {
         Client *cl = &g_clients[i];
         if (cl->dead || cl->is_replica || cl->is_repl_link)
             continue;
         conn++;
+        if (cl->inlen > cl->in_consumed &&
+            cl->inlen - cl->in_consumed > max_input)
+            max_input = cl->inlen - cl->in_consumed;
         if (cl->xread_block || cl->xreadgroup_block || cl->mpop_block)
             blk++;
         if ((cl->xread_block && cl->xread_block->deadline_ms >= 0) ||
@@ -11349,6 +11395,7 @@ static void info_clients_counts(size_t *connected, size_t *blocked,
         wkeys += cl->watch_len;
     }
     *connected = conn;
+    *recent_max_input_buffer = max_input;
     *blocked = blk;
     *tracking = trk;
     *watching = wat;
@@ -12287,7 +12334,9 @@ static void client_info_line(Client *cl, Dbuf *out) {
               cl->gen, addr, laddr, cl->fd,
               cl->name ? cl->name : "", age, idle, flags,
               cl->in_multi ? (long long)cl->queue_len : -1,
-              cl->inlen, cl->out.len, events,
+              cl->inlen > cl->in_consumed
+                  ? cl->inlen - cl->in_consumed : 0,
+              cl->out.len, events,
               cl->last_cmd[0] ? cl->last_cmd : "NULL",
               cl->lib_name ? cl->lib_name : "",
               cl->lib_ver ? cl->lib_ver : "",
@@ -13874,6 +13923,12 @@ int main(int argc, char **argv) {
                         break;
                     }
                     c->pause_blocked = 0;
+                    /* This command is consumed as it runs, so
+                       pending input (qbuf, INFO clients'
+                       client_recent_max_input_buffer) is what
+                       sits behind it in the buffer, not the
+                       command itself or the batch before it. */
+                    c->in_consumed = off + consumed;
                     /* CLIENT REPLY: decide this command's reply
                        suppression now, when it starts running
                        (a pause-held command consumes a pending
@@ -14304,6 +14359,8 @@ int main(int argc, char **argv) {
                     memmove(c->inbuf, c->inbuf + off, c->inlen - off);
                     c->inlen -= off;
                 }
+                /* Whatever remains buffered is all pending. */
+                c->in_consumed = 0;
                 /* Push the replies out at once instead of waiting for
                    the next iteration's EPOLLOUT turn: a sequential
                    client otherwise pays a whole extra epoll_wait plus
