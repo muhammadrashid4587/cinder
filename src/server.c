@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.143.0"
+#define CINDER_VERSION "0.144.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -3402,7 +3402,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            the startup limit is enforced. RESETSTAT zeroes the
            cumulative counters cinder actually keeps -- commands
            processed, the per-command latency histograms, finished
-           thread-pool jobs, completed AOF syncs -- and nothing
+           thread-pool jobs, completed AOF syncs, and INFO's
+           keyspace hits/misses and expired/evicted keys -- and
+           nothing
            else: the slow log and the latency monitor have their
            own RESETs, and uptime, key count, replication offsets
            and last-save state are state, not statistics. REWRITE
@@ -3427,7 +3429,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "RESETSTAT",
                 "    Zero the statistics: commands processed, the",
                 "    per-command latency histograms, finished",
-                "    thread-pool jobs and completed AOF syncs.",
+                "    thread-pool jobs, completed AOF syncs, and",
+                "    INFO's keyspace hits/misses and",
+                "    expired/evicted keys.",
                 "    The slow log and latency monitor keep their",
                 "    own RESETs and are not cleared.",
                 "REWRITE",
@@ -3493,6 +3497,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                    sizeof(g_latency_histograms));
             tp_reset_jobs_completed(g_pool);
             aof_reset_flush_count();
+            store_stats_reset(g_store);
             dbuf_simple(reply, "OK");
             return 0;
         }
@@ -9411,6 +9416,14 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
         }
         dbuf_putf(&info, "# Keyspace\r\n");
         dbuf_putf(&info, "keys:%zu\r\n", store_size(g_store));
+        dbuf_putf(&info, "keyspace_hits:%lld\r\n",
+                  g_store->stat_keyspace_hits);
+        dbuf_putf(&info, "keyspace_misses:%lld\r\n",
+                  g_store->stat_keyspace_misses);
+        dbuf_putf(&info, "expired_keys:%lld\r\n",
+                  g_store->stat_expired_keys);
+        dbuf_putf(&info, "evicted_keys:%lld\r\n",
+                  g_store->stat_evicted_keys);
         dbuf_putf(&info, "max_entries:%zu\r\n", g_max_entries);
         dbuf_putf(&info, "aof_fsync_policy:%s\r\n", aof_policy_name());
         {
@@ -10242,6 +10255,14 @@ static void ctx_begin(Client *c, char **argv, int argc) {
         if (c->name) g_slowlog_client_name = strdup(c->name);
     }
     g_store->no_touch = c ? c->no_touch : 0;
+    /* INFO's keyspace hits/misses count the lookups a command
+       makes. A blocking retry (argv NULL, re-tried every loop
+       iteration while parked) counts nothing -- the command's
+       first try already counted, and a parked waiter must not
+       mint a miss per iteration. AOF replay and snapshot loads
+       never reach here, so they count nothing either; a
+       replicated command does, as it runs through here. */
+    store_stats_begin_command(g_store, argv != NULL);
     g_record_tracking = c && argv ? command_records_tracking(c, argv, argc)
                                    : 0;
 }
@@ -10253,6 +10274,7 @@ static void ctx_end(Client *c, char **argv, int argc) {
     g_ctx_client = NULL;
     g_record_tracking = 0;
     g_store->no_touch = 0;
+    g_store->stats_counting = 0;
     free(g_slowlog_client_name);
     g_slowlog_client_name = NULL;
     g_slowlog_client_addr[0] = '\0';

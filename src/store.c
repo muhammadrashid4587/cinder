@@ -958,6 +958,9 @@ static int entry_purge_expired_fields(Store *s, Entry *e, Entry **pp) {
         *pp = e->next;
         store_drop_entry(s, e);
         s->count--;
+        /* The key died of expiry, so it is an expired key for
+           INFO, exactly as a whole-key TTL running out is. */
+        s->stat_expired_keys++;
         return 1;
     }
     entry_touch(s, e);
@@ -1104,6 +1107,7 @@ void store_free(Store *s) {
     store_flush(s);
     free(s->buckets);
     free(s->tombs);
+    free(s->stats_last_key);
     free(s);
 }
 
@@ -1124,6 +1128,48 @@ static void store_resize(Store *s) {
     free(s->buckets);
     s->buckets = nb;
     s->cap = ncap;
+}
+
+void store_stats_begin_command(Store *s, int count_lookups) {
+    s->stats_epoch++;
+    s->stats_counting = count_lookups;
+}
+
+void store_stats_reset(Store *s) {
+    s->stat_keyspace_hits = 0;
+    s->stat_keyspace_misses = 0;
+    s->stat_expired_keys = 0;
+    s->stat_evicted_keys = 0;
+    s->stats_last_epoch = 0; /* no lookup is mid-dedupe across a reset */
+}
+
+/* Count one key lookup toward INFO's keyspace_hits/misses, when a
+   command is running. Back-to-back repeats of the same key with
+   the same outcome count once (see store.h): the type check plus
+   the operation is one logical lookup, as in Redis. */
+static void store_count_lookup(Store *s, const char *key, int hit) {
+    if (!s->stats_counting) return;
+    if (s->stats_last_epoch == s->stats_epoch &&
+        s->stats_last_hit == hit && s->stats_last_key &&
+        strcmp(s->stats_last_key, key) == 0)
+        return;
+    size_t n = strlen(key) + 1;
+    if (n > s->stats_last_cap) {
+        char *nb = realloc(s->stats_last_key, n);
+        if (nb) {
+            s->stats_last_key = nb;
+            s->stats_last_cap = n;
+        }
+    }
+    if (s->stats_last_key && n <= s->stats_last_cap) {
+        memcpy(s->stats_last_key, key, n);
+        s->stats_last_epoch = s->stats_epoch;
+        s->stats_last_hit = hit;
+    } else {
+        s->stats_last_epoch = 0; /* OOM: count, but dedupe nothing */
+    }
+    if (hit) s->stat_keyspace_hits++;
+    else s->stat_keyspace_misses++;
 }
 
 /* Find entry; if found but expired, delete it and return NULL.
@@ -1147,17 +1193,25 @@ static Entry *store_find_hashed(Store *s, const char *key, unsigned long h,
                 *prev = e->next;
                 store_drop_entry(s, e);
                 s->count--;
+                s->stat_expired_keys++;
+                store_count_lookup(s, key, 0);
                 return NULL;
             }
             if (e->type == ENTRY_HASH &&
-                entry_purge_expired_fields(s, e, prev))
+                entry_purge_expired_fields(s, e, prev)) {
+                /* Emptied by field expiry: the purge counted the
+                   expired key; the lookup itself is a miss. */
+                store_count_lookup(s, key, 0);
                 return NULL;
+            }
             if (prev_out) *prev_out = prev;
+            store_count_lookup(s, key, 1);
             return e;
         }
         prev = &e->next;
         e = e->next;
     }
+    store_count_lookup(s, key, 0);
     return NULL;
 }
 
@@ -2322,6 +2376,7 @@ size_t store_expire_scan(Store *s, size_t sample_buckets) {
                 *pp = next;
                 store_drop_entry(s, e);
                 s->count--;
+                s->stat_expired_keys++;
                 removed++;
             } else if (e->type == ENTRY_HASH &&
                        entry_purge_expired_fields(s, e, pp)) {
@@ -2376,6 +2431,7 @@ size_t store_keys_matching(Store *s, const char *pattern, char ***keys_out) {
                 *pp = next;
                 store_drop_entry(s, e);
                 s->count--;
+                s->stat_expired_keys++;
             } else if (e->type == ENTRY_HASH &&
                        entry_purge_expired_fields(s, e, pp)) {
                 /* The hash lost its last field to expiry, so the
@@ -2426,6 +2482,7 @@ int store_randomkey(Store *s, char **key_out) {
                 *pp = next;
                 store_drop_entry(s, e);
                 s->count--;
+                s->stat_expired_keys++;
             } else if (e->type == ENTRY_HASH &&
                        entry_purge_expired_fields(s, e, pp)) {
                 /* The hash lost its last field to expiry, so the
@@ -2526,6 +2583,7 @@ size_t store_evict_lru(Store *s, size_t max_entries) {
         *victim_pp = victim->next;
         store_drop_entry(s, victim);
         s->count--;
+        s->stat_evicted_keys++;
         evicted++;
     }
     return evicted;

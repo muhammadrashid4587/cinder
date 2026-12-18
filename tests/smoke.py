@@ -1064,6 +1064,85 @@ def main():
         check("LATENCY RESET after RESETSTAT",
               c.cmd("LATENCY", "RESET"), 1)
         check("PING after RESETSTAT", c.cmd("PING"), "PONG")
+        # INFO keyspace counters: hits/misses count a command's key
+        # lookups (a type check plus the operation is one lookup,
+        # not two), expired_keys counts keys removed because their
+        # TTL ran out, evicted_keys keys the LRU eviction dropped.
+        # CONFIG RESETSTAT zeroes all four, and INFO itself looks
+        # up no key, so the counts below are exact.
+        check("CONFIG RESETSTAT for keyspace stats",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        ks = info_fields()
+        check("INFO keyspace stats zeroed",
+              (ks["keyspace_hits"], ks["keyspace_misses"],
+               ks["expired_keys"], ks["evicted_keys"]),
+              ("0", "0", "0", "0"))
+        check("SET ks:a", c.cmd("SET", "ks:a", "1"), "OK")  # miss
+        check("GET ks:a", c.cmd("GET", "ks:a"), "1")  # hit
+        check("GET ks:missing", c.cmd("GET", "ks:missing"), None)
+        check("EXISTS ks pair",
+              c.cmd("EXISTS", "ks:a", "ks:missing"), 1)  # hit + miss
+        check("MGET ks pair",
+              c.cmd("MGET", "ks:a", "ks:missing"), ["1", None])
+        check("SET ks:exp PX", c.cmd("SET", "ks:exp", "v", "PX", "30"),
+              "OK")  # miss
+        time.sleep(0.08)
+        # Whether the expiry scan or this GET's lazy purge removes
+        # it, exactly one expired key and one more miss land.
+        check("GET ks:exp expired", c.cmd("GET", "ks:exp"), None)
+        ks = info_fields()
+        check("INFO keyspace hits/misses/expired",
+              (ks["keyspace_hits"], ks["keyspace_misses"],
+               ks["expired_keys"], ks["evicted_keys"]),
+              ("3", "6", "1", "0"))
+        # Eviction needs a dataset dense enough for the sampled
+        # approximate LRU to find victims, so it gets its own
+        # server capped at 2000 entries and 2500 writes.
+        evict_dir = os.path.join(TMPDIR, "cinder-smoke-evict")
+        evict_proc = start_server(
+            ["--max-entries", "2000", "--aof-fsync", "everysec"],
+            port=7782, data_dir=evict_dir)
+        try:
+            ev = Client(7782)
+            for i in range(2500):
+                ev.cmd("SET", f"ev:{i}", "v")
+            ev_info = {}
+            for line in ev.cmd("INFO").split("\r\n"):
+                if ":" in line and not line.startswith("#"):
+                    k, v = line.split(":", 1)
+                    ev_info[k] = v
+            check("INFO evicted_keys counts LRU evictions",
+                  int(ev_info["evicted_keys"]) > 0, True)
+            check("eviction kept dataset under writes",
+                  ev.cmd("DBSIZE") < 2500, True)
+            check("CONFIG RESETSTAT zeroes evicted_keys",
+                  ev.cmd("CONFIG", "RESETSTAT"), "OK")
+            ev_info = {}
+            for line in ev.cmd("INFO").split("\r\n"):
+                if ":" in line and not line.startswith("#"):
+                    k, v = line.split(":", 1)
+                    ev_info[k] = v
+            check("INFO evicted_keys after RESETSTAT",
+                  ev_info["evicted_keys"], "0")
+            ev.cmd("SHUTDOWN")
+            ev.close()
+            evict_proc.wait(timeout=5)
+        finally:
+            if evict_proc.poll() is None:
+                evict_proc.terminate()
+                evict_proc.wait(timeout=5)
+        check("CONFIG RESETSTAT zeroes keyspace stats",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        ks = info_fields()
+        check("INFO keyspace stats after RESETSTAT",
+              (ks["keyspace_hits"], ks["keyspace_misses"],
+               ks["expired_keys"], ks["evicted_keys"]),
+              ("0", "0", "0", "0"))
+        check("DEL ks:a", c.cmd("DEL", "ks:a"), 1)
+        c.cmd("CONFIG", "RESETSTAT")
+        # The RESETSTATs above cleared the latency histograms;
+        # restore the ping sample the LATENCY checks below assume.
+        check("PING after keyspace stats", c.cmd("PING"), "PONG")
         # Back to disabled: the same heavy command records nothing.
         check("CONFIG SET latency threshold 0",
               c.cmd("CONFIG", "SET", "latency-monitor-threshold",
@@ -9217,7 +9296,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.143.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.144.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

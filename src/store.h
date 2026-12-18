@@ -190,6 +190,25 @@ typedef struct Store {
                      running: entry_access leaves the LRU/idle stamps
                      of an already-stamped entry alone (a new entry
                      still gets its creation stamp) */
+    /* INFO keyspace statistics, as in Redis: hits/misses count
+       key lookups while a command runs (see store_stats_begin_
+       command), expired_keys every key removed because its TTL
+       (or its last hash field's TTL) ran out, evicted_keys every
+       key the approximate-LRU eviction dropped. Cumulative for
+       the life of the process; CONFIG RESETSTAT zeroes them. */
+    long long stat_keyspace_hits;
+    long long stat_keyspace_misses;
+    long long stat_expired_keys;
+    long long stat_evicted_keys;
+    int stats_counting; /* lookups count right now (a command is
+                           running; off for AOF replay, snapshot
+                           loads, expiry scans and blocking retries) */
+    unsigned long long stats_epoch; /* bumped per command */
+    unsigned long long stats_last_epoch; /* epoch of the last
+                                            counted lookup */
+    int stats_last_hit; /* its outcome, for the dedupe below */
+    char *stats_last_key; /* its key (owned, reused buffer) */
+    size_t stats_last_cap;
     /* Hooks the server installs for CLIENT TRACKING: on_access
        fires for every key lookup (hit or miss), on_change for
        every real change to a key (entry_touch, deletion), and
@@ -381,6 +400,17 @@ int store_expire(Store *s, const char *key, long long expire_at);
 /* -2 = no such key, -1 = key exists with no expiry, otherwise ms remaining. */
 long long store_ttl_ms(Store *s, const char *key);
 size_t store_size(Store *s);
+/* Start serving one command for the keyspace statistics: bump the
+   lookup epoch and say whether this command's key lookups count
+   toward keyspace_hits/misses. A back-to-back repeat lookup of
+   the same key with the same outcome inside one command counts
+   once -- handlers routinely type-check a key and then operate
+   on it, and Redis counts that command's one logical lookup, not
+   cinder's two hash probes. A repeat with the other outcome (DEL
+   of the same key twice: hit, then miss) counts both. */
+void store_stats_begin_command(Store *s, int count_lookups);
+/* CONFIG RESETSTAT: zero the four keyspace counters. */
+void store_stats_reset(Store *s);
 void store_flush(Store *s);
 /* Version of a key as WATCH sees it: the entry's version, or the
    tombstone version when the key was recently deleted (so a
