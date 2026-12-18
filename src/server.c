@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.156.0"
+#define CINDER_VERSION "0.157.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -465,7 +465,8 @@ static int repl_is_replica(void);
 static size_t repl_connected_replicas(void);
 static void info_clients_counts(size_t *connected, size_t *blocked,
                                 size_t *tracking, size_t *watching,
-                                size_t *watching_keys);
+                                size_t *watching_keys,
+                                size_t *blocking_keys);
 static void repl_info_replicas(Dbuf *info);
 
 /* Parse the "FIELDS numfields field ..." tail of a hash-field TTL
@@ -9758,15 +9759,16 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            `INFO server bogus` answers the Server section alone.
            Clients is `connected_clients` / `blocked_clients` /
            `tracking_clients` / `watching_clients` /
-           `total_watching_keys` counted live
+           `total_watching_keys` / `total_blocking_keys` counted live
            off the connection table (see info_clients_counts):
            normal clients only, replica connections and this
            node's link to its primary excluded, as in Redis,
            blocked the subset parked on a blocking command,
            tracking the subset with CLIENT TRACKING on, and
-           watching the subset with a live WATCH and
+           watching the subset with a live WATCH,
            total_watching_keys the sum of their watch-set
-           sizes. Commandstats is one
+           sizes, and total_blocking_keys the sum of the
+           key counts of the parked blocking commands. Commandstats is one
            `cmdstat_<command>` line per command with recorded
            calls, in COMMAND-table order,
            in Redis's shape (`calls`, `usec`, `usec_per_call`,
@@ -9845,9 +9847,10 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
         }
         if (want_clients) {
             size_t connected = 0, blocked = 0, tracking = 0, watching = 0;
-            size_t watching_keys = 0;
+            size_t watching_keys = 0, blocking_keys = 0;
             info_clients_counts(&connected, &blocked, &tracking,
-                                &watching, &watching_keys);
+                                &watching, &watching_keys,
+                                &blocking_keys);
             dbuf_putf(&info, "# Clients\r\n");
             dbuf_putf(&info, "connected_clients:%zu\r\n", connected);
             dbuf_putf(&info, "blocked_clients:%zu\r\n", blocked);
@@ -9855,6 +9858,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             dbuf_putf(&info, "watching_clients:%zu\r\n", watching);
             dbuf_putf(&info, "total_watching_keys:%zu\r\n",
                           watching_keys);
+            dbuf_putf(&info, "total_blocking_keys:%zu\r\n",
+                          blocking_keys);
         }
         if (want_keyspace) {
             dbuf_putf(&info, "# Keyspace\r\n");
@@ -11229,17 +11234,26 @@ static size_t repl_connected_replicas(void) {
    (the same key watched by two connections counts twice,
    as in Redis, whose total is per watched-key entry, not
    distinct keys; re-watching a key on one connection
-   refreshes its entry rather than adding one). Both are
-   counted off the same walk so all five counts always
+   refreshes its entry rather than adding one).
+   total_blocking_keys is the sum of the key counts of
+   the parked blocking commands over the counted clients:
+   the stream count of a parked XREAD / XREADGROUP BLOCK
+   and the key count of a parked blocking pop (for
+   BLMOVE/BRPOPLPUSH the one source key; the destination
+   is written, not waited on, so it does not count). The
+   same key waited on by two connections counts twice,
+   per parked-command entry, not distinct keys. All are
+   counted off the same walk so all six counts always
    describe one moment. State, not statistics: CONFIG
-   RESETSTAT leaves all five alone.
+   RESETSTAT leaves all six alone.
    Fields Redis reports that cinder does not track
    (maxclients -- cinder sets no client limit -- the recent
    buffer peaks, ...) are omitted rather than invented. */
 static void info_clients_counts(size_t *connected, size_t *blocked,
                                 size_t *tracking, size_t *watching,
-                                size_t *watching_keys) {
-    size_t conn = 0, blk = 0, trk = 0, wat = 0, wkeys = 0;
+                                size_t *watching_keys,
+                                size_t *blocking_keys) {
+    size_t conn = 0, blk = 0, trk = 0, wat = 0, wkeys = 0, bkeys = 0;
     for (size_t i = 0; i < g_nclients; i++) {
         Client *cl = &g_clients[i];
         if (cl->dead || cl->is_replica || cl->is_repl_link)
@@ -11247,6 +11261,12 @@ static void info_clients_counts(size_t *connected, size_t *blocked,
         conn++;
         if (cl->xread_block || cl->xreadgroup_block || cl->mpop_block)
             blk++;
+        if (cl->xread_block)
+            bkeys += cl->xread_block->nstreams;
+        if (cl->xreadgroup_block)
+            bkeys += cl->xreadgroup_block->args.nstreams;
+        if (cl->mpop_block && cl->mpop_block->numkeys > 0)
+            bkeys += (size_t)cl->mpop_block->numkeys;
         if (cl->tracking)
             trk++;
         if (cl->watch_len)
@@ -11258,6 +11278,7 @@ static void info_clients_counts(size_t *connected, size_t *blocked,
     *tracking = trk;
     *watching = wat;
     *watching_keys = wkeys;
+    *blocking_keys = bkeys;
 }
 
 /* Mark the outbound replication link dead; the sweep at the end of
