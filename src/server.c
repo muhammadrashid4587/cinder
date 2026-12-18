@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.146.0"
+#define CINDER_VERSION "0.147.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -1931,7 +1931,22 @@ static const char *const g_command_names[] = {"PING", "ECHO", "QUIT", "SHUTDOWN"
  * its single try at EXEC. LATENCY RESET does not clear the
  * histograms, as in Redis, and neither does turning tracking
  * off -- that only stops recording until it is turned back on.
- * CONFIG RESETSTAT is the reset, as in Redis. */
+ * CONFIG RESETSTAT is the reset, as in Redis.
+ *
+ * The same table carries INFO commandstats, as in Redis: a
+ * per-command call count and total execution microseconds,
+ * recorded for every dispatched command whether or not
+ * latency-tracking is on (that switch gates only the histogram
+ * buckets, as in Redis), success or error alike, at the same
+ * timing point -- so a queued command counts at EXEC, a
+ * replicated command counts on the replica, and AOF replay,
+ * commands handled outside dispatch, and unknown names count
+ * nothing. The recorder runs after dispatch, so an INFO
+ * commandstats reply does not include the INFO call asking, and
+ * CONFIG RESETSTAT restarts CONFIG's own line at the reset call.
+ * Redis's rejected_calls/failed_calls are not tracked separately
+ * here and are omitted from the reply rather than reported as
+ * invented zeros. CONFIG RESETSTAT zeroes both halves. */
 #define LATENCY_SAMPLES 160
 
 typedef struct {
@@ -1996,13 +2011,19 @@ static const LatencySample *latency_sample_at(const LatencyEvent *e,
 #define LATENCY_HIST_BUCKETS 31 /* 2^0 .. 2^30 microseconds */
 
 typedef struct {
-    long long calls;
+    long long calls;     /* INFO commandstats: every dispatched
+                            call, tracking on or off */
+    long long usec;      /* INFO commandstats: total execution
+                            microseconds over those calls */
+    long long hist_calls; /* LATENCY HISTOGRAM: calls recorded
+                             while latency-tracking was on; the
+                             buckets below sum to this */
     long long buckets[LATENCY_HIST_BUCKETS]; /* per-bucket counts;
                                                 the reply makes
                                                 them cumulative */
 } LatencyHistogram;
 
-/* One histogram per command name, parallel to g_command_names. */
+/* One entry per command name, parallel to g_command_names. */
 static LatencyHistogram g_latency_histograms[
     sizeof(g_command_names) / sizeof(g_command_names[0])];
 static int g_latency_tracking = 1; /* CONFIG latency-tracking */
@@ -2050,16 +2071,21 @@ static long latency_histogram_index(const char *name) {
     return -1;
 }
 
+/* Record one dispatched call: commandstats always, the
+   histogram bucket only while latency-tracking is on. */
 static void latency_histogram_record(const char *cmd,
                                      long long duration_us) {
     long i = latency_histogram_index(cmd);
-    if (i < 0) return; /* unknown command: no histogram */
+    if (i < 0) return; /* unknown command: no entry */
     LatencyHistogram *h = &g_latency_histograms[i];
+    h->calls++;
+    h->usec += duration_us;
+    if (!g_latency_tracking) return;
     int bucket = 0;
     while (bucket < LATENCY_HIST_BUCKETS - 1 &&
            duration_us > (1LL << bucket))
         bucket++;
-    h->calls++;
+    h->hist_calls++;
     h->buckets[bucket]++;
 }
 
@@ -3414,7 +3440,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            max-entries evicts from the next write on, the same point
            the startup limit is enforced. RESETSTAT zeroes the
            cumulative counters cinder actually keeps -- commands
-           processed, the per-command latency histograms, finished
+           processed, the per-command latency histograms and
+           INFO commandstats, finished
            thread-pool jobs, completed AOF syncs, and INFO's
            keyspace hits/misses and expired/evicted keys -- and
            nothing
@@ -3441,7 +3468,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    Every pair is validated before any is applied.",
                 "RESETSTAT",
                 "    Zero the statistics: commands processed, the",
-                "    per-command latency histograms, finished",
+                "    per-command latency histograms and INFO",
+                "    commandstats, finished",
                 "    thread-pool jobs, completed AOF syncs, and",
                 "    INFO's keyspace hits/misses and",
                 "    expired/evicted keys.",
@@ -3502,9 +3530,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             /* As in Redis, the reset counts itself away: the
                command counter was bumped before dispatch, so it
                goes back to 0 with everything else (the next
-               INFO reads 1, itself), while the histogram
-               recorder runs after dispatch, so CONFIG's own
-               histogram restarts at this very call. */
+               INFO reads 1, itself), while the recorder
+               runs after dispatch, so CONFIG's own histogram
+               and commandstats line restart at this very call. */
             g_commands_processed = 0;
             g_connections_received = 0;
             g_net_input_bytes = 0;
@@ -3810,13 +3838,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                      i < sizeof(g_latency_histograms) /
                              sizeof(g_latency_histograms[0]);
                      i++)
-                    if (g_latency_histograms[i].calls > 0)
+                    if (g_latency_histograms[i].hist_calls > 0)
                         selected[entries++] = (long)i;
             } else {
                 for (int j = 2; j < argc; j++) {
                     long i = latency_histogram_index(argv[j]);
                     if (i < 0 ||
-                        g_latency_histograms[i].calls == 0)
+                        g_latency_histograms[i].hist_calls == 0)
                         continue;
                     size_t k = 0;
                     while (k < entries && selected[k] != i) k++;
@@ -3837,7 +3865,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 dbuf_bulk(reply, lower, li);
                 dbuf_array_header(reply, 4);
                 dbuf_bulk(reply, "calls", 5);
-                dbuf_int(reply, h->calls);
+                dbuf_int(reply, h->hist_calls);
                 dbuf_bulk(reply, "histogram", 9);
                 long long nonempty = 0;
                 for (int b = 0; b < LATENCY_HIST_BUCKETS; b++)
@@ -9412,27 +9440,36 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
     }
     if (strcasecmp(cmd, "INFO") == 0) {
         /* INFO [section ...] — section filtering, as in Redis
-           (multiple sections since Redis 7.0). cinder emits three
-           sections — Server, Keyspace, Replication — and those
-           names (case-insensitive, duplicates collapsed, output
-           in that canonical order whatever order they were asked
-           in) select them. No argument, `default`, `all`, and
-           `everything` all answer the three: cinder has no
-           non-default or module sections for `all`/`everything`
-           to add. A name cinder does not emit — a Redis section
-           it has no counterpart for (`clients`, `memory`,
-           `persistence`, `stats`, `cpu`, `commandstats`,
-           `latencystats`, `cluster`, `sentinel`, `modules`,
-           `errorstats`; the counters Redis files under Stats and
-           Persistence live under Server/Keyspace here), or any
-           other unknown word — is ignored, as Redis ignores a
-           section it does not know, so `INFO bogus` answers an
-           empty bulk string and `INFO server bogus` answers the
-           Server section alone. Read-only: nothing is logged or
-           replicated, and it is safe to run on a replica. */
+           (multiple sections since Redis 7.0). cinder emits four
+           sections — Server, Keyspace, Replication,
+           Commandstats — and those names (case-insensitive,
+           duplicates collapsed, output in that canonical order
+           whatever order they were asked in) select them. No
+           argument, `default`, `all`, and `everything` all
+           answer the four: cinder has no non-default or module
+           sections for `all`/`everything` to add. A name cinder
+           does not emit — a Redis section it has no counterpart
+           for (`clients`, `memory`, `persistence`, `stats`,
+           `cpu`, `latencystats`, `cluster`, `sentinel`,
+           `modules`, `errorstats`; the counters Redis files
+           under Stats and Persistence live under Server/Keyspace
+           here), or any other unknown word — is ignored, as
+           Redis ignores a section it does not know, so
+           `INFO bogus` answers an empty bulk string and
+           `INFO server bogus` answers the Server section alone.
+           Commandstats is one `cmdstat_<command>` line per
+           command with recorded calls, in COMMAND-table order,
+           in Redis's shape (`calls`, `usec`, `usec_per_call`;
+           rejected/failed calls are not tracked separately and
+           are omitted, not zeroed — see the LATENCY section
+           above dispatch_inner). This INFO call itself is
+           recorded after it answers, so it appears from the next
+           INFO on. Read-only: nothing is logged or replicated,
+           and it is safe to run on a replica. */
         int want_server = argc == 1;
         int want_keyspace = argc == 1;
         int want_replication = argc == 1;
+        int want_commandstats = argc == 1;
         for (int i = 1; i < argc; i++) {
             if (strcasecmp(argv[i], "server") == 0)
                 want_server = 1;
@@ -9440,10 +9477,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 want_keyspace = 1;
             else if (strcasecmp(argv[i], "replication") == 0)
                 want_replication = 1;
+            else if (strcasecmp(argv[i], "commandstats") == 0)
+                want_commandstats = 1;
             else if (strcasecmp(argv[i], "default") == 0 ||
                      strcasecmp(argv[i], "all") == 0 ||
                      strcasecmp(argv[i], "everything") == 0)
-                want_server = want_keyspace = want_replication = 1;
+                want_server = want_keyspace = want_replication =
+                    want_commandstats = 1;
             /* Unknown section: ignored, as in Redis. */
         }
         Dbuf info = {0};
@@ -9520,6 +9560,27 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             dbuf_putf(&info, "repl_backlog_histlen:%zu\r\n", g_backlog_len);
             dbuf_putf(&info, "repl_backlog_restored:%d\r\n", g_backlog_restored);
             repl_info_replicas(&info);
+        }
+        if (want_commandstats) {
+            dbuf_putf(&info, "# Commandstats\r\n");
+            for (size_t i = 0;
+                 i < sizeof(g_command_names) /
+                         sizeof(g_command_names[0]);
+                 i++) {
+                const LatencyHistogram *h = &g_latency_histograms[i];
+                if (h->calls == 0) continue;
+                char lower[64];
+                size_t li = 0;
+                for (const char *p = g_command_names[i];
+                     *p && li < sizeof(lower) - 1; p++)
+                    lower[li++] = (char)tolower((unsigned char)*p);
+                lower[li] = '\0';
+                dbuf_putf(&info,
+                          "cmdstat_%s:calls=%lld,usec=%lld,"
+                          "usec_per_call=%.2f\r\n",
+                          lower, h->calls, h->usec,
+                          (double)h->usec / (double)h->calls);
+            }
         }
         dbuf_bulk(reply, info.data ? info.data : "", info.len);
         free(info.data);
@@ -9610,21 +9671,19 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
 
 /* Time one command's execution and record it in the slow log,
    as a latency sample, and/or in its command's latency
-   histogram, whichever are on (see the SLOWLOG and LATENCY
-   sections above dispatch_inner). SLOWLOG itself is never
-   slow-logged and LATENCY itself is never sampled, but both are
-   histogrammed like any other command, as in Redis. An AOF
-   replay is none of the three, and when all three are off the
-   clock is skipped entirely. */
+   histogram, whichever are on, and always in its commandstats
+   line (see the SLOWLOG and LATENCY sections above
+   dispatch_inner). SLOWLOG itself is never slow-logged and
+   LATENCY itself is never sampled, but both are histogrammed
+   and commandstats-counted like any other command, as in
+   Redis. An AOF replay is none of these. */
 static int dispatch(char **argv, int argc, Dbuf *reply) {
     int want_slowlog = g_slowlog_threshold_us >= 0 &&
                        g_slowlog_max_len > 0 &&
                        strcasecmp(argv[0], "SLOWLOG") != 0;
     int want_latency = g_latency_threshold_ms > 0 &&
                        strcasecmp(argv[0], "LATENCY") != 0;
-    int want_histogram = g_latency_tracking;
-    if (g_replaying ||
-        (!want_slowlog && !want_latency && !want_histogram))
+    if (g_replaying)
         return dispatch_inner(argv, argc, reply);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -9634,7 +9693,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
                    (t1.tv_nsec - t0.tv_nsec) / 1000;
     if (want_slowlog) slowlog_record(argv, argc, us);
     if (want_latency) latency_record_command(us);
-    if (want_histogram) latency_histogram_record(argv[0], us);
+    latency_histogram_record(argv[0], us);
     return rc;
 }
 

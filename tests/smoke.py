@@ -1170,17 +1170,18 @@ def main():
                net["total_net_output_bytes"]),
               ("1", "42", str(5 + info_wire + len("+PONG\r\n"))))
         c2.close()
-        # INFO [section ...] filtering: the three sections cinder
+        # INFO [section ...] filtering: the four sections cinder
         # emits, selected case-insensitively, duplicates collapsed
         # and output in canonical order; default/all/everything
-        # answer all three (no non-default or module sections to
+        # answer all four (no non-default or module sections to
         # add); an unknown section — including a Redis section
         # cinder does not emit, like stats — is ignored, as in
         # Redis, so it alone answers an empty bulk string.
         def info_sections(raw):
             return [line[2:] for line in raw.split("\r\n")
                     if line.startswith("# ")]
-        all_sections = ["Server", "Keyspace", "Replication"]
+        all_sections = ["Server", "Keyspace", "Replication",
+                        "Commandstats"]
         check("INFO default sections",
               info_sections(c.cmd("INFO")), all_sections)
         server_info = c.cmd("INFO", "server")
@@ -1216,6 +1217,64 @@ def main():
         check("INFO unknown beside known is ignored",
               info_sections(c.cmd("INFO", "bogus", "keyspace")),
               ["Keyspace"])
+        # INFO commandstats: one cmdstat_<command> line per command
+        # with recorded calls, Redis's shape. Calls/usec are
+        # recorded for every dispatched command whether or not
+        # latency-tracking is on (that gates only the histogram
+        # buckets), the recorder runs after dispatch (so this INFO
+        # is not in its own reply), and CONFIG RESETSTAT restarts
+        # CONFIG's own line at the reset call.
+        def cmdstats(raw):
+            stats = {}
+            for line in raw.split("\r\n"):
+                if line.startswith("cmdstat_"):
+                    name, rest = line[len("cmdstat_"):].split(":", 1)
+                    stats[name] = dict(
+                        kv.split("=", 1) for kv in rest.split(","))
+            return stats
+        check("CONFIG RESETSTAT for commandstats",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        c.cmd("PING")
+        c.cmd("PING")
+        c.cmd("PING")
+        check("SET for commandstats", c.cmd("SET", "cs:k", "v"), "OK")
+        cs_raw = c.cmd("INFO", "commandstats")
+        cs = cmdstats(cs_raw)
+        check("INFO commandstats section only",
+              info_sections(cs_raw), ["Commandstats"])
+        check("INFO commandstats exact calls",
+              {k: v["calls"] for k, v in cs.items()},
+              {"ping": "3", "set": "1", "config": "1"})
+        check("INFO commandstats usec shape",
+              all(int(v["usec"]) >= 0 and
+                  abs(float(v["usec_per_call"]) -
+                      int(v["usec"]) / int(v["calls"])) < 0.01
+                  for v in cs.values()), True)
+        check("INFO commandstats omits rejected/failed",
+              "rejected_calls" in cs_raw or
+              "failed_calls" in cs_raw, False)
+        # The INFO above recorded itself after answering.
+        check("INFO commandstats counts prior INFO",
+              cmdstats(c.cmd("INFO", "COMMANDSTATS"))["info"]["calls"],
+              "1")
+        check("INFO commandstats canonical order",
+              info_sections(c.cmd("INFO", "commandstats", "server")),
+              ["Server", "Commandstats"])
+        check("INFO server has no cmdstat lines",
+              "cmdstat_" in c.cmd("INFO", "server"), False)
+        # latency-tracking off stops the histogram, not commandstats.
+        check("CONFIG SET latency-tracking no for commandstats",
+              c.cmd("CONFIG", "SET", "latency-tracking", "no"), "OK")
+        ping_hist_calls = histogram("ping")["ping"][1]
+        c.cmd("PING")
+        check("INFO commandstats counts with tracking off",
+              cmdstats(c.cmd("INFO", "commandstats"))["ping"]["calls"],
+              "4")
+        check("LATENCY HISTOGRAM still gated by tracking",
+              histogram("ping")["ping"][1], ping_hist_calls)
+        check("CONFIG SET latency-tracking yes after commandstats",
+              c.cmd("CONFIG", "SET", "latency-tracking", "yes"), "OK")
+        check("DEL cs:k", c.cmd("DEL", "cs:k"), 1)
         # The RESETSTATs above cleared the latency histograms;
         # restore the ping sample the LATENCY checks below assume.
         check("PING after keyspace stats", c.cmd("PING"), "PONG")
@@ -9372,7 +9431,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.146.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.147.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
