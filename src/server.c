@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.151.0"
+#define CINDER_VERSION "0.152.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -1992,9 +1992,16 @@ static const char *const g_command_names[] = {"PING", "ECHO", "QUIT", "SHUTDOWN"
  * bound of the smallest power-of-two bucket whose cumulative
  * count reaches that percentile's rank: the resolution the
  * histogram actually keeps, as LATENCY HISTOGRAM exposes it,
- * not an interpolated value. Redis's configurable
- * latency-tracking-info-percentiles is not implemented; the
- * percentiles are Redis's default p50/p99/p99.9. */
+ * not an interpolated value. Which percentiles are exported
+ * is Redis's latency-tracking-info-percentiles CONFIG
+ * parameter (default 50 99 99.9, as in Redis): 1 to 16
+ * space-separated percentiles, each above 0 and at most 100
+ * with at most six decimal places, exported in the order
+ * given. Percentiles are stored as exact decimal integers
+ * (millionths of a percent), so a rank like 99.9% of 1000
+ * calls is exactly 999, never a floating-point neighbour,
+ * and CONFIG GET answers the normalised list (50.0 reads
+ * back as 50). */
 #define LATENCY_SAMPLES 160
 
 typedef struct {
@@ -2082,6 +2089,91 @@ static LatencyHistogram g_latency_histograms[
     sizeof(g_command_names) / sizeof(g_command_names[0])];
 static int g_latency_tracking = 1; /* CONFIG latency-tracking */
 
+/* CONFIG latency-tracking-info-percentiles: which percentiles
+   INFO latencystats exports, in the order given. Stored as
+   millionths of a percent (50 is 50000000, 99.9 is 99900000)
+   so parsing, formatting and rank arithmetic are exact decimal
+   work, with no floating-point rounding at the boundaries. */
+#define LATENCY_INFO_PERCENTILES_MAX 16
+#define LATENCY_PERCENTILE_SCALE 1000000LL
+static long long g_latency_info_percentiles[
+    LATENCY_INFO_PERCENTILES_MAX] = {
+    50 * LATENCY_PERCENTILE_SCALE,
+    99 * LATENCY_PERCENTILE_SCALE,
+    999 * LATENCY_PERCENTILE_SCALE / 10, /* 99.9 */
+};
+static size_t g_latency_info_percentiles_len = 3;
+
+/* Parse a latency-tracking-info-percentiles value: 1 to 16
+   space/tab-separated decimal percentiles, each above 0 and at
+   most 100, with at most six digits after the point (the
+   resolution the stored form keeps). Anything else -- empty,
+   signed, exponent notation, a comma, a seventh decimal digit,
+   a seventeenth percentile -- is refused whole. On success the
+   percentiles land in out[0..*out_len). */
+static int latency_info_percentiles_parse(const char *value,
+                                          long long *out,
+                                          size_t *out_len) {
+    size_t n = 0;
+    const char *p = value;
+    for (;;) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0') break;
+        if (n >= LATENCY_INFO_PERCENTILES_MAX) return 0;
+        long long whole = 0;
+        int whole_digits = 0;
+        while (*p >= '0' && *p <= '9') {
+            whole = whole * 10 + (*p - '0');
+            if (whole > 100) return 0; /* also bounds the growth */
+            whole_digits++;
+            p++;
+        }
+        long long frac = 0;
+        int frac_digits = 0;
+        if (*p == '.') {
+            p++;
+            while (*p >= '0' && *p <= '9') {
+                if (frac_digits >= 6) return 0;
+                frac = frac * 10 + (*p - '0');
+                frac_digits++;
+                p++;
+            }
+        }
+        if (whole_digits == 0 && frac_digits == 0) return 0;
+        if (*p != '\0' && *p != ' ' && *p != '\t') return 0;
+        while (frac_digits < 6) {
+            frac *= 10;
+            frac_digits++;
+        }
+        long long units = whole * LATENCY_PERCENTILE_SCALE + frac;
+        if (units <= 0 ||
+            units > 100 * LATENCY_PERCENTILE_SCALE)
+            return 0;
+        out[n++] = units;
+    }
+    if (n == 0) return 0;
+    *out_len = n;
+    return 1;
+}
+
+/* One percentile as CONFIG GET / an INFO label writes it: the
+   normalised decimal, trailing zeros dropped (50, 99.9). */
+static void latency_percentile_format(long long units, char *buf,
+                                      size_t cap) {
+    long long whole = units / LATENCY_PERCENTILE_SCALE;
+    long long frac = units % LATENCY_PERCENTILE_SCALE;
+    if (frac == 0) {
+        snprintf(buf, cap, "%lld", whole);
+        return;
+    }
+    char frac_buf[8];
+    snprintf(frac_buf, sizeof(frac_buf), "%06lld", frac);
+    size_t len = strlen(frac_buf);
+    while (len > 0 && frac_buf[len - 1] == '0')
+        frac_buf[--len] = '\0';
+    snprintf(buf, cap, "%lld.%s", whole, frac_buf);
+}
+
 /* Command-name lookup for the histogram table: a small
    open-addressing hash over g_command_names, built on first use,
    so recording a call is not a linear scan of every name. Slots
@@ -2157,8 +2249,9 @@ static void commandstats_record_rejected(const char *cmd) {
 
 /* INFO latencystats percentile, in microseconds: the upper
    bound of the smallest histogram bucket whose cumulative count
-   reaches the percentile's rank (ceil of permille/1000 of the
-   histogrammed calls, at least the first call). The buckets are
+   reaches the percentile's rank (ceil of the percentile, in
+   millionths of a percent, of the histogrammed calls, at least
+   the first call). The buckets are
    powers of two, so the answer is one of those bounds -- the
    same resolution LATENCY HISTOGRAM exposes, not an
    interpolation the histogram cannot support. Only calls
@@ -2166,9 +2259,16 @@ static void commandstats_record_rejected(const char *cmd) {
    so a command with none has no latencystats line, however many
    calls commandstats counted for it. Caller checks hist_calls. */
 static long long latency_percentile_usec(const LatencyHistogram *h,
-                                         long long permille) {
-    long long rank = (permille * h->hist_calls + 999) / 1000;
+                                         long long units) {
+    /* Exact integer rank: ceil(units/100000000 * hist_calls).
+       __int128 keeps the product exact however many calls the
+       histogram has gathered. */
+    long long rank = (long long)(
+        ((__int128)units * h->hist_calls +
+         100 * LATENCY_PERCENTILE_SCALE - 1) /
+        (100 * LATENCY_PERCENTILE_SCALE));
     if (rank < 1) rank = 1;
+    if (rank > h->hist_calls) rank = h->hist_calls;
     long long cumulative = 0;
     for (int b = 0; b < LATENCY_HIST_BUCKETS; b++) {
         cumulative += h->buckets[b];
@@ -2261,6 +2361,7 @@ static const char *const g_config_params[] = {
     "requirepass", "masterauth", "max-entries", "repl-backlog-size",
     "threads", "slowlog-log-slower-than", "slowlog-max-len",
     "latency-monitor-threshold", "latency-tracking",
+    "latency-tracking-info-percentiles",
 };
 
 /* Case-insensitive glob with '*' and '?', for CONFIG GET patterns
@@ -2321,6 +2422,21 @@ static void config_value(const char *name, char *buf, size_t cap) {
         snprintf(buf, cap, "%lld", g_latency_threshold_ms);
     else if (strcasecmp(name, "latency-tracking") == 0)
         snprintf(buf, cap, "%s", g_latency_tracking ? "yes" : "no");
+    else if (strcasecmp(name,
+                        "latency-tracking-info-percentiles") == 0) {
+        size_t off = 0;
+        if (cap) buf[0] = '\0';
+        for (size_t i = 0; i < g_latency_info_percentiles_len; i++) {
+            char one[32];
+            latency_percentile_format(
+                g_latency_info_percentiles[i], one, sizeof(one));
+            int wrote = snprintf(buf + off, cap > off ? cap - off : 0,
+                                 "%s%s", i ? " " : "", one);
+            if (wrote < 0) break;
+            off += (size_t)wrote;
+            if (off >= cap) break;
+        }
+    }
     else if (cap)
         buf[0] = '\0';
 }
@@ -2402,6 +2518,21 @@ static int config_validate_set(const char *name, const char *value,
         }
         return 1;
     }
+    if (strcasecmp(name, "latency-tracking-info-percentiles") == 0) {
+        long long parsed[LATENCY_INFO_PERCENTILES_MAX];
+        size_t parsed_len = 0;
+        if (!latency_info_percentiles_parse(value, parsed,
+                                            &parsed_len)) {
+            snprintf(msg, sizeof(msg),
+                     "Invalid argument '%s' for CONFIG SET "
+                     "'latency-tracking-info-percentiles': want 1 "
+                     "to 16 space-separated percentiles, each "
+                     "above 0 and at most 100, with at most 6 "
+                     "decimal places", value);
+            return dbuf_error(reply, msg), 0;
+        }
+        return 1;
+    }
     /* Known but startup-fixed parameters, each with its flag. */
     static const struct { const char *name, *why; } fixed[] = {
         {"port", "the listener is already bound; restart with --port"},
@@ -2475,6 +2606,17 @@ static int config_apply_set(const char *name, const char *value) {
         /* Turning tracking off stops recording; the histograms
            already gathered stay until the process ends. */
         g_latency_tracking = strcasecmp(value, "yes") == 0;
+        return 0;
+    }
+    if (strcasecmp(name, "latency-tracking-info-percentiles") == 0) {
+        long long parsed[LATENCY_INFO_PERCENTILES_MAX];
+        size_t parsed_len = 0;
+        if (!latency_info_percentiles_parse(value, parsed,
+                                            &parsed_len))
+            return -1; /* unreachable after validation */
+        memcpy(g_latency_info_percentiles, parsed,
+               parsed_len * sizeof(parsed[0]));
+        g_latency_info_percentiles_len = parsed_len;
         return 0;
     }
     return -1; /* unreachable after validation */
@@ -3610,8 +3752,10 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "SET <parameter> <value> [<parameter> <value> ...]",
                 "    Set parameters at runtime: appendfsync, requirepass,",
                 "    masterauth, max-entries, slowlog-log-slower-than,",
-                "    slowlog-max-len, latency-monitor-threshold and",
-                "    latency-tracking. port, dir, databases,",
+                "    slowlog-max-len, latency-monitor-threshold,",
+                "    latency-tracking and",
+                "    latency-tracking-info-percentiles. port, dir,",
+                "    databases,",
                 "    appendonly, repl-backlog-size and threads are",
                 "    fixed at",
                 "    startup and answer an error naming the startup flag.",
@@ -9617,8 +9761,10 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            calls=0 -- see the LATENCY section above
            dispatch_inner). Latencystats is one
            `latency_percentiles_usec_<command>` line per command
-           with histogrammed calls (p50/p99/p99.9 bucket bounds,
-           same section of the code). Errorstats is one
+           with histogrammed calls (bucket bounds at the
+           latency-tracking-info-percentiles percentiles,
+           p50/p99/p99.9 by default; same section of the
+           code). Errorstats is one
            `errorstat_<code>:count=<n>` line per wire error code
            seen since the last CONFIG RESETSTAT, in code order,
            counted at the same dispatch point (same section of
@@ -9769,13 +9915,20 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                      *p && li < sizeof(lower) - 1; p++)
                     lower[li++] = (char)tolower((unsigned char)*p);
                 lower[li] = '\0';
-                dbuf_putf(&info,
-                          "latency_percentiles_usec_%s:"
-                          "p50=%.3f,p99=%.3f,p99.9=%.3f\r\n",
-                          lower,
-                          (double)latency_percentile_usec(h, 500),
-                          (double)latency_percentile_usec(h, 990),
-                          (double)latency_percentile_usec(h, 999));
+                dbuf_putf(&info, "latency_percentiles_usec_%s:",
+                          lower);
+                for (size_t j = 0;
+                     j < g_latency_info_percentiles_len; j++) {
+                    char label[32];
+                    latency_percentile_format(
+                        g_latency_info_percentiles[j], label,
+                        sizeof(label));
+                    dbuf_putf(&info, "%sp%s=%.3f", j ? "," : "",
+                              label,
+                              (double)latency_percentile_usec(
+                                  h, g_latency_info_percentiles[j]));
+                }
+                dbuf_putf(&info, "\r\n");
             }
         }
         if (want_errorstats) {

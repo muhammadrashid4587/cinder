@@ -583,6 +583,7 @@ def main():
         check("CONFIG GET * params", sorted(all_config),
               ["appendfsync", "appendonly", "databases", "dir",
                "latency-monitor-threshold", "latency-tracking",
+               "latency-tracking-info-percentiles",
                "masterauth",
                "max-entries", "port", "repl-backlog-size",
                "requirepass", "slowlog-log-slower-than",
@@ -594,9 +595,10 @@ def main():
                all_config["slowlog-log-slower-than"],
                all_config["slowlog-max-len"],
                all_config["latency-monitor-threshold"],
-               all_config["latency-tracking"]),
+               all_config["latency-tracking"],
+               all_config["latency-tracking-info-percentiles"]),
               ("always", "0", "", "", "1048576", "1", "10000", "128",
-               "0", "yes"))
+               "0", "yes", "50 99 99.9"))
         check("CONFIG SET appendfsync everysec",
               c.cmd("CONFIG", "SET", "appendfsync", "everysec"), "OK")
         check("CONFIG GET appendfsync everysec",
@@ -1441,6 +1443,67 @@ def main():
         check("CONFIG SET latency-tracking yes after latencystats",
               c.cmd("CONFIG", "SET", "latency-tracking", "yes"),
               "OK")
+        # latency-tracking-info-percentiles: the exported
+        # percentiles are configurable, in the order given,
+        # normalised on read-back (50.0 is 50).
+        check("CONFIG GET latency percentiles default",
+              config_get("latency-tracking-info-percentiles"),
+              {"latency-tracking-info-percentiles": "50 99 99.9"})
+        check("CONFIG SET latency percentiles",
+              c.cmd("CONFIG", "SET",
+                    "latency-tracking-info-percentiles",
+                    "50.0  90 99.99 100"), "OK")
+        check("CONFIG GET latency percentiles normalised",
+              config_get("latency-tracking-info-percentiles"),
+              {"latency-tracking-info-percentiles":
+               "50 90 99.99 100"})
+        ls = latencystats(c.cmd("INFO", "latencystats"))
+        check("INFO latencystats configured percentiles in order",
+              list(ls["ping"]), ["p50", "p90", "p99.99", "p100"])
+        check("INFO latencystats configured values ordered",
+              [float(ls["ping"][k]) for k in
+               ("p50", "p90", "p99.99", "p100")] ==
+              sorted(float(v) for v in ls["ping"].values()), True)
+        # p100 is the top histogram bucket bound for ping.
+        ping_hist = histogram("ping")["ping"]
+        check("INFO latencystats p100 is top bucket",
+              float(ls["ping"]["p100"]),
+              float(ping_hist[3][-2]))
+        # Every invalid list is refused whole, value unchanged:
+        # empty, zero, over 100, signed, junk, comma-separated,
+        # a seventh decimal place, and a seventeenth percentile.
+        for bad in ("", "0", "100.1", "-1", "abc", "50 abc",
+                    "50,99", "99.1234567",
+                    " ".join(str(i) for i in range(1, 18))):
+            check(f"CONFIG SET latency percentiles {bad!r} refused",
+                  c.cmd("CONFIG", "SET",
+                        "latency-tracking-info-percentiles",
+                        bad)[0], "error")
+        check("CONFIG latency percentiles unchanged after refusals",
+              config_get("latency-tracking-info-percentiles"),
+              {"latency-tracking-info-percentiles":
+               "50 90 99.99 100"})
+        # A bad pair in a multi-pair SET applies none of them.
+        check("CONFIG SET latency percentiles bad pair refused",
+              c.cmd("CONFIG", "SET",
+                    "latency-tracking-info-percentiles", "25 75",
+                    "bogus-param", "x")[0], "error")
+        check("CONFIG latency percentiles bad pair applied nothing",
+              config_get("latency-tracking-info-percentiles"),
+              {"latency-tracking-info-percentiles":
+               "50 90 99.99 100"})
+        check("CONFIG SET latency percentiles 25 75",
+              c.cmd("CONFIG", "SET",
+                    "latency-tracking-info-percentiles", "25 75"),
+              "OK")
+        check("INFO latencystats 25 75 labels",
+              list(latencystats(
+                  c.cmd("INFO", "latencystats"))["ping"]),
+              ["p25", "p75"])
+        check("CONFIG SET latency percentiles restore default",
+              c.cmd("CONFIG", "SET",
+                    "latency-tracking-info-percentiles",
+                    "50 99 99.9"), "OK")
         check("DEL ls:k", c.cmd("DEL", "ls:k"), 1)
         check("CONFIG RESETSTAT zeroes latencystats",
               c.cmd("CONFIG", "RESETSTAT"), "OK")
@@ -9603,7 +9666,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.151.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.152.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
