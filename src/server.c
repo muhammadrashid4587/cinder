@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.153.0"
+#define CINDER_VERSION "0.154.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -463,7 +463,8 @@ static size_t g_deferred_count; /* replies parked across all clients;
                                    queue below; INFO reads it here */
 static int repl_is_replica(void);
 static size_t repl_connected_replicas(void);
-static void info_clients_counts(size_t *connected, size_t *blocked);
+static void info_clients_counts(size_t *connected, size_t *blocked,
+                                size_t *tracking);
 static void repl_info_replicas(Dbuf *info);
 
 /* Parse the "FIELDS numfields field ..." tail of a hash-field TTL
@@ -9754,12 +9755,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            Redis ignores a section it does not know, so
            `INFO bogus` answers an empty bulk string and
            `INFO server bogus` answers the Server section alone.
-           Clients is `connected_clients` / `blocked_clients`
-           counted live off the connection table (see
-           info_clients_counts): normal clients only, replica
-           connections and this node's link to its primary
-           excluded, as in Redis, and blocked is the subset
-           parked on a blocking command. Commandstats is one
+           Clients is `connected_clients` / `blocked_clients` /
+           `tracking_clients` counted live off the connection
+           table (see info_clients_counts): normal clients only,
+           replica connections and this node's link to its
+           primary excluded, as in Redis, blocked the subset
+           parked on a blocking command, and tracking the subset
+           with CLIENT TRACKING on. Commandstats is one
            `cmdstat_<command>` line per command with recorded
            calls, in COMMAND-table order,
            in Redis's shape (`calls`, `usec`, `usec_per_call`,
@@ -9837,11 +9839,12 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             }
         }
         if (want_clients) {
-            size_t connected = 0, blocked = 0;
-            info_clients_counts(&connected, &blocked);
+            size_t connected = 0, blocked = 0, tracking = 0;
+            info_clients_counts(&connected, &blocked, &tracking);
             dbuf_putf(&info, "# Clients\r\n");
             dbuf_putf(&info, "connected_clients:%zu\r\n", connected);
             dbuf_putf(&info, "blocked_clients:%zu\r\n", blocked);
+            dbuf_putf(&info, "tracking_clients:%zu\r\n", tracking);
         }
         if (want_keyspace) {
             dbuf_putf(&info, "# Keyspace\r\n");
@@ -11202,12 +11205,18 @@ static size_t repl_connected_replicas(void) {
    (the same three parks CLIENT INFO's B flag reports: XREAD /
    XREADGROUP BLOCK and the blocking pops); a command held by
    CLIENT PAUSE is not blocked in Redis's sense and does not
-   count. State, not statistics: CONFIG RESETSTAT leaves both
-   alone. Fields Redis reports that cinder does not track
+   count. tracking_clients is the subset with CLIENT TRACKING
+   on (any mode -- default, BCAST, OPTIN/OPTOUT, NOLOOP, with
+   or without REDIRECT), counted here off the same table
+   rather than read from g_tracking_clients so the dead /
+   replica / link exclusions above apply to it too and the
+   three counts always describe one moment. State, not
+   statistics: CONFIG RESETSTAT leaves all three alone. Fields Redis reports that cinder does not track
    (maxclients -- cinder sets no client limit -- the recent
    buffer peaks, ...) are omitted rather than invented. */
-static void info_clients_counts(size_t *connected, size_t *blocked) {
-    size_t conn = 0, blk = 0;
+static void info_clients_counts(size_t *connected, size_t *blocked,
+                                size_t *tracking) {
+    size_t conn = 0, blk = 0, trk = 0;
     for (size_t i = 0; i < g_nclients; i++) {
         Client *cl = &g_clients[i];
         if (cl->dead || cl->is_replica || cl->is_repl_link)
@@ -11215,9 +11224,12 @@ static void info_clients_counts(size_t *connected, size_t *blocked) {
         conn++;
         if (cl->xread_block || cl->xreadgroup_block || cl->mpop_block)
             blk++;
+        if (cl->tracking)
+            trk++;
     }
     *connected = conn;
     *blocked = blk;
+    *tracking = trk;
 }
 
 /* Mark the outbound replication link dead; the sweep at the end of
