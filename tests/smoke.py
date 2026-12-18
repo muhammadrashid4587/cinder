@@ -1172,18 +1172,19 @@ def main():
                net["total_net_output_bytes"]),
               ("1", "42", str(5 + info_wire + len("+PONG\r\n"))))
         c2.close()
-        # INFO [section ...] filtering: the six sections cinder
+        # INFO [section ...] filtering: the seven sections cinder
         # emits, selected case-insensitively, duplicates collapsed
         # and output in canonical order; default/all/everything
-        # answer all six (no non-default or module sections to
+        # answer all seven (no non-default or module sections to
         # add); an unknown section — including a Redis section
         # cinder does not emit, like stats — is ignored, as in
         # Redis, so it alone answers an empty bulk string.
         def info_sections(raw):
             return [line[2:] for line in raw.split("\r\n")
                     if line.startswith("# ")]
-        all_sections = ["Server", "Keyspace", "Replication",
-                        "Commandstats", "Latencystats", "Errorstats"]
+        all_sections = ["Server", "Clients", "Keyspace",
+                        "Replication", "Commandstats",
+                        "Latencystats", "Errorstats"]
         check("INFO default sections",
               info_sections(c.cmd("INFO")), all_sections)
         server_info = c.cmd("INFO", "server")
@@ -1219,6 +1220,71 @@ def main():
         check("INFO unknown beside known is ignored",
               info_sections(c.cmd("INFO", "bogus", "keyspace")),
               ["Keyspace"])
+        # INFO clients: connected_clients / blocked_clients counted
+        # live off the connection table (normal clients only; the
+        # replica/link exclusions have no counterpart on this
+        # standalone server). Poll first until the closed second
+        # connection above is reaped, so the counts are exact.
+        def clients_fields(raw):
+            fields = {}
+            for line in raw.split("\r\n"):
+                if ":" in line and not line.startswith("#"):
+                    k, v = line.split(":", 1)
+                    fields[k] = v
+            return fields
+
+        def wait_clients(want, timeout=5.0):
+            deadline = time.time() + timeout
+            got = None
+            while time.time() < deadline:
+                got = clients_fields(c.cmd("INFO", "clients"))
+                if (got.get("connected_clients"),
+                        got.get("blocked_clients")) == want:
+                    return got
+                time.sleep(0.01)
+            return got
+
+        check("INFO clients settles to this connection",
+              wait_clients(("1", "0")),
+              {"connected_clients": "1", "blocked_clients": "0"})
+        clients_raw = c.cmd("INFO", "CLIENTS")
+        check("INFO clients section only",
+              info_sections(clients_raw), ["Clients"])
+        check("INFO clients canonical order",
+              info_sections(c.cmd("INFO", "keyspace", "clients",
+                                  "server")),
+              ["Server", "Clients", "Keyspace"])
+        extra = Client(PORT)
+        check("PING on extra connection for INFO clients",
+              extra.cmd("PING"), "PONG")
+        check("INFO clients counts extra connection",
+              clients_fields(c.cmd("INFO", "clients")),
+              {"connected_clients": "2", "blocked_clients": "0"})
+        blocked_result = {}
+        blocker = Client(PORT)
+
+        def run_blocker():
+            blocked_result["r"] = blocker.cmd(
+                "BLPOP", "info-clients:empty", "0")
+
+        blocker_thread = threading.Thread(target=run_blocker)
+        blocker_thread.start()
+        check("INFO clients counts blocked connection",
+              wait_clients(("3", "1")),
+              {"connected_clients": "3", "blocked_clients": "1"})
+        check("RPUSH wakes INFO clients blocker",
+              c.cmd("RPUSH", "info-clients:empty", "v"), 1)
+        blocker_thread.join(timeout=5)
+        check("INFO clients blocker reply",
+              blocked_result.get("r"), ["info-clients:empty", "v"])
+        check("INFO clients unblocked after wake",
+              wait_clients(("3", "0")),
+              {"connected_clients": "3", "blocked_clients": "0"})
+        blocker.close()
+        extra.close()
+        check("INFO clients back to this connection",
+              wait_clients(("1", "0")),
+              {"connected_clients": "1", "blocked_clients": "0"})
         # INFO commandstats: one cmdstat_<command> line per command
         # with recorded calls, Redis's shape. Calls/usec are
         # recorded for every dispatched command whether or not
@@ -9666,7 +9732,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.152.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.153.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

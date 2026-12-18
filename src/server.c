@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.152.0"
+#define CINDER_VERSION "0.153.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -463,6 +463,7 @@ static size_t g_deferred_count; /* replies parked across all clients;
                                    queue below; INFO reads it here */
 static int repl_is_replica(void);
 static size_t repl_connected_replicas(void);
+static void info_clients_counts(size_t *connected, size_t *blocked);
 static void repl_info_replicas(Dbuf *info);
 
 /* Parse the "FIELDS numfields field ..." tail of a hash-field TTL
@@ -9735,17 +9736,17 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
     }
     if (strcasecmp(cmd, "INFO") == 0) {
         /* INFO [section ...] — section filtering, as in Redis
-           (multiple sections since Redis 7.0). cinder emits six
-           sections — Server, Keyspace, Replication,
+           (multiple sections since Redis 7.0). cinder emits seven
+           sections — Server, Clients, Keyspace, Replication,
            Commandstats, Latencystats, Errorstats — and those
            names (case-insensitive, duplicates collapsed, output
            in that canonical order whatever order they were
            asked in) select them. No argument, `default`, `all`,
-           and `everything` all answer the six: cinder has no
+           and `everything` all answer the seven: cinder has no
            non-default or module sections for
            `all`/`everything` to add. A name cinder does not
            emit — a Redis section it has no counterpart for
-           (`clients`, `memory`, `persistence`, `stats`, `cpu`,
+           (`memory`, `persistence`, `stats`, `cpu`,
            `cluster`, `sentinel`, `modules`; the counters Redis
            files under Stats and Persistence live under
            Server/Keyspace
@@ -9753,8 +9754,14 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            Redis ignores a section it does not know, so
            `INFO bogus` answers an empty bulk string and
            `INFO server bogus` answers the Server section alone.
-           Commandstats is one `cmdstat_<command>` line per
-           command with recorded calls, in COMMAND-table order,
+           Clients is `connected_clients` / `blocked_clients`
+           counted live off the connection table (see
+           info_clients_counts): normal clients only, replica
+           connections and this node's link to its primary
+           excluded, as in Redis, and blocked is the subset
+           parked on a blocking command. Commandstats is one
+           `cmdstat_<command>` line per command with recorded
+           calls, in COMMAND-table order,
            in Redis's shape (`calls`, `usec`, `usec_per_call`,
            `rejected_calls`, `failed_calls`; a command only ever
            refused at the NOAUTH gate still gets a line, with
@@ -9773,6 +9780,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            INFO on. Read-only: nothing is logged or replicated,
            and it is safe to run on a replica. */
         int want_server = argc == 1;
+        int want_clients = argc == 1;
         int want_keyspace = argc == 1;
         int want_replication = argc == 1;
         int want_commandstats = argc == 1;
@@ -9781,6 +9789,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
         for (int i = 1; i < argc; i++) {
             if (strcasecmp(argv[i], "server") == 0)
                 want_server = 1;
+            else if (strcasecmp(argv[i], "clients") == 0)
+                want_clients = 1;
             else if (strcasecmp(argv[i], "keyspace") == 0)
                 want_keyspace = 1;
             else if (strcasecmp(argv[i], "replication") == 0)
@@ -9794,9 +9804,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             else if (strcasecmp(argv[i], "default") == 0 ||
                      strcasecmp(argv[i], "all") == 0 ||
                      strcasecmp(argv[i], "everything") == 0)
-                want_server = want_keyspace = want_replication =
-                    want_commandstats = want_latencystats =
-                        want_errorstats = 1;
+                want_server = want_clients = want_keyspace =
+                    want_replication = want_commandstats =
+                        want_latencystats = want_errorstats = 1;
             /* Unknown section: ignored, as in Redis. */
         }
         Dbuf info = {0};
@@ -9825,6 +9835,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 dbuf_putf(&info, "last_bgsave_time_ms:%lld\r\n", last_ms);
                 dbuf_putf(&info, "rdb_last_save_time:%lld\r\n", last_save_sec);
             }
+        }
+        if (want_clients) {
+            size_t connected = 0, blocked = 0;
+            info_clients_counts(&connected, &blocked);
+            dbuf_putf(&info, "# Clients\r\n");
+            dbuf_putf(&info, "connected_clients:%zu\r\n", connected);
+            dbuf_putf(&info, "blocked_clients:%zu\r\n", blocked);
         }
         if (want_keyspace) {
             dbuf_putf(&info, "# Keyspace\r\n");
@@ -11173,6 +11190,34 @@ static size_t repl_connected_replicas(void) {
     for (size_t i = 0; i < g_nclients; i++)
         if (g_clients[i].is_replica) n++;
     return n;
+}
+
+/* INFO clients, counted live off the connection table, as in
+   Redis: connected_clients is the normal clients only -- replica
+   connections (is_replica, counted under Replication as
+   connected_replicas) and this node's outbound link to its
+   primary (is_repl_link) are not clients, and a connection
+   already marked dead awaiting the sweep no longer counts.
+   blocked_clients is the subset parked on a blocking command
+   (the same three parks CLIENT INFO's B flag reports: XREAD /
+   XREADGROUP BLOCK and the blocking pops); a command held by
+   CLIENT PAUSE is not blocked in Redis's sense and does not
+   count. State, not statistics: CONFIG RESETSTAT leaves both
+   alone. Fields Redis reports that cinder does not track
+   (maxclients -- cinder sets no client limit -- the recent
+   buffer peaks, ...) are omitted rather than invented. */
+static void info_clients_counts(size_t *connected, size_t *blocked) {
+    size_t conn = 0, blk = 0;
+    for (size_t i = 0; i < g_nclients; i++) {
+        Client *cl = &g_clients[i];
+        if (cl->dead || cl->is_replica || cl->is_repl_link)
+            continue;
+        conn++;
+        if (cl->xread_block || cl->xreadgroup_block || cl->mpop_block)
+            blk++;
+    }
+    *connected = conn;
+    *blocked = blk;
 }
 
 /* Mark the outbound replication link dead; the sweep at the end of
