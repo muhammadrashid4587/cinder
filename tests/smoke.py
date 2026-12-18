@@ -1170,6 +1170,52 @@ def main():
                net["total_net_output_bytes"]),
               ("1", "42", str(5 + info_wire + len("+PONG\r\n"))))
         c2.close()
+        # INFO [section ...] filtering: the three sections cinder
+        # emits, selected case-insensitively, duplicates collapsed
+        # and output in canonical order; default/all/everything
+        # answer all three (no non-default or module sections to
+        # add); an unknown section — including a Redis section
+        # cinder does not emit, like stats — is ignored, as in
+        # Redis, so it alone answers an empty bulk string.
+        def info_sections(raw):
+            return [line[2:] for line in raw.split("\r\n")
+                    if line.startswith("# ")]
+        all_sections = ["Server", "Keyspace", "Replication"]
+        check("INFO default sections",
+              info_sections(c.cmd("INFO")), all_sections)
+        server_info = c.cmd("INFO", "server")
+        check("INFO server section only",
+              (info_sections(server_info),
+               "cinder_version:" in server_info,
+               "keys:" in server_info, "role:" in server_info),
+              (["Server"], True, False, False))
+        keyspace_info = c.cmd("INFO", "keyspace")
+        check("INFO keyspace section only",
+              (info_sections(keyspace_info),
+               "keyspace_hits:" in keyspace_info,
+               "cinder_version:" in keyspace_info,
+               "role:" in keyspace_info),
+              (["Keyspace"], True, False, False))
+        repl_info = c.cmd("INFO", "replication")
+        check("INFO replication section only",
+              (info_sections(repl_info), "role:" in repl_info,
+               "cinder_version:" in repl_info,
+               "keys:" in repl_info),
+              (["Replication"], True, False, False))
+        check("INFO multiple sections canonical order, deduped",
+              info_sections(c.cmd("INFO", "replication", "SERVER",
+                                  "replication")),
+              ["Server", "Replication"])
+        for alias in ("default", "all", "everything", "ALL"):
+            check(f"INFO {alias} sections",
+                  info_sections(c.cmd("INFO", alias)), all_sections)
+        check("INFO unknown section is empty",
+              c.cmd("INFO", "bogus"), "")
+        check("INFO unemitted Redis section is empty",
+              c.cmd("INFO", "stats"), "")
+        check("INFO unknown beside known is ignored",
+              info_sections(c.cmd("INFO", "bogus", "keyspace")),
+              ["Keyspace"])
         # The RESETSTATs above cleared the latency histograms;
         # restore the ping sample the LATENCY checks below assume.
         check("PING after keyspace stats", c.cmd("PING"), "PONG")
@@ -9326,7 +9372,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.145.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.146.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

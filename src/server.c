@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.145.0"
+#define CINDER_VERSION "0.146.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -9411,75 +9411,116 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
         return 0;
     }
     if (strcasecmp(cmd, "INFO") == 0) {
+        /* INFO [section ...] — section filtering, as in Redis
+           (multiple sections since Redis 7.0). cinder emits three
+           sections — Server, Keyspace, Replication — and those
+           names (case-insensitive, duplicates collapsed, output
+           in that canonical order whatever order they were asked
+           in) select them. No argument, `default`, `all`, and
+           `everything` all answer the three: cinder has no
+           non-default or module sections for `all`/`everything`
+           to add. A name cinder does not emit — a Redis section
+           it has no counterpart for (`clients`, `memory`,
+           `persistence`, `stats`, `cpu`, `commandstats`,
+           `latencystats`, `cluster`, `sentinel`, `modules`,
+           `errorstats`; the counters Redis files under Stats and
+           Persistence live under Server/Keyspace here), or any
+           other unknown word — is ignored, as Redis ignores a
+           section it does not know, so `INFO bogus` answers an
+           empty bulk string and `INFO server bogus` answers the
+           Server section alone. Read-only: nothing is logged or
+           replicated, and it is safe to run on a replica. */
+        int want_server = argc == 1;
+        int want_keyspace = argc == 1;
+        int want_replication = argc == 1;
+        for (int i = 1; i < argc; i++) {
+            if (strcasecmp(argv[i], "server") == 0)
+                want_server = 1;
+            else if (strcasecmp(argv[i], "keyspace") == 0)
+                want_keyspace = 1;
+            else if (strcasecmp(argv[i], "replication") == 0)
+                want_replication = 1;
+            else if (strcasecmp(argv[i], "default") == 0 ||
+                     strcasecmp(argv[i], "all") == 0 ||
+                     strcasecmp(argv[i], "everything") == 0)
+                want_server = want_keyspace = want_replication = 1;
+            /* Unknown section: ignored, as in Redis. */
+        }
         Dbuf info = {0};
-        dbuf_putf(&info, "# Server\r\n");
-        dbuf_putf(&info, "cinder_version:%s\r\n", CINDER_VERSION);
-        dbuf_putf(&info, "uptime_in_seconds:%lld\r\n", (now_ms() - g_start_ms) / 1000);
-        dbuf_putf(&info, "total_commands_processed:%lld\r\n", g_commands_processed);
-        dbuf_putf(&info, "total_connections_received:%lld\r\n",
-                  g_connections_received);
-        dbuf_putf(&info, "total_net_input_bytes:%lld\r\n",
-                  g_net_input_bytes);
-        dbuf_putf(&info, "total_net_output_bytes:%lld\r\n",
-                  g_net_output_bytes);
-        dbuf_putf(&info, "threads:%d\r\n", g_nthreads);
-        dbuf_putf(&info, "requirepass_enabled:%d\r\n",
-                  g_requirepass != NULL);
-        dbuf_putf(&info, "threadpool_jobs_completed:%lld\r\n", tp_jobs_completed(g_pool));
-        {
-            int in_progress = 0, last_status = 0;
-            long long last_ms = 0, last_save_sec = 0;
-            bgsave_info(&in_progress, &last_status, &last_ms, &last_save_sec);
-            dbuf_putf(&info, "bgsave_in_progress:%d\r\n", in_progress);
-            dbuf_putf(&info, "last_bgsave_status:%s\r\n",
-                      last_status == 0 ? "none" : last_status == 1 ? "ok" : "error");
-            dbuf_putf(&info, "last_bgsave_time_ms:%lld\r\n", last_ms);
-            dbuf_putf(&info, "rdb_last_save_time:%lld\r\n", last_save_sec);
+        if (want_server) {
+            dbuf_putf(&info, "# Server\r\n");
+            dbuf_putf(&info, "cinder_version:%s\r\n", CINDER_VERSION);
+            dbuf_putf(&info, "uptime_in_seconds:%lld\r\n", (now_ms() - g_start_ms) / 1000);
+            dbuf_putf(&info, "total_commands_processed:%lld\r\n", g_commands_processed);
+            dbuf_putf(&info, "total_connections_received:%lld\r\n",
+                          g_connections_received);
+            dbuf_putf(&info, "total_net_input_bytes:%lld\r\n",
+                          g_net_input_bytes);
+            dbuf_putf(&info, "total_net_output_bytes:%lld\r\n",
+                          g_net_output_bytes);
+            dbuf_putf(&info, "threads:%d\r\n", g_nthreads);
+            dbuf_putf(&info, "requirepass_enabled:%d\r\n",
+                          g_requirepass != NULL);
+            dbuf_putf(&info, "threadpool_jobs_completed:%lld\r\n", tp_jobs_completed(g_pool));
+            {
+                int in_progress = 0, last_status = 0;
+                long long last_ms = 0, last_save_sec = 0;
+                bgsave_info(&in_progress, &last_status, &last_ms, &last_save_sec);
+                dbuf_putf(&info, "bgsave_in_progress:%d\r\n", in_progress);
+                dbuf_putf(&info, "last_bgsave_status:%s\r\n",
+                          last_status == 0 ? "none" : last_status == 1 ? "ok" : "error");
+                dbuf_putf(&info, "last_bgsave_time_ms:%lld\r\n", last_ms);
+                dbuf_putf(&info, "rdb_last_save_time:%lld\r\n", last_save_sec);
+            }
         }
-        dbuf_putf(&info, "# Keyspace\r\n");
-        dbuf_putf(&info, "keys:%zu\r\n", store_size(g_store));
-        dbuf_putf(&info, "keyspace_hits:%lld\r\n",
-                  g_store->stat_keyspace_hits);
-        dbuf_putf(&info, "keyspace_misses:%lld\r\n",
-                  g_store->stat_keyspace_misses);
-        dbuf_putf(&info, "expired_keys:%lld\r\n",
-                  g_store->stat_expired_keys);
-        dbuf_putf(&info, "evicted_keys:%lld\r\n",
-                  g_store->stat_evicted_keys);
-        dbuf_putf(&info, "max_entries:%zu\r\n", g_max_entries);
-        dbuf_putf(&info, "aof_fsync_policy:%s\r\n", aof_policy_name());
-        {
-            AofFlushInfo fi;
-            aof_flush_info(&fi);
-            dbuf_putf(&info, "aof_flush_thread:%d\r\n", fi.thread_running);
-            dbuf_putf(&info, "aof_flush_in_progress:%d\r\n", fi.flush_in_progress);
-            dbuf_putf(&info, "aof_flushes_completed:%lld\r\n", fi.flushes_completed);
-            dbuf_putf(&info, "aof_dirty:%d\r\n", fi.dirty);
-            dbuf_putf(&info, "aof_last_fsync_seconds_ago:%lld\r\n", fi.seconds_since_fsync);
-            dbuf_putf(&info, "aof_pending_appends:%lld\r\n", fi.pending_appends);
-            dbuf_putf(&info, "aof_deferred_replies:%zu\r\n", g_deferred_count);
+        if (want_keyspace) {
+            dbuf_putf(&info, "# Keyspace\r\n");
+            dbuf_putf(&info, "keys:%zu\r\n", store_size(g_store));
+            dbuf_putf(&info, "keyspace_hits:%lld\r\n",
+                          g_store->stat_keyspace_hits);
+            dbuf_putf(&info, "keyspace_misses:%lld\r\n",
+                          g_store->stat_keyspace_misses);
+            dbuf_putf(&info, "expired_keys:%lld\r\n",
+                          g_store->stat_expired_keys);
+            dbuf_putf(&info, "evicted_keys:%lld\r\n",
+                          g_store->stat_evicted_keys);
+            dbuf_putf(&info, "max_entries:%zu\r\n", g_max_entries);
+            dbuf_putf(&info, "aof_fsync_policy:%s\r\n", aof_policy_name());
+            {
+                AofFlushInfo fi;
+                aof_flush_info(&fi);
+                dbuf_putf(&info, "aof_flush_thread:%d\r\n", fi.thread_running);
+                dbuf_putf(&info, "aof_flush_in_progress:%d\r\n", fi.flush_in_progress);
+                dbuf_putf(&info, "aof_flushes_completed:%lld\r\n", fi.flushes_completed);
+                dbuf_putf(&info, "aof_dirty:%d\r\n", fi.dirty);
+                dbuf_putf(&info, "aof_last_fsync_seconds_ago:%lld\r\n", fi.seconds_since_fsync);
+                dbuf_putf(&info, "aof_pending_appends:%lld\r\n", fi.pending_appends);
+                dbuf_putf(&info, "aof_deferred_replies:%zu\r\n", g_deferred_count);
+            }
         }
-        dbuf_putf(&info, "# Replication\r\n");
-        dbuf_putf(&info, "role:%s\r\n", repl_is_replica() ? "replica" : "master");
-        if (repl_is_replica()) {
-            dbuf_putf(&info, "master_host:%s\r\n", g_master_host);
-            dbuf_putf(&info, "master_port:%lld\r\n", g_master_port);
-            dbuf_putf(&info, "master_link_status:up\r\n");
-            dbuf_putf(&info, "master_replid:%s\r\n",
-                      g_primary_replid[0] ? g_primary_replid : "?");
-            dbuf_putf(&info, "master_repl_offset:%lld\r\n", g_slave_repl_offset);
-            dbuf_putf(&info, "slave_repl_offset:%lld\r\n", g_slave_repl_offset);
-        } else {
-            dbuf_putf(&info, "master_replid:%s\r\n", g_replid);
-            dbuf_putf(&info, "master_repl_offset:%lld\r\n", g_master_repl_offset);
+        if (want_replication) {
+            dbuf_putf(&info, "# Replication\r\n");
+            dbuf_putf(&info, "role:%s\r\n", repl_is_replica() ? "replica" : "master");
+            if (repl_is_replica()) {
+                dbuf_putf(&info, "master_host:%s\r\n", g_master_host);
+                dbuf_putf(&info, "master_port:%lld\r\n", g_master_port);
+                dbuf_putf(&info, "master_link_status:up\r\n");
+                dbuf_putf(&info, "master_replid:%s\r\n",
+                          g_primary_replid[0] ? g_primary_replid : "?");
+                dbuf_putf(&info, "master_repl_offset:%lld\r\n", g_slave_repl_offset);
+                dbuf_putf(&info, "slave_repl_offset:%lld\r\n", g_slave_repl_offset);
+            } else {
+                dbuf_putf(&info, "master_replid:%s\r\n", g_replid);
+                dbuf_putf(&info, "master_repl_offset:%lld\r\n", g_master_repl_offset);
+            }
+            dbuf_putf(&info, "connected_replicas:%zu\r\n", repl_connected_replicas());
+            dbuf_putf(&info, "repl_backlog_active:%d\r\n", g_backlog_cap > 0 ? 1 : 0);
+            dbuf_putf(&info, "repl_backlog_size:%zu\r\n", g_backlog_cap);
+            dbuf_putf(&info, "repl_backlog_first_byte_offset:%lld\r\n", g_backlog_start);
+            dbuf_putf(&info, "repl_backlog_histlen:%zu\r\n", g_backlog_len);
+            dbuf_putf(&info, "repl_backlog_restored:%d\r\n", g_backlog_restored);
+            repl_info_replicas(&info);
         }
-        dbuf_putf(&info, "connected_replicas:%zu\r\n", repl_connected_replicas());
-        dbuf_putf(&info, "repl_backlog_active:%d\r\n", g_backlog_cap > 0 ? 1 : 0);
-        dbuf_putf(&info, "repl_backlog_size:%zu\r\n", g_backlog_cap);
-        dbuf_putf(&info, "repl_backlog_first_byte_offset:%lld\r\n", g_backlog_start);
-        dbuf_putf(&info, "repl_backlog_histlen:%zu\r\n", g_backlog_len);
-        dbuf_putf(&info, "repl_backlog_restored:%d\r\n", g_backlog_restored);
-        repl_info_replicas(&info);
         dbuf_bulk(reply, info.data ? info.data : "", info.len);
         free(info.data);
         return 0;
@@ -13011,7 +13052,7 @@ int main(int argc, char **argv) {
                     for (;;) {
                         int cfd = accept(listener, NULL, NULL);
                         if (cfd < 0) break;
-                        g_connections_received++;
+                            g_connections_received++;
                         set_nonblocking(cfd);
                         set_tcp_nodelay(cfd);
                         client_add(cfd);
@@ -13654,7 +13695,7 @@ int main(int argc, char **argv) {
                 if (!c->dead && c->out.len > 0) {
                     ssize_t w = write(c->fd, c->out.data, c->out.len);
                     if (w > 0) {
-                        g_net_output_bytes += w;
+                            g_net_output_bytes += w;
                         memmove(c->out.data, c->out.data + w,
                                 c->out.len - (size_t)w);
                         c->out.len -= (size_t)w;
