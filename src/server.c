@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.149.0"
+#define CINDER_VERSION "0.150.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -1949,10 +1949,17 @@ static const char *const g_command_names[] = {"PING", "ECHO", "QUIT", "SHUTDOWN"
  * back from the reply at the same point errorstats counts it
  * (below), so a queued command's failure lands at EXEC and an
  * unknown name -- no line at all -- fails nowhere here, though
- * errorstats still counts its ERR. Redis's rejected_calls (calls
- * refused before execution) has no counterpart in cinder yet and
- * is omitted from the reply rather than reported as an invented
- * zero. CONFIG RESETSTAT zeroes both halves.
+ * errorstats still counts its ERR. Each line also carries
+ * Redis's rejected_calls: calls refused before execution, which
+ * in cinder is the NOAUTH gate (the event loop's gate, and a bare
+ * HELLO answering NOAUTH itself), recorded at the gate per known
+ * command name -- so a command only ever refused still gets a
+ * line, with calls=0 and usec_per_call=0.00, while an unknown
+ * name refused at the gate gets none, as it has no entry. A
+ * rejection is not a dispatched call: it adds no calls/usec, no
+ * histogram bucket, and no errorstats count (errorstats keeps
+ * its dispatch boundary). CONFIG RESETSTAT zeroes every field
+ * (the table memset covers them all).
  *
  * INFO errorstats is the companion, as in Redis: one
  * errorstat_<code>:count=<n> line per error code seen, where the
@@ -2043,6 +2050,9 @@ typedef struct {
     long long failed_calls; /* INFO commandstats: of those calls,
                                the ones whose reply was a
                                top-level error */
+    long long rejected_calls; /* INFO commandstats: calls refused
+                                 before execution (the NOAUTH
+                                 gate); not part of calls */
     long long hist_calls; /* LATENCY HISTOGRAM: calls recorded
                              while latency-tracking was on; the
                              buckets below sum to this */
@@ -2118,6 +2128,15 @@ static void latency_histogram_record(const char *cmd,
         bucket++;
     h->hist_calls++;
     h->buckets[bucket]++;
+}
+
+/* Record one call refused before execution (the NOAUTH gate):
+   rejected_calls only -- no calls/usec, no histogram bucket.
+   Unknown names have no entry and record nothing. */
+static void commandstats_record_rejected(const char *cmd) {
+    long i = latency_histogram_index(cmd);
+    if (i < 0) return; /* unknown command: no entry */
+    g_latency_histograms[i].rejected_calls++;
 }
 
 /* INFO errorstats: counts by wire error code (see above). The
@@ -9555,9 +9574,10 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            Commandstats is one `cmdstat_<command>` line per
            command with recorded calls, in COMMAND-table order,
            in Redis's shape (`calls`, `usec`, `usec_per_call`,
-           `failed_calls`; rejected calls have no counterpart
-           here yet and are omitted, not zeroed — see the
-           LATENCY section above dispatch_inner). Errorstats is one
+           `rejected_calls`, `failed_calls`; a command only ever
+           refused at the NOAUTH gate still gets a line, with
+           calls=0 -- see the LATENCY section above
+           dispatch_inner). Errorstats is one
            `errorstat_<code>:count=<n>` line per wire error code
            seen since the last CONFIG RESETSTAT, in code order,
            counted at the same dispatch point (same section of
@@ -9670,7 +9690,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                          sizeof(g_command_names[0]);
                  i++) {
                 const LatencyHistogram *h = &g_latency_histograms[i];
-                if (h->calls == 0) continue;
+                if (h->calls == 0 && h->rejected_calls == 0)
+                    continue;
                 char lower[64];
                 size_t li = 0;
                 for (const char *p = g_command_names[i];
@@ -9679,10 +9700,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 lower[li] = '\0';
                 dbuf_putf(&info,
                           "cmdstat_%s:calls=%lld,usec=%lld,"
-                          "usec_per_call=%.2f,failed_calls=%lld\r\n",
+                          "usec_per_call=%.2f,rejected_calls=%lld,"
+                          "failed_calls=%lld\r\n",
                           lower, h->calls, h->usec,
-                          (double)h->usec / (double)h->calls,
-                          h->failed_calls);
+                          h->calls
+                              ? (double)h->usec / (double)h->calls
+                              : 0.0,
+                          h->rejected_calls, h->failed_calls);
             }
         }
         if (want_errorstats) {
@@ -11743,6 +11767,9 @@ static void handle_hello(Client *c, char **argv, int argc, Dbuf *reply) {
     }
     if (user) c->authenticated = 1;
     if (!c->authenticated) {
+        /* Refused before execution, like the event loop's gate:
+           HELLO's rejected_calls counts it. */
+        commandstats_record_rejected("HELLO");
         dbuf_putf(reply, "-NOAUTH Authentication required.\r\n");
         return;
     }
@@ -13553,6 +13580,10 @@ int main(int argc, char **argv) {
                            The replication link above bypasses this:
                            a primary's stream is trusted, and the AOF
                            replay never reaches here. */
+                        /* Refused before execution: this
+                           command's rejected_calls counts it
+                           (unknown names record nothing). */
+                        commandstats_record_rejected(cargv[0]);
                         Dbuf reply = {0};
                         dbuf_putf(&reply, "-NOAUTH Authentication "
                                           "required.\r\n");

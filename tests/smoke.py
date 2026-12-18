@@ -1250,8 +1250,9 @@ def main():
                   abs(float(v["usec_per_call"]) -
                       int(v["usec"]) / int(v["calls"])) < 0.01
                   for v in cs.values()), True)
-        check("INFO commandstats omits rejected_calls",
-              "rejected_calls" in cs_raw, False)
+        check("INFO commandstats rejected_calls zero on success",
+              {k: v["rejected_calls"] for k, v in cs.items()},
+              {"ping": "0", "set": "0", "config": "0"})
         check("INFO commandstats failed_calls zero on success",
               {k: v["failed_calls"] for k, v in cs.items()},
               {"ping": "0", "set": "0", "config": "0"})
@@ -9520,7 +9521,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.149.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.150.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -10087,6 +10088,8 @@ def main():
         check("auth MULTI gated", a.cmd("MULTI"), noauth)
         check("auth COMMAND gated", a.cmd("COMMAND"), noauth)
         check("auth INFO gated", a.cmd("INFO"), noauth)
+        check("auth unknown command gated",
+              a.cmd("NOSUCHCMD"), noauth)
         check("auth CLIENT gated", a.cmd("CLIENT", "ID"), noauth)
         check("auth CLIENT KILL gated",
               a.cmd("CLIENT", "KILL", "TYPE", "normal"), noauth)
@@ -10120,6 +10123,40 @@ def main():
         check("auth PING after AUTH", a.cmd("PING"), "PONG")
         check("auth SET after AUTH", a.cmd("SET", "akey", "av"), "OK")
         check("auth GET after AUTH", a.cmd("GET", "akey"), "av")
+        # rejected_calls: every NOAUTH refusal above counted per
+        # command at the gate (bare HELLO included), a command
+        # only ever refused still gets a line with calls=0, the
+        # unknown name and AUTH itself get none, and a rejection
+        # is not a dispatched call (ping calls=1 is the one after
+        # AUTH, rejected=2 the two gated ones).
+        rc = cmdstats(a.cmd("INFO", "commandstats"))
+        check("INFO commandstats rejected_calls exact",
+              {k: (v["calls"], v["rejected_calls"],
+                   v["failed_calls"]) for k, v in rc.items()},
+              {"ping": ("1", "2", "0"), "get": ("1", "1", "0"),
+               "set": ("1", "1", "0"), "multi": ("0", "1", "0"),
+               "command": ("0", "1", "0"), "info": ("0", "1", "0"),
+               "client": ("0", "4", "0"), "psync": ("0", "1", "0"),
+               "hello": ("0", "1", "0")})
+        check("INFO commandstats rejected-only usec_per_call",
+              rc["multi"]["usec_per_call"], "0.00")
+        # RESETSTAT zeroes rejected_calls with the rest; a fresh
+        # gated PING then restarts its line as rejected-only.
+        check("CONFIG RESETSTAT zeroes rejected_calls",
+              a.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("INFO commandstats after rejected reset",
+              {k: (v["calls"], v["rejected_calls"]) for k, v in
+               cmdstats(a.cmd("INFO", "commandstats")).items()},
+              {"config": ("1", "0")})
+        ar = Client(7785)
+        check("auth PING gated after RESETSTAT",
+              ar.cmd("PING"), noauth)
+        ar.close()
+        check("INFO commandstats rejected restarts",
+              {k: (v["calls"], v["rejected_calls"]) for k, v in
+               cmdstats(a.cmd("INFO", "commandstats")).items()},
+              {"config": ("1", "0"), "info": ("1", "0"),
+               "ping": ("0", "1")})
         check("auth INFO requirepass_enabled",
               "requirepass_enabled:1" in a.cmd("INFO"), True)
         cmds = a.cmd("COMMAND")
