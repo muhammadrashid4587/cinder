@@ -1221,7 +1221,8 @@ def main():
               info_sections(c.cmd("INFO", "bogus", "keyspace")),
               ["Keyspace"])
         # INFO clients: connected_clients / blocked_clients /
-        # tracking_clients counted live off the connection table
+        # tracking_clients / watching_clients counted live off
+        # the connection table
         # (normal clients only; the
         # replica/link exclusions have no counterpart on this
         # standalone server). Poll first until the closed second
@@ -1241,15 +1242,16 @@ def main():
                 got = clients_fields(c.cmd("INFO", "clients"))
                 if (got.get("connected_clients"),
                         got.get("blocked_clients"),
-                        got.get("tracking_clients")) == want:
+                        got.get("tracking_clients"),
+                        got.get("watching_clients")) == want:
                     return got
                 time.sleep(0.01)
             return got
 
         check("INFO clients settles to this connection",
-              wait_clients(("1", "0", "0")),
+              wait_clients(("1", "0", "0", "0")),
               {"connected_clients": "1", "blocked_clients": "0",
-               "tracking_clients": "0"})
+               "tracking_clients": "0", "watching_clients": "0"})
         clients_raw = c.cmd("INFO", "CLIENTS")
         check("INFO clients section only",
               info_sections(clients_raw), ["Clients"])
@@ -1263,7 +1265,7 @@ def main():
         check("INFO clients counts extra connection",
               clients_fields(c.cmd("INFO", "clients")),
               {"connected_clients": "2", "blocked_clients": "0",
-               "tracking_clients": "0"})
+               "tracking_clients": "0", "watching_clients": "0"})
         blocked_result = {}
         blocker = Client(PORT)
 
@@ -1274,24 +1276,24 @@ def main():
         blocker_thread = threading.Thread(target=run_blocker)
         blocker_thread.start()
         check("INFO clients counts blocked connection",
-              wait_clients(("3", "1", "0")),
+              wait_clients(("3", "1", "0", "0")),
               {"connected_clients": "3", "blocked_clients": "1",
-               "tracking_clients": "0"})
+               "tracking_clients": "0", "watching_clients": "0"})
         check("RPUSH wakes INFO clients blocker",
               c.cmd("RPUSH", "info-clients:empty", "v"), 1)
         blocker_thread.join(timeout=5)
         check("INFO clients blocker reply",
               blocked_result.get("r"), ["info-clients:empty", "v"])
         check("INFO clients unblocked after wake",
-              wait_clients(("3", "0", "0")),
+              wait_clients(("3", "0", "0", "0")),
               {"connected_clients": "3", "blocked_clients": "0",
-               "tracking_clients": "0"})
+               "tracking_clients": "0", "watching_clients": "0"})
         blocker.close()
         extra.close()
         check("INFO clients back to this connection",
-              wait_clients(("1", "0", "0")),
+              wait_clients(("1", "0", "0", "0")),
               {"connected_clients": "1", "blocked_clients": "0",
-               "tracking_clients": "0"})
+               "tracking_clients": "0", "watching_clients": "0"})
         # tracking_clients: the subset with CLIENT TRACKING on, any
         # mode. Re-issuing TRACKING ON replaces the options and
         # must not double-count the connection; OFF and closing
@@ -1302,7 +1304,7 @@ def main():
         check("INFO clients counts tracking connection",
               clients_fields(c.cmd("INFO", "clients")),
               {"connected_clients": "2", "blocked_clients": "0",
-               "tracking_clients": "1"})
+               "tracking_clients": "1", "watching_clients": "0"})
         check("TRACKING ON BCAST re-issue for INFO clients",
               tracker.cmd("CLIENT", "TRACKING", "ON", "BCAST",
                           "PREFIX", "info-clients:"), "OK")
@@ -1313,9 +1315,9 @@ def main():
         check("TRACKING ON OPTIN second connection",
               tracker2.cmd("CLIENT", "TRACKING", "ON", "OPTIN"), "OK")
         check("INFO clients counts both tracking connections",
-              wait_clients(("3", "0", "2")),
+              wait_clients(("3", "0", "2", "0")),
               {"connected_clients": "3", "blocked_clients": "0",
-               "tracking_clients": "2"})
+               "tracking_clients": "2", "watching_clients": "0"})
         check("CONFIG RESETSTAT leaves tracking_clients",
               c.cmd("CONFIG", "RESETSTAT"), "OK")
         check("INFO clients tracking survives RESETSTAT",
@@ -1329,9 +1331,76 @@ def main():
         tracker.close()
         tracker2.close()
         check("INFO clients tracking gone after close",
-              wait_clients(("1", "0", "0")),
+              wait_clients(("1", "0", "0", "0")),
               {"connected_clients": "1", "blocked_clients": "0",
-               "tracking_clients": "0"})
+               "tracking_clients": "0", "watching_clients": "0"})
+        # watching_clients: the subset with a live WATCH (a
+        # non-empty watch set, however many keys it holds).
+        # Re-watching counts the connection once; UNWATCH, EXEC
+        # and DISCARD clear it, RESETSTAT leaves it, and closing
+        # a watching connection drops it.
+        watcher = Client(PORT)
+        watcher2 = Client(PORT)
+        check("WATCH for INFO clients",
+              watcher.cmd("WATCH", "info-clients:w1"), "OK")
+        check("INFO clients counts watching connection",
+              clients_fields(c.cmd("INFO", "clients")),
+              {"connected_clients": "3", "blocked_clients": "0",
+               "tracking_clients": "0", "watching_clients": "1"})
+        check("re-WATCH same and another key for INFO clients",
+              watcher.cmd("WATCH", "info-clients:w1",
+                          "info-clients:w2"), "OK")
+        check("INFO clients re-watch counts once",
+              clients_fields(c.cmd("INFO", "clients"))
+              .get("watching_clients"), "1")
+        check("WATCH second connection for INFO clients",
+              watcher2.cmd("WATCH", "info-clients:w1"), "OK")
+        check("INFO clients counts both watching connections",
+              wait_clients(("3", "0", "0", "2")),
+              {"connected_clients": "3", "blocked_clients": "0",
+               "tracking_clients": "0", "watching_clients": "2"})
+        check("CONFIG RESETSTAT leaves watching_clients",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("INFO clients watching survives RESETSTAT",
+              clients_fields(c.cmd("INFO", "clients"))
+              .get("watching_clients"), "2")
+        check("UNWATCH for INFO clients",
+              watcher.cmd("UNWATCH"), "OK")
+        check("INFO clients watching drops after UNWATCH",
+              clients_fields(c.cmd("INFO", "clients"))
+              .get("watching_clients"), "1")
+        check("MULTI on watching connection",
+              watcher2.cmd("MULTI"), "OK")
+        check("INFO clients watching stands inside MULTI",
+              clients_fields(c.cmd("INFO", "clients"))
+              .get("watching_clients"), "1")
+        check("PING queued on watching connection",
+              watcher2.cmd("PING"), "QUEUED")
+        check("EXEC on watching connection",
+              watcher2.cmd("EXEC"), ["PONG"])
+        check("INFO clients watching cleared by EXEC",
+              clients_fields(c.cmd("INFO", "clients"))
+              .get("watching_clients"), "0")
+        check("WATCH again for INFO clients DISCARD",
+              watcher.cmd("WATCH", "info-clients:w1"), "OK")
+        check("WATCH again second connection for DISCARD",
+              watcher2.cmd("WATCH", "info-clients:w2"), "OK")
+        check("INFO clients both watching again",
+              clients_fields(c.cmd("INFO", "clients"))
+              .get("watching_clients"), "2")
+        check("MULTI before DISCARD for INFO clients",
+              watcher.cmd("MULTI"), "OK")
+        check("DISCARD for INFO clients",
+              watcher.cmd("DISCARD"), "OK")
+        check("INFO clients watching cleared by DISCARD",
+              clients_fields(c.cmd("INFO", "clients"))
+              .get("watching_clients"), "1")
+        watcher.close()
+        watcher2.close()
+        check("INFO clients watching gone after close",
+              wait_clients(("1", "0", "0", "0")),
+              {"connected_clients": "1", "blocked_clients": "0",
+               "tracking_clients": "0", "watching_clients": "0"})
         # INFO commandstats: one cmdstat_<command> line per command
         # with recorded calls, Redis's shape. Calls/usec are
         # recorded for every dispatched command whether or not
@@ -9779,7 +9848,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.154.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.155.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
