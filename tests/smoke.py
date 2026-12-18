@@ -1221,7 +1221,8 @@ def main():
               info_sections(c.cmd("INFO", "bogus", "keyspace")),
               ["Keyspace"])
         # INFO clients: connected_clients /
-        # client_recent_max_input_buffer / blocked_clients /
+        # client_recent_max_input_buffer /
+        # client_recent_max_output_buffer / blocked_clients /
         # tracking_clients / watching_clients /
         # total_watching_keys / total_blocking_keys /
         # total_blocking_keys_on_nokey /
@@ -1246,6 +1247,7 @@ def main():
                 got = clients_fields(c.cmd("INFO", "clients"))
                 if (got.get("connected_clients"),
                         got.get("client_recent_max_input_buffer"),
+                        got.get("client_recent_max_output_buffer"),
                         got.get("blocked_clients"),
                         got.get("tracking_clients"),
                         got.get("watching_clients"),
@@ -1258,9 +1260,10 @@ def main():
             return got
 
         check("INFO clients settles to this connection",
-              wait_clients(("1", "0", "0", "0", "0", "0", "0", "0", "0")),
+              wait_clients(("1", "0", "0", "0", "0", "0", "0", "0", "0", "0")),
               {"connected_clients": "1",
                "client_recent_max_input_buffer": "0",
+               "client_recent_max_output_buffer": "0",
                "blocked_clients": "0",
                "tracking_clients": "0", "watching_clients": "0",
                "total_watching_keys": "0",
@@ -1280,6 +1283,7 @@ def main():
               clients_fields(c.cmd("INFO", "clients")),
               {"connected_clients": "2",
                "client_recent_max_input_buffer": "0",
+               "client_recent_max_output_buffer": "0",
                "blocked_clients": "0",
                "tracking_clients": "0", "watching_clients": "0",
                "total_watching_keys": "0",
@@ -1295,9 +1299,10 @@ def main():
         blocker_thread = threading.Thread(target=run_blocker)
         blocker_thread.start()
         check("INFO clients counts blocked connection",
-              wait_clients(("3", "0", "1", "0", "0", "0", "1", "1", "0")),
+              wait_clients(("3", "0", "0", "1", "0", "0", "0", "1", "1", "0")),
               {"connected_clients": "3",
                "client_recent_max_input_buffer": "0",
+               "client_recent_max_output_buffer": "0",
                "blocked_clients": "1",
                "tracking_clients": "0", "watching_clients": "0",
                "total_watching_keys": "0",
@@ -1309,9 +1314,10 @@ def main():
         check("INFO clients blocker reply",
               blocked_result.get("r"), ["info-clients:empty", "v"])
         check("INFO clients unblocked after wake",
-              wait_clients(("3", "0", "0", "0", "0", "0", "0", "0", "0")),
+              wait_clients(("3", "0", "0", "0", "0", "0", "0", "0", "0", "0")),
               {"connected_clients": "3",
                "client_recent_max_input_buffer": "0",
+               "client_recent_max_output_buffer": "0",
                "blocked_clients": "0",
                "tracking_clients": "0", "watching_clients": "0",
                "total_watching_keys": "0",
@@ -1320,9 +1326,10 @@ def main():
         blocker.close()
         extra.close()
         check("INFO clients back to this connection",
-              wait_clients(("1", "0", "0", "0", "0", "0", "0", "0", "0")),
+              wait_clients(("1", "0", "0", "0", "0", "0", "0", "0", "0", "0")),
               {"connected_clients": "1",
                "client_recent_max_input_buffer": "0",
+               "client_recent_max_output_buffer": "0",
                "blocked_clients": "0",
                "tracking_clients": "0", "watching_clients": "0",
                "total_watching_keys": "0",
@@ -1339,6 +1346,7 @@ def main():
               clients_fields(c.cmd("INFO", "clients")),
               {"connected_clients": "2",
                "client_recent_max_input_buffer": "0",
+               "client_recent_max_output_buffer": "0",
                "blocked_clients": "0",
                "tracking_clients": "1", "watching_clients": "0",
                "total_watching_keys": "0",
@@ -1354,9 +1362,10 @@ def main():
         check("TRACKING ON OPTIN second connection",
               tracker2.cmd("CLIENT", "TRACKING", "ON", "OPTIN"), "OK")
         check("INFO clients counts both tracking connections",
-              wait_clients(("3", "0", "0", "2", "0", "0", "0", "0", "0")),
+              wait_clients(("3", "0", "0", "0", "2", "0", "0", "0", "0", "0")),
               {"connected_clients": "3",
                "client_recent_max_input_buffer": "0",
+               "client_recent_max_output_buffer": "0",
                "blocked_clients": "0",
                "tracking_clients": "2", "watching_clients": "0",
                "total_watching_keys": "0",
@@ -1375,9 +1384,10 @@ def main():
         tracker.close()
         tracker2.close()
         check("INFO clients tracking gone after close",
-              wait_clients(("1", "0", "0", "0", "0", "0", "0", "0", "0")),
+              wait_clients(("1", "0", "0", "0", "0", "0", "0", "0", "0", "0")),
               {"connected_clients": "1",
                "client_recent_max_input_buffer": "0",
+               "client_recent_max_output_buffer": "0",
                "blocked_clients": "0",
                "tracking_clients": "0", "watching_clients": "0",
                "total_watching_keys": "0",
@@ -1396,6 +1406,7 @@ def main():
               clients_fields(c.cmd("INFO", "clients")),
               {"connected_clients": "3",
                "client_recent_max_input_buffer": "0",
+               "client_recent_max_output_buffer": "0",
                "blocked_clients": "0",
                "tracking_clients": "0", "watching_clients": "1",
                "total_watching_keys": "1",
@@ -1413,9 +1424,10 @@ def main():
         check("WATCH second connection for INFO clients",
               watcher2.cmd("WATCH", "info-clients:w1"), "OK")
         check("INFO clients counts both watching connections",
-              wait_clients(("3", "0", "0", "0", "2", "3", "0", "0", "0")),
+              wait_clients(("3", "0", "0", "0", "0", "2", "3", "0", "0", "0")),
               {"connected_clients": "3",
                "client_recent_max_input_buffer": "0",
+               "client_recent_max_output_buffer": "0",
                "blocked_clients": "0",
                "tracking_clients": "0", "watching_clients": "2",
                "total_watching_keys": "3",
@@ -1475,9 +1487,10 @@ def main():
         watcher.close()
         watcher2.close()
         check("INFO clients watching gone after close",
-              wait_clients(("1", "0", "0", "0", "0", "0", "0", "0", "0")),
+              wait_clients(("1", "0", "0", "0", "0", "0", "0", "0", "0", "0")),
               {"connected_clients": "1",
                "client_recent_max_input_buffer": "0",
+               "client_recent_max_output_buffer": "0",
                "blocked_clients": "0",
                "tracking_clients": "0", "watching_clients": "0",
                "total_watching_keys": "0",
@@ -1512,9 +1525,10 @@ def main():
         blocker_thread = threading.Thread(target=run_blocker)
         blocker_thread.start()
         check("INFO clients total_blocking_keys two-key BLPOP",
-              wait_clients(("3", "0", "1", "0", "0", "0", "2", "2", "0")),
+              wait_clients(("3", "0", "0", "1", "0", "0", "0", "2", "2", "0")),
               {"connected_clients": "3",
                "client_recent_max_input_buffer": "0",
+               "client_recent_max_output_buffer": "0",
                "blocked_clients": "1",
                "tracking_clients": "0", "watching_clients": "0",
                "total_watching_keys": "0",
@@ -1523,7 +1537,7 @@ def main():
         blocker2_thread = threading.Thread(target=run_blocker2)
         blocker2_thread.start()
         check("INFO clients total_blocking_keys same key twice",
-              wait_clients(("3", "0", "2", "0", "0", "0", "3", "3", "0"))
+              wait_clients(("3", "0", "0", "2", "0", "0", "0", "3", "3", "0"))
               .get("total_blocking_keys"), "3")
         check("CONFIG RESETSTAT leaves total_blocking_keys",
               c.cmd("CONFIG", "RESETSTAT"), "OK")
@@ -1539,7 +1553,7 @@ def main():
         check("INFO clients two-key blocker reply",
               blocking_results.get("b1"), ["info-clients:b1", "v"])
         check("INFO clients total_blocking_keys drops after wake",
-              wait_clients(("3", "0", "1", "0", "0", "0", "1", "1", "0"))
+              wait_clients(("3", "0", "0", "1", "0", "0", "0", "1", "1", "0"))
               .get("total_blocking_keys"), "1")
         check("RPUSH wakes second INFO clients blocker",
               c.cmd("RPUSH", "info-clients:b1", "w"), 1)
@@ -1549,7 +1563,7 @@ def main():
         blocker.close()
         blocker2.close()
         check("INFO clients total_blocking_keys gone after close",
-              wait_clients(("1", "0", "0", "0", "0", "0", "0", "0", "0"))
+              wait_clients(("1", "0", "0", "0", "0", "0", "0", "0", "0", "0"))
               .get("total_blocking_keys"), "0")
         check("XGROUP CREATE for INFO clients blocking",
               c.cmd("XGROUP", "CREATE", "info-clients:xg", "g",
@@ -1570,12 +1584,12 @@ def main():
         xblocker_thread = threading.Thread(target=run_xblocker)
         xblocker_thread.start()
         check("INFO clients total_blocking_keys XREAD two streams",
-              wait_clients(("3", "0", "1", "0", "0", "0", "2", "2", "0"))
+              wait_clients(("3", "0", "0", "1", "0", "0", "0", "2", "2", "0"))
               .get("total_blocking_keys"), "2")
         xgblocker_thread = threading.Thread(target=run_xgblocker)
         xgblocker_thread.start()
         check("INFO clients total_blocking_keys XREADGROUP adds one",
-              wait_clients(("3", "0", "2", "0", "0", "0", "3", "2", "0"))
+              wait_clients(("3", "0", "0", "2", "0", "0", "0", "3", "2", "0"))
               .get("total_blocking_keys"), "3")
         check("INFO clients on_nokey skips existing XREADGROUP key",
               clients_fields(c.cmd("INFO", "clients"))
@@ -1587,7 +1601,7 @@ def main():
         check("INFO clients XREAD blocker woke",
               blocking_results.get("x") is not None, True)
         check("INFO clients total_blocking_keys XREADGROUP remains",
-              wait_clients(("3", "0", "1", "0", "0", "0", "1", "0", "0"))
+              wait_clients(("3", "0", "0", "1", "0", "0", "0", "1", "0", "0"))
               .get("total_blocking_keys"), "1")
         check("XADD wakes INFO clients XREADGROUP blocker",
               c.cmd("XADD", "info-clients:xg", "*", "f", "v")
@@ -1598,9 +1612,10 @@ def main():
         xblocker.close()
         xgblocker.close()
         check("INFO clients blocking gone after stream close",
-              wait_clients(("1", "0", "0", "0", "0", "0", "0", "0", "0")),
+              wait_clients(("1", "0", "0", "0", "0", "0", "0", "0", "0", "0")),
               {"connected_clients": "1",
                "client_recent_max_input_buffer": "0",
+               "client_recent_max_output_buffer": "0",
                "blocked_clients": "0",
                "tracking_clients": "0", "watching_clients": "0",
                "total_watching_keys": "0",
@@ -1627,9 +1642,10 @@ def main():
         nkblocker_thread = threading.Thread(target=run_nkblocker)
         nkblocker_thread.start()
         check("INFO clients on_nokey one missing BLPOP key",
-              wait_clients(("2", "0", "1", "0", "0", "0", "1", "1", "0")),
+              wait_clients(("2", "0", "0", "1", "0", "0", "0", "1", "1", "0")),
               {"connected_clients": "2",
                "client_recent_max_input_buffer": "0",
+               "client_recent_max_output_buffer": "0",
                "blocked_clients": "1",
                "tracking_clients": "0", "watching_clients": "0",
                "total_watching_keys": "0",
@@ -1646,9 +1662,10 @@ def main():
         check("SET waited-on key wrong type for on_nokey",
               c.cmd("SET", "info-clients:nk", "s"), "OK")
         check("INFO clients on_nokey drops when key created",
-              wait_clients(("2", "0", "1", "0", "0", "0", "1", "0", "0")),
+              wait_clients(("2", "0", "0", "1", "0", "0", "0", "1", "0", "0")),
               {"connected_clients": "2",
                "client_recent_max_input_buffer": "0",
+               "client_recent_max_output_buffer": "0",
                "blocked_clients": "1",
                "tracking_clients": "0", "watching_clients": "0",
                "total_watching_keys": "0",
@@ -1662,7 +1679,7 @@ def main():
         check("DEL waited-on key for on_nokey",
               c.cmd("DEL", "info-clients:nk"), 1)
         check("INFO clients on_nokey back when key deleted",
-              wait_clients(("2", "0", "1", "0", "0", "0", "1", "1", "0"))
+              wait_clients(("2", "0", "0", "1", "0", "0", "0", "1", "1", "0"))
               .get("total_blocking_keys_on_nokey"), "1")
         check("RPUSH wakes on_nokey blocker",
               c.cmd("RPUSH", "info-clients:nk", "v"), 1)
@@ -1671,7 +1688,7 @@ def main():
               blocking_results.get("nk"), ["info-clients:nk", "v"])
         nkblocker.close()
         check("INFO clients on_nokey gone after close",
-              wait_clients(("1", "0", "0", "0", "0", "0", "0", "0", "0"))
+              wait_clients(("1", "0", "0", "0", "0", "0", "0", "0", "0", "0"))
               .get("total_blocking_keys_on_nokey"), "0")
         check("DEL INFO clients on_nokey key cleanup",
               c.cmd("DEL", "info-clients:nk"), 0)
@@ -1702,10 +1719,11 @@ def main():
         tt_thread = threading.Thread(target=run_ttblocker)
         tt_thread.start()
         check("INFO clients timed BLPOP in timeout table",
-              wait_clients(("3", "0", "1", "0", "0", "0", "1", "1",
+              wait_clients(("3", "0", "0", "1", "0", "0", "0", "1", "1",
                             "1")),
               {"connected_clients": "3",
                "client_recent_max_input_buffer": "0",
+               "client_recent_max_output_buffer": "0",
                "blocked_clients": "1",
                "tracking_clients": "0", "watching_clients": "0",
                "total_watching_keys": "0",
@@ -1715,7 +1733,7 @@ def main():
         tt2_thread = threading.Thread(target=run_ttblocker2)
         tt2_thread.start()
         check("INFO clients forever BLPOP not in timeout table",
-              wait_clients(("3", "0", "2", "0", "0", "0", "2", "2",
+              wait_clients(("3", "0", "0", "2", "0", "0", "0", "2", "2",
                             "1")).get("clients_in_timeout_table"),
               "1")
         check("CONFIG RESETSTAT leaves clients_in_timeout_table",
@@ -1729,7 +1747,7 @@ def main():
         check("INFO clients timed blocker reply",
               blocking_results.get("tt"), ["info-clients:tt", "v"])
         check("INFO clients timeout table drops after wake",
-              wait_clients(("3", "0", "1", "0", "0", "0", "1", "1",
+              wait_clients(("3", "0", "0", "1", "0", "0", "0", "1", "1",
                             "0")).get("clients_in_timeout_table"),
               "0")
         check("RPUSH wakes forever INFO clients blocker",
@@ -1747,14 +1765,14 @@ def main():
         tt3_thread = threading.Thread(target=run_ttblocker3)
         tt3_thread.start()
         check("INFO clients short BLPOP in timeout table",
-              wait_clients(("3", "0", "1", "0", "0", "0", "1", "1",
+              wait_clients(("3", "0", "0", "1", "0", "0", "0", "1", "1",
                             "1")).get("clients_in_timeout_table"),
               "1")
         tt3_thread.join(timeout=5)
         check("INFO clients short blocker timed out",
               blocking_results.get("tt3"), None)
         check("INFO clients timeout table drops after timeout",
-              wait_clients(("3", "0", "0", "0", "0", "0", "0", "0",
+              wait_clients(("3", "0", "0", "0", "0", "0", "0", "0", "0",
                             "0")).get("clients_in_timeout_table"),
               "0")
         ttblocker.close()
@@ -1778,13 +1796,13 @@ def main():
         xt_thread = threading.Thread(target=run_xtblocker)
         xt_thread.start()
         check("INFO clients timed XREAD in timeout table",
-              wait_clients(("3", "0", "1", "0", "0", "0", "1", "1",
+              wait_clients(("3", "0", "0", "1", "0", "0", "0", "1", "1",
                             "1")).get("clients_in_timeout_table"),
               "1")
         xgt_thread = threading.Thread(target=run_xgtblocker)
         xgt_thread.start()
         check("INFO clients timed XREADGROUP adds to table",
-              wait_clients(("3", "0", "2", "0", "0", "0", "2", "1",
+              wait_clients(("3", "0", "0", "2", "0", "0", "0", "2", "1",
                             "2")).get("clients_in_timeout_table"),
               "2")
         check("XADD wakes timed XREAD blocker",
@@ -1794,7 +1812,7 @@ def main():
         check("INFO clients timed XREAD blocker woke",
               blocking_results.get("xt") is not None, True)
         check("INFO clients timeout table XREADGROUP remains",
-              wait_clients(("3", "0", "1", "0", "0", "0", "1", "0",
+              wait_clients(("3", "0", "0", "1", "0", "0", "0", "1", "0",
                             "1")).get("clients_in_timeout_table"),
               "1")
         check("XADD wakes timed XREADGROUP blocker",
@@ -1806,10 +1824,11 @@ def main():
         xtblocker.close()
         xgtblocker.close()
         check("INFO clients timeout table gone after close",
-              wait_clients(("1", "0", "0", "0", "0", "0", "0", "0",
+              wait_clients(("1", "0", "0", "0", "0", "0", "0", "0", "0",
                             "0")),
               {"connected_clients": "1",
                "client_recent_max_input_buffer": "0",
+               "client_recent_max_output_buffer": "0",
                "blocked_clients": "0",
                "tracking_clients": "0", "watching_clients": "0",
                "total_watching_keys": "0",
@@ -1834,11 +1853,12 @@ def main():
                            + b"x" * 50)
         partial.s.sendall(partial_payload)
         check("INFO clients max input buffer partial command",
-              wait_clients(("2", str(len(partial_payload)),
+              wait_clients(("2", str(len(partial_payload)), "0",
                             "0", "0", "0", "0", "0", "0", "0")),
               {"connected_clients": "2",
                "client_recent_max_input_buffer":
                    str(len(partial_payload)),
+               "client_recent_max_output_buffer": "0",
                "blocked_clients": "0",
                "tracking_clients": "0", "watching_clients": "0",
                "total_watching_keys": "0",
@@ -1854,7 +1874,7 @@ def main():
         partial2_payload = b"*2\r\n$3\r\nGET\r\n$10\r\nabc"
         partial2.s.sendall(partial2_payload)
         check("INFO clients smaller partial does not lower max",
-              wait_clients(("3", str(len(partial_payload)),
+              wait_clients(("3", str(len(partial_payload)), "0",
                             "0", "0", "0", "0", "0", "0", "0"))
               .get("client_recent_max_input_buffer"),
               str(len(partial_payload)))
@@ -1868,13 +1888,13 @@ def main():
         check("partial GET completes for max input buffer",
               partial._read_reply(), None)
         check("INFO clients max input drops to smaller partial",
-              wait_clients(("3", str(len(partial2_payload)),
+              wait_clients(("3", str(len(partial2_payload)), "0",
                             "0", "0", "0", "0", "0", "0", "0"))
               .get("client_recent_max_input_buffer"),
               str(len(partial2_payload)))
         partial2.close()
         check("INFO clients max input gone after smaller closes",
-              wait_clients(("2", "0", "0", "0", "0", "0", "0",
+              wait_clients(("2", "0", "0", "0", "0", "0", "0", "0",
                             "0", "0"))
               .get("client_recent_max_input_buffer"), "0")
         # Bytes pipelined behind the INFO request itself are
@@ -1891,16 +1911,99 @@ def main():
               c._read_reply(), "PONG")
         partial.close()
         check("INFO clients max input gone after close",
-              wait_clients(("1", "0", "0", "0", "0", "0", "0",
+              wait_clients(("1", "0", "0", "0", "0", "0", "0", "0",
                             "0", "0")),
               {"connected_clients": "1",
                "client_recent_max_input_buffer": "0",
+               "client_recent_max_output_buffer": "0",
                "blocked_clients": "0",
                "tracking_clients": "0", "watching_clients": "0",
                "total_watching_keys": "0",
                "total_blocking_keys": "0",
                "total_blocking_keys_on_nokey": "0",
                "clients_in_timeout_table": "0"})
+        # client_recent_max_output_buffer: the biggest pending
+        # output buffer among the counted clients (the obl
+        # CLIENT INFO/LIST reports per connection). The INFO
+        # reply itself is not yet queued when INFO runs, so the
+        # field read 0 in every exact dict above; a reply to a
+        # command pipelined ahead of INFO in the same batch is
+        # still sitting in the output buffer and counts at its
+        # exact byte size, and a slow reader's undelivered
+        # replies raise it from another connection until it
+        # closes. RESETSTAT leaves it (state, not a statistic).
+        big_value = "y" * 60000
+        check("SET big value for max output buffer",
+              c.cmd("SET", "info-clients:big", big_value), "OK")
+        get_cmd = b"*2\r\n$3\r\nGET\r\n$16\r\ninfo-clients:big\r\n"
+        info_cmd = b"*2\r\n$4\r\nINFO\r\n$7\r\nclients\r\n"
+        c.s.sendall(get_cmd + info_cmd)
+        check("pipelined GET ahead of INFO clients",
+              c._read_reply(), big_value)
+        check("INFO clients counts output pipelined ahead of it",
+              clients_fields(c._read_reply())
+              .get("client_recent_max_output_buffer"),
+              str(len(big_value) + len(b"$60000\r\n") + 2))
+        check("CLIENT INFO obl excludes own reply",
+              "obl=0 " in c.cmd("CLIENT", "INFO"), True)
+        c.s.sendall(b"*1\r\n$4\r\nPING\r\n" + info_cmd)
+        check("pipelined PING ahead of INFO clients",
+              c._read_reply(), "PONG")
+        check("INFO clients smaller pipelined output exact",
+              clients_fields(c._read_reply())
+              .get("client_recent_max_output_buffer"),
+              str(len(b"+PONG\r\n")))
+        # A reader that never reads: 200 pipelined GETs of the
+        # big value compose far more reply bytes than the
+        # socket buffers take, so the rest stays pending in
+        # that connection's output buffer, visible from here.
+        slow = Client(PORT)
+        slow.s.sendall(get_cmd * 200)
+        max_output = 0
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            fields = clients_fields(c.cmd("INFO", "clients"))
+            max_output = int(
+                fields.get("client_recent_max_output_buffer", "0"))
+            if fields.get("connected_clients") == "2" \
+                    and max_output > 0:
+                break
+            time.sleep(0.01)
+        check("INFO clients max output from slow reader",
+              max_output > 0, True)
+        # The same pending bytes are that connection's obl in
+        # CLIENT LIST (bounded by the INFO reads either side of
+        # it, since the buffer only drains).
+        list_obl = max(
+            int(field.split("=", 1)[1])
+            for line in c.cmd("CLIENT", "LIST").splitlines()
+            for field in line.split(" ")
+            if field.startswith("obl="))
+        after = int(clients_fields(c.cmd("INFO", "clients"))
+                    .get("client_recent_max_output_buffer", "0"))
+        check("CLIENT LIST obl matches max output buffer",
+              max_output >= list_obl >= after > 0, True)
+        check("CONFIG RESETSTAT leaves max output buffer",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("INFO clients max output survives RESETSTAT",
+              int(clients_fields(c.cmd("INFO", "clients"))
+                  .get("client_recent_max_output_buffer", "0")) > 0,
+              True)
+        slow.close()
+        check("INFO clients max output gone after close",
+              wait_clients(("1", "0", "0", "0", "0", "0", "0", "0",
+                            "0", "0")),
+              {"connected_clients": "1",
+               "client_recent_max_input_buffer": "0",
+               "client_recent_max_output_buffer": "0",
+               "blocked_clients": "0",
+               "tracking_clients": "0", "watching_clients": "0",
+               "total_watching_keys": "0",
+               "total_blocking_keys": "0",
+               "total_blocking_keys_on_nokey": "0",
+               "clients_in_timeout_table": "0"})
+        check("DEL INFO clients big value cleanup",
+              c.cmd("DEL", "info-clients:big"), 1)
         # INFO commandstats: one cmdstat_<command> line per command
         # with recorded calls, Redis's shape. Calls/usec are
         # recorded for every dispatched command whether or not
@@ -10348,7 +10451,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.160.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.161.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

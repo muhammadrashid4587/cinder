@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.160.0"
+#define CINDER_VERSION "0.161.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -465,6 +465,7 @@ static int repl_is_replica(void);
 static size_t repl_connected_replicas(void);
 static void info_clients_counts(size_t *connected, size_t *blocked,
                                 size_t *recent_max_input_buffer,
+                                size_t *recent_max_output_buffer,
                                 size_t *tracking, size_t *watching,
                                 size_t *watching_keys,
                                 size_t *blocking_keys,
@@ -9762,6 +9763,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            `INFO server bogus` answers the Server section alone.
            Clients is `connected_clients` /
            `client_recent_max_input_buffer` /
+           `client_recent_max_output_buffer` /
            `blocked_clients` /
            `tracking_clients` / `watching_clients` /
            `total_watching_keys` / `total_blocking_keys` /
@@ -9794,7 +9796,19 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            is pipelined behind it, or commands pipelined
            behind a parked blocking command; the INFO request
            itself is already consumed and does not count, so
-           an idle server reads 0, as in Redis).
+           an idle server reads 0, as in Redis), and
+           client_recent_max_output_buffer the biggest
+           pending output buffer among them (the obl CLIENT
+           INFO/LIST reports per connection: reply bytes
+           composed but not yet written to the socket -- a
+           slow reader's undelivered replies, or replies to
+           commands pipelined ahead of this INFO in the same
+           batch; the INFO reply itself is not yet queued
+           and does not count, so an idle server reads 0,
+           as in Redis; a reply parked in the deferred
+           queue under --aof-fsync always is not in obl and
+           does not count until it is released into the
+           output buffer).
            Commandstats is one
            `cmdstat_<command>` line per command with recorded
            calls, in COMMAND-table order,
@@ -9877,8 +9891,10 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             size_t watching_keys = 0, blocking_keys = 0;
             size_t blocking_keys_on_nokey = 0, in_timeout_table = 0;
             size_t recent_max_input_buffer = 0;
+            size_t recent_max_output_buffer = 0;
             info_clients_counts(&connected, &blocked,
                                 &recent_max_input_buffer,
+                                &recent_max_output_buffer,
                                 &tracking, &watching,
                                 &watching_keys,
                                 &blocking_keys,
@@ -9889,6 +9905,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             dbuf_putf(&info,
                           "client_recent_max_input_buffer:%zu\r\n",
                           recent_max_input_buffer);
+            dbuf_putf(&info,
+                          "client_recent_max_output_buffer:%zu\r\n",
+                          recent_max_output_buffer);
             dbuf_putf(&info, "blocked_clients:%zu\r\n", blocked);
             dbuf_putf(&info, "tracking_clients:%zu\r\n", tracking);
             dbuf_putf(&info, "watching_clients:%zu\r\n", watching);
@@ -10185,7 +10204,21 @@ typedef struct Client {
         and does not count. Reset to 0 when the batch's consumed
         head is memmoved away, so between batches the whole
         inlen is pending. */
-    Dbuf out;
+    Dbuf out;           /* reply bytes composed but not yet
+                           written to the socket: CLIENT
+                           INFO/LIST's obl, and what INFO
+                           clients'
+                           client_recent_max_output_buffer
+                           takes the max of, as in Redis.
+                           The running command's reply is
+                           composed in a local buffer and
+                           queued here only after it runs, so
+                           it does not count; replies to
+                           commands pipelined ahead of it in
+                           the same batch do. A reply parked
+                           in the deferred queue (always
+                           fsync) joins this buffer only when
+                           released, and counts from then. */
     int dead;
     int close_after_reply; /* CLIENT KILL matched this connection
         itself (SKIPME no, or the old ip:port form): the kill count
@@ -11333,16 +11366,33 @@ static size_t repl_connected_replicas(void) {
    The running INFO request is already consumed, so it
    does not count and an idle server reads 0; a buffer
    drains out of the max as its command completes, and
-   disconnect drops it with the connection. All are
-   counted off the same walk so all nine values always
-   describe one moment. State, not statistics: CONFIG
-   RESETSTAT leaves all nine alone.
+   disconnect drops it with the connection.
+   client_recent_max_output_buffer is the biggest
+   pending output buffer among the counted clients, as
+   in Redis: the obl CLIENT INFO/LIST reports per
+   connection (out.len -- reply bytes composed but not
+   yet written to the socket: a slow reader's
+   undelivered replies, tracking invalidations queued
+   for it, or replies to commands pipelined ahead of
+   the INFO request in the same batch). The INFO reply
+   itself is composed in a local buffer and queued only
+   after INFO runs, so it does not count and an idle
+   server reads 0; a buffer drains out of the max as
+   the socket accepts its bytes (dropping to the next
+   biggest still pending), and disconnect drops it with
+   the connection. A reply parked in the deferred
+   queue under --aof-fsync always is not in obl, so it
+   does not count until the sync releases it into the
+   output buffer -- the same boundary CLIENT INFO's
+   obl draws. All are counted off the same walk so all
+   ten values always describe one moment. State, not
+   statistics: CONFIG RESETSTAT leaves all ten alone.
    Fields Redis reports that cinder does not track
-   (maxclients -- cinder sets no client limit --
-   client_recent_max_output_buffer, ...) are omitted
-   rather than invented. */
+   (maxclients -- cinder sets no client limit, ...)
+   are omitted rather than invented. */
 static void info_clients_counts(size_t *connected, size_t *blocked,
                                 size_t *recent_max_input_buffer,
+                                size_t *recent_max_output_buffer,
                                 size_t *tracking, size_t *watching,
                                 size_t *watching_keys,
                                 size_t *blocking_keys,
@@ -11350,6 +11400,7 @@ static void info_clients_counts(size_t *connected, size_t *blocked,
                                 size_t *in_timeout_table) {
     size_t conn = 0, blk = 0, trk = 0, wat = 0, wkeys = 0, bkeys = 0;
     size_t bkeys_nokey = 0, timeout_table = 0, max_input = 0;
+    size_t max_output = 0;
     for (size_t i = 0; i < g_nclients; i++) {
         Client *cl = &g_clients[i];
         if (cl->dead || cl->is_replica || cl->is_repl_link)
@@ -11358,6 +11409,8 @@ static void info_clients_counts(size_t *connected, size_t *blocked,
         if (cl->inlen > cl->in_consumed &&
             cl->inlen - cl->in_consumed > max_input)
             max_input = cl->inlen - cl->in_consumed;
+        if (cl->out.len > max_output)
+            max_output = cl->out.len;
         if (cl->xread_block || cl->xreadgroup_block || cl->mpop_block)
             blk++;
         if ((cl->xread_block && cl->xread_block->deadline_ms >= 0) ||
@@ -11396,6 +11449,7 @@ static void info_clients_counts(size_t *connected, size_t *blocked,
     }
     *connected = conn;
     *recent_max_input_buffer = max_input;
+    *recent_max_output_buffer = max_output;
     *blocked = blk;
     *tracking = trk;
     *watching = wat;
