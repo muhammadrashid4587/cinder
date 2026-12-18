@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.144.0"
+#define CINDER_VERSION "0.145.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -54,6 +54,19 @@ static char g_repl_state_path[1024]; /* data dir + "/replication.state" */
 static char g_repl_backlog_path[1024]; /* data dir + "/repl-backlog" */
 static long long g_start_ms;
 static long long g_commands_processed;
+/* INFO's connection/network counters, as in Redis:
+   total_connections_received counts sockets accept() took off
+   the listener (the outbound replication link is dialed, not
+   received, so it never counts); total_net_input_bytes /
+   total_net_output_bytes count bytes actually read from /
+   written to client sockets -- normal clients, replica
+   connections, and this node's link to its primary alike, the
+   same set Redis counts. MIGRATE's outbound socket is not a
+   client and counts for neither, as in Redis. All three are
+   cumulative statistics: CONFIG RESETSTAT zeroes them. */
+static long long g_connections_received;
+static long long g_net_input_bytes;
+static long long g_net_output_bytes;
 static size_t g_max_entries; /* 0 = unlimited */
 static int g_replaying;
 static int g_applying_replication; /* dispatching a streamed command */
@@ -3493,6 +3506,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                recorder runs after dispatch, so CONFIG's own
                histogram restarts at this very call. */
             g_commands_processed = 0;
+            g_connections_received = 0;
+            g_net_input_bytes = 0;
+            g_net_output_bytes = 0;
             memset(g_latency_histograms, 0,
                    sizeof(g_latency_histograms));
             tp_reset_jobs_completed(g_pool);
@@ -9400,6 +9416,12 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
         dbuf_putf(&info, "cinder_version:%s\r\n", CINDER_VERSION);
         dbuf_putf(&info, "uptime_in_seconds:%lld\r\n", (now_ms() - g_start_ms) / 1000);
         dbuf_putf(&info, "total_commands_processed:%lld\r\n", g_commands_processed);
+        dbuf_putf(&info, "total_connections_received:%lld\r\n",
+                  g_connections_received);
+        dbuf_putf(&info, "total_net_input_bytes:%lld\r\n",
+                  g_net_input_bytes);
+        dbuf_putf(&info, "total_net_output_bytes:%lld\r\n",
+                  g_net_output_bytes);
         dbuf_putf(&info, "threads:%d\r\n", g_nthreads);
         dbuf_putf(&info, "requirepass_enabled:%d\r\n",
                   g_requirepass != NULL);
@@ -10617,6 +10639,7 @@ static void deferred_flush_client(Client *c) {
         while (off < c->out.len) {
             ssize_t w = write(c->fd, c->out.data + off, c->out.len - off);
             if (w <= 0) break;
+            g_net_output_bytes += w;
             off += (size_t)w;
         }
     }
@@ -12988,6 +13011,7 @@ int main(int argc, char **argv) {
                     for (;;) {
                         int cfd = accept(listener, NULL, NULL);
                         if (cfd < 0) break;
+                        g_connections_received++;
                         set_nonblocking(cfd);
                         set_tcp_nodelay(cfd);
                         client_add(cfd);
@@ -13048,6 +13072,7 @@ int main(int argc, char **argv) {
             if (re & EPOLLOUT && c->out.len > 0) {
                 ssize_t w = write(c->fd, c->out.data, c->out.len);
                 if (w > 0) {
+                    g_net_output_bytes += w;
                     memmove(c->out.data, c->out.data + w, c->out.len - (size_t)w);
                     c->out.len -= (size_t)w;
                 } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -13077,6 +13102,7 @@ int main(int argc, char **argv) {
                     if (c->inlen == 0) continue;
                 } else {
                     c->inlen += (size_t)r;
+                    g_net_input_bytes += r;
                 }
                 /* Execute every complete command in the buffer. */
                 size_t off = 0;
@@ -13628,6 +13654,7 @@ int main(int argc, char **argv) {
                 if (!c->dead && c->out.len > 0) {
                     ssize_t w = write(c->fd, c->out.data, c->out.len);
                     if (w > 0) {
+                        g_net_output_bytes += w;
                         memmove(c->out.data, c->out.data + w,
                                 c->out.len - (size_t)w);
                         c->out.len -= (size_t)w;
@@ -13690,6 +13717,7 @@ int main(int argc, char **argv) {
             while (off < c->out.len) {
                 ssize_t w = write(c->fd, c->out.data + off, c->out.len - off);
                 if (w <= 0) break;
+                g_net_output_bytes += w;
                 off += (size_t)w;
             }
         }

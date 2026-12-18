@@ -1140,6 +1140,36 @@ def main():
               ("0", "0", "0", "0"))
         check("DEL ks:a", c.cmd("DEL", "ks:a"), 1)
         c.cmd("CONFIG", "RESETSTAT")
+        # INFO connection/network counters: the RESETSTAT above
+        # zeroed all three, its own request bytes with them, so
+        # this INFO sees exactly its own 14 request bytes in and
+        # the RESETSTAT's +OK (5 bytes) out, and no connection
+        # received since. A fresh connection that PINGs moves all
+        # three by exactly its request/reply sizes plus this
+        # INFO's request; the first INFO's reply is counted once
+        # it has been written, so its wire size is computable.
+        raw_info = c.cmd("INFO")
+        net = {}
+        for line in raw_info.split("\r\n"):
+            if ":" in line and not line.startswith("#"):
+                k, v = line.split(":", 1)
+                net[k] = v
+        check("INFO net counters after RESETSTAT",
+              (net["total_connections_received"],
+               net["total_net_input_bytes"],
+               net["total_net_output_bytes"]),
+              ("0", "14", "5"))
+        info_wire = len(raw_info.encode()) + \
+            len(str(len(raw_info.encode()))) + 5  # $<n>\r\n + \r\n
+        c2 = Client(PORT)
+        check("PING on second connection", c2.cmd("PING"), "PONG")
+        net = info_fields()
+        check("INFO net counters after new connection",
+              (net["total_connections_received"],
+               net["total_net_input_bytes"],
+               net["total_net_output_bytes"]),
+              ("1", "42", str(5 + info_wire + len("+PONG\r\n"))))
+        c2.close()
         # The RESETSTATs above cleared the latency histograms;
         # restore the ping sample the LATENCY checks below assume.
         check("PING after keyspace stats", c.cmd("PING"), "PONG")
@@ -9296,7 +9326,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.144.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.145.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
