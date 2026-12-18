@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.157.0"
+#define CINDER_VERSION "0.158.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -466,7 +466,8 @@ static size_t repl_connected_replicas(void);
 static void info_clients_counts(size_t *connected, size_t *blocked,
                                 size_t *tracking, size_t *watching,
                                 size_t *watching_keys,
-                                size_t *blocking_keys);
+                                size_t *blocking_keys,
+                                size_t *blocking_keys_on_nokey);
 static void repl_info_replicas(Dbuf *info);
 
 /* Parse the "FIELDS numfields field ..." tail of a hash-field TTL
@@ -9759,7 +9760,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            `INFO server bogus` answers the Server section alone.
            Clients is `connected_clients` / `blocked_clients` /
            `tracking_clients` / `watching_clients` /
-           `total_watching_keys` / `total_blocking_keys` counted live
+           `total_watching_keys` / `total_blocking_keys` /
+           `total_blocking_keys_on_nokey` counted live
            off the connection table (see info_clients_counts):
            normal clients only, replica connections and this
            node's link to its primary excluded, as in Redis,
@@ -9767,8 +9769,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            tracking the subset with CLIENT TRACKING on, and
            watching the subset with a live WATCH,
            total_watching_keys the sum of their watch-set
-           sizes, and total_blocking_keys the sum of the
-           key counts of the parked blocking commands. Commandstats is one
+           sizes, total_blocking_keys the sum of the
+           key counts of the parked blocking commands, and
+           total_blocking_keys_on_nokey the subset of those
+           parked keys that do not exist in the store at the
+           moment INFO runs (checked per parked key with a
+           side-effect-free peek, so the report counts no
+           keyspace lookup and purges nothing). Commandstats is one
            `cmdstat_<command>` line per command with recorded
            calls, in COMMAND-table order,
            in Redis's shape (`calls`, `usec`, `usec_per_call`,
@@ -9848,9 +9855,11 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
         if (want_clients) {
             size_t connected = 0, blocked = 0, tracking = 0, watching = 0;
             size_t watching_keys = 0, blocking_keys = 0;
+            size_t blocking_keys_on_nokey = 0;
             info_clients_counts(&connected, &blocked, &tracking,
                                 &watching, &watching_keys,
-                                &blocking_keys);
+                                &blocking_keys,
+                                &blocking_keys_on_nokey);
             dbuf_putf(&info, "# Clients\r\n");
             dbuf_putf(&info, "connected_clients:%zu\r\n", connected);
             dbuf_putf(&info, "blocked_clients:%zu\r\n", blocked);
@@ -9860,6 +9869,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                           watching_keys);
             dbuf_putf(&info, "total_blocking_keys:%zu\r\n",
                           blocking_keys);
+            dbuf_putf(&info,
+                          "total_blocking_keys_on_nokey:%zu\r\n",
+                          blocking_keys_on_nokey);
         }
         if (want_keyspace) {
             dbuf_putf(&info, "# Keyspace\r\n");
@@ -11242,18 +11254,31 @@ static size_t repl_connected_replicas(void) {
    BLMOVE/BRPOPLPUSH the one source key; the destination
    is written, not waited on, so it does not count). The
    same key waited on by two connections counts twice,
-   per parked-command entry, not distinct keys. All are
-   counted off the same walk so all six counts always
+   per parked-command entry, not distinct keys.
+   total_blocking_keys_on_nokey is the subset of those
+   parked keys that do not exist in the store when INFO
+   runs, as in Redis: each parked key is checked live
+   (store_exists_peek -- no keyspace hit/miss counted, no
+   tracking hook fired, nothing purged, an expired key
+   reading as missing), so a key created while a client
+   waits -- an existing stream with no new entries, a
+   wrong-type value a blocking pop skips -- drops out of
+   this count while staying in total_blocking_keys, and
+   deleting it puts it back. The same missing key waited
+   on by two connections counts twice here too. All are
+   counted off the same walk so all seven counts always
    describe one moment. State, not statistics: CONFIG
-   RESETSTAT leaves all six alone.
+   RESETSTAT leaves all seven alone.
    Fields Redis reports that cinder does not track
    (maxclients -- cinder sets no client limit -- the recent
    buffer peaks, ...) are omitted rather than invented. */
 static void info_clients_counts(size_t *connected, size_t *blocked,
                                 size_t *tracking, size_t *watching,
                                 size_t *watching_keys,
-                                size_t *blocking_keys) {
+                                size_t *blocking_keys,
+                                size_t *blocking_keys_on_nokey) {
     size_t conn = 0, blk = 0, trk = 0, wat = 0, wkeys = 0, bkeys = 0;
+    size_t bkeys_nokey = 0;
     for (size_t i = 0; i < g_nclients; i++) {
         Client *cl = &g_clients[i];
         if (cl->dead || cl->is_replica || cl->is_repl_link)
@@ -11261,12 +11286,29 @@ static void info_clients_counts(size_t *connected, size_t *blocked,
         conn++;
         if (cl->xread_block || cl->xreadgroup_block || cl->mpop_block)
             blk++;
-        if (cl->xread_block)
+        if (cl->xread_block) {
             bkeys += cl->xread_block->nstreams;
-        if (cl->xreadgroup_block)
+            for (size_t k = 0; k < cl->xread_block->nstreams; k++)
+                if (!store_exists_peek(g_store,
+                                       cl->xread_block->keys[k]))
+                    bkeys_nokey++;
+        }
+        if (cl->xreadgroup_block) {
             bkeys += cl->xreadgroup_block->args.nstreams;
-        if (cl->mpop_block && cl->mpop_block->numkeys > 0)
+            for (size_t k = 0;
+                 k < cl->xreadgroup_block->args.nstreams; k++)
+                if (!store_exists_peek(
+                        g_store,
+                        cl->xreadgroup_block->args.keys[k]))
+                    bkeys_nokey++;
+        }
+        if (cl->mpop_block && cl->mpop_block->numkeys > 0) {
             bkeys += (size_t)cl->mpop_block->numkeys;
+            for (long long k = 0; k < cl->mpop_block->numkeys; k++)
+                if (!store_exists_peek(g_store,
+                                       cl->mpop_block->keys[k]))
+                    bkeys_nokey++;
+        }
         if (cl->tracking)
             trk++;
         if (cl->watch_len)
@@ -11279,6 +11321,7 @@ static void info_clients_counts(size_t *connected, size_t *blocked,
     *watching = wat;
     *watching_keys = wkeys;
     *blocking_keys = bkeys;
+    *blocking_keys_on_nokey = bkeys_nokey;
 }
 
 /* Mark the outbound replication link dead; the sweep at the end of

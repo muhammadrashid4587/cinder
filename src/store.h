@@ -396,6 +396,14 @@ int store_adopt(Store *s, Store *src, const char *src_key,
    -1 = wrong type, -2 = out of memory. */
 long long store_append(Store *s, const char *key, const char *value);
 int store_exists(Store *s, const char *key);
+/* Side-effect-free existence check for INFO's
+   total_blocking_keys_on_nokey: like store_exists, but counts no
+   keyspace hit/miss, fires no CLIENT TRACKING on_access hook,
+   touches no LRU/idle stamp, and purges nothing -- an expired key
+   (or a hash whose fields have all expired) simply reads as
+   missing, and the lazy purge still happens on the next real
+   access, exactly as it would have without the peek. */
+int store_exists_peek(Store *s, const char *key);
 int store_expire(Store *s, const char *key, long long expire_at);
 /* -2 = no such key, -1 = key exists with no expiry, otherwise ms remaining. */
 long long store_ttl_ms(Store *s, const char *key);

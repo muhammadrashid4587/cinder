@@ -2266,6 +2266,32 @@ int store_exists(Store *s, const char *key) {
     return store_find(s, key, NULL) != NULL;
 }
 
+int store_exists_peek(Store *s, const char *key) {
+    /* Deliberately not store_find: that counts a keyspace lookup,
+       fires the tracking hook, and purges expired entries, none of
+       which an INFO report may do to the state it is reporting.
+       Walk the bucket directly and judge expiry in place. */
+    if (!s || s->cap == 0) return 0;
+    long long now = now_ms();
+    size_t idx = hash_key(key) % s->cap;
+    for (Entry *e = s->buckets[idx]; e; e = e->next) {
+        if (strcmp(e->key, key) != 0) continue;
+        if (e->expire_at != -1 && now >= e->expire_at) return 0;
+        if (e->type == ENTRY_HASH) {
+            /* A hash whose fields have all expired is a missing
+               key (store_find purges it on a real access); one
+               live field is enough for the key to exist. */
+            for (size_t i = 0; i < e->hash->len; i++)
+                if (e->hash->field_expire[i] == -1 ||
+                    now < e->hash->field_expire[i])
+                    return 1;
+            return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 int store_expire(Store *s, const char *key, long long expire_at) {
     return store_expire_cond(s, key, expire_at, HFIELD_EXPIRE_NONE);
 }
