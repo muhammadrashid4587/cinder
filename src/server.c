@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.161.0"
+#define CINDER_VERSION "0.162.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -67,6 +67,25 @@ static long long g_commands_processed;
 static long long g_connections_received;
 static long long g_net_input_bytes;
 static long long g_net_output_bytes;
+/* INFO stats' read/write counters, as in Redis:
+   total_reads_processed / total_writes_processed count read and
+   write *events* on client sockets, not read/write commands --
+   one event per read()/write() that transferred bytes, over the
+   same socket set as the net byte counters above (normal
+   clients, replica connections, and this node's link to its
+   primary; MIGRATE's outbound socket is not a client and counts
+   for neither). So a pipeline that arrives in one read and is
+   answered in one batch write is one of each however many
+   commands it carries, a command arriving in two chunks is two
+   reads, and a reply the socket takes in pieces is a write per
+   piece. A read/write attempt that transfers nothing (EAGAIN, a
+   peer that closed) is not an event cinder processed and counts
+   nothing. Cumulative statistics: CONFIG RESETSTAT zeroes both,
+   its own request read counted away with the rest and its +OK
+   the first write after it, so an INFO stats right after reads
+   1/1 -- its own request, and that +OK. */
+static long long g_reads_processed;
+static long long g_writes_processed;
 static size_t g_max_entries; /* 0 = unlimited */
 static int g_replaying;
 static int g_applying_replication; /* dispatching a streamed command */
@@ -3742,9 +3761,10 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            cumulative counters cinder actually keeps -- commands
            processed, the per-command latency histograms and
            INFO commandstats, latencystats and errorstats, finished
-           thread-pool jobs, completed AOF syncs, and INFO's
-           keyspace hits/misses and expired/evicted keys -- and
-           nothing
+           thread-pool jobs, completed AOF syncs, INFO's
+           keyspace hits/misses and expired/evicted keys, and
+           the connection/network and read/write-event counters
+           -- and nothing
            else: the slow log and the latency monitor have their
            own RESETs, and uptime, key count, replication offsets
            and last-save state are state, not statistics. REWRITE
@@ -3772,9 +3792,11 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    Zero the statistics: commands processed, the",
                 "    per-command latency histograms and INFO",
                 "    commandstats, latencystats and errorstats,",
-                "    thread-pool jobs, completed AOF syncs, and",
+                "    thread-pool jobs, completed AOF syncs,",
                 "    INFO's keyspace hits/misses and",
-                "    expired/evicted keys.",
+                "    expired/evicted keys, and the",
+                "    connection/network and read/write-event",
+                "    counters.",
                 "    The slow log and latency monitor keep their",
                 "    own RESETs and are not cleared.",
                 "REWRITE",
@@ -3839,6 +3861,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             g_connections_received = 0;
             g_net_input_bytes = 0;
             g_net_output_bytes = 0;
+            g_reads_processed = 0;
+            g_writes_processed = 0;
             memset(g_latency_histograms, 0,
                    sizeof(g_latency_histograms));
             errorstats_reset();
@@ -9743,22 +9767,21 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
     }
     if (strcasecmp(cmd, "INFO") == 0) {
         /* INFO [section ...] — section filtering, as in Redis
-           (multiple sections since Redis 7.0). cinder emits seven
-           sections — Server, Clients, Keyspace, Replication,
-           Commandstats, Latencystats, Errorstats — and those
-           names (case-insensitive, duplicates collapsed, output
-           in that canonical order whatever order they were
-           asked in) select them. No argument, `default`, `all`,
-           and `everything` all answer the seven: cinder has no
-           non-default or module sections for
-           `all`/`everything` to add. A name cinder does not
+           (multiple sections since Redis 7.0). cinder emits eight
+           sections — Server, Clients, Stats, Keyspace,
+           Replication, Commandstats, Latencystats, Errorstats —
+           and those names (case-insensitive, duplicates
+           collapsed, output in that canonical order whatever
+           order they were asked in) select them. No argument,
+           `default`, `all`, and `everything` all answer the
+           eight: cinder has no non-default or module sections
+           for `all`/`everything` to add. A name cinder does not
            emit — a Redis section it has no counterpart for
-           (`memory`, `persistence`, `stats`, `cpu`,
-           `cluster`, `sentinel`, `modules`; the counters Redis
-           files under Stats and Persistence live under
-           Server/Keyspace
-           here), or any other unknown word — is ignored, as
-           Redis ignores a section it does not know, so
+           (`memory`, `persistence`, `cpu`, `cluster`,
+           `sentinel`, `modules`; the other counters Redis files
+           under Stats and Persistence live under
+           Server/Keyspace here), or any other unknown word — is
+           ignored, as Redis ignores a section it does not know, so
            `INFO bogus` answers an empty bulk string and
            `INFO server bogus` answers the Server section alone.
            Clients is `connected_clients` /
@@ -9809,6 +9832,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            queue under --aof-fsync always is not in obl and
            does not count until it is released into the
            output buffer).
+           Stats is `total_reads_processed` /
+           `total_writes_processed`: read and write events on
+           client sockets, as in Redis, not read/write commands
+           (see the counters at the top of the file) -- one per
+           read()/write() that transferred bytes, so this INFO's
+           own request read is already counted and its reply
+           write is not, and CONFIG RESETSTAT zeroes both.
            Commandstats is one
            `cmdstat_<command>` line per command with recorded
            calls, in COMMAND-table order,
@@ -9831,6 +9861,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            and it is safe to run on a replica. */
         int want_server = argc == 1;
         int want_clients = argc == 1;
+        int want_stats = argc == 1;
         int want_keyspace = argc == 1;
         int want_replication = argc == 1;
         int want_commandstats = argc == 1;
@@ -9841,6 +9872,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 want_server = 1;
             else if (strcasecmp(argv[i], "clients") == 0)
                 want_clients = 1;
+            else if (strcasecmp(argv[i], "stats") == 0)
+                want_stats = 1;
             else if (strcasecmp(argv[i], "keyspace") == 0)
                 want_keyspace = 1;
             else if (strcasecmp(argv[i], "replication") == 0)
@@ -9854,9 +9887,10 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             else if (strcasecmp(argv[i], "default") == 0 ||
                      strcasecmp(argv[i], "all") == 0 ||
                      strcasecmp(argv[i], "everything") == 0)
-                want_server = want_clients = want_keyspace =
-                    want_replication = want_commandstats =
-                        want_latencystats = want_errorstats = 1;
+                want_server = want_clients = want_stats =
+                    want_keyspace = want_replication =
+                        want_commandstats = want_latencystats =
+                            want_errorstats = 1;
             /* Unknown section: ignored, as in Redis. */
         }
         Dbuf info = {0};
@@ -9920,6 +9954,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                           blocking_keys_on_nokey);
             dbuf_putf(&info, "clients_in_timeout_table:%zu\r\n",
                           in_timeout_table);
+        }
+        if (want_stats) {
+            dbuf_putf(&info, "# Stats\r\n");
+            dbuf_putf(&info, "total_reads_processed:%lld\r\n",
+                          g_reads_processed);
+            dbuf_putf(&info, "total_writes_processed:%lld\r\n",
+                          g_writes_processed);
         }
         if (want_keyspace) {
             dbuf_putf(&info, "# Keyspace\r\n");
@@ -11235,6 +11276,7 @@ static void deferred_flush_client(Client *c) {
             ssize_t w = write(c->fd, c->out.data + off, c->out.len - off);
             if (w <= 0) break;
             g_net_output_bytes += w;
+            g_writes_processed++;
             off += (size_t)w;
         }
     }
@@ -13836,6 +13878,7 @@ int main(int argc, char **argv) {
                 ssize_t w = write(c->fd, c->out.data, c->out.len);
                 if (w > 0) {
                     g_net_output_bytes += w;
+                    g_writes_processed++;
                     memmove(c->out.data, c->out.data + w, c->out.len - (size_t)w);
                     c->out.len -= (size_t)w;
                 } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -13866,6 +13909,7 @@ int main(int argc, char **argv) {
                 } else {
                     c->inlen += (size_t)r;
                     g_net_input_bytes += r;
+                    g_reads_processed++;
                 }
                 /* Execute every complete command in the buffer. */
                 size_t off = 0;
@@ -14429,7 +14473,8 @@ int main(int argc, char **argv) {
                 if (!c->dead && c->out.len > 0) {
                     ssize_t w = write(c->fd, c->out.data, c->out.len);
                     if (w > 0) {
-                            g_net_output_bytes += w;
+                        g_net_output_bytes += w;
+                        g_writes_processed++;
                         memmove(c->out.data, c->out.data + w,
                                 c->out.len - (size_t)w);
                         c->out.len -= (size_t)w;
@@ -14493,6 +14538,7 @@ int main(int argc, char **argv) {
                 ssize_t w = write(c->fd, c->out.data + off, c->out.len - off);
                 if (w <= 0) break;
                 g_net_output_bytes += w;
+                g_writes_processed++;
                 off += (size_t)w;
             }
         }

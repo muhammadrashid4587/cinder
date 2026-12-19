@@ -1172,17 +1172,17 @@ def main():
                net["total_net_output_bytes"]),
               ("1", "42", str(5 + info_wire + len("+PONG\r\n"))))
         c2.close()
-        # INFO [section ...] filtering: the seven sections cinder
+        # INFO [section ...] filtering: the eight sections cinder
         # emits, selected case-insensitively, duplicates collapsed
         # and output in canonical order; default/all/everything
-        # answer all seven (no non-default or module sections to
+        # answer all eight (no non-default or module sections to
         # add); an unknown section — including a Redis section
-        # cinder does not emit, like stats — is ignored, as in
+        # cinder does not emit, like memory — is ignored, as in
         # Redis, so it alone answers an empty bulk string.
         def info_sections(raw):
             return [line[2:] for line in raw.split("\r\n")
                     if line.startswith("# ")]
-        all_sections = ["Server", "Clients", "Keyspace",
+        all_sections = ["Server", "Clients", "Stats", "Keyspace",
                         "Replication", "Commandstats",
                         "Latencystats", "Errorstats"]
         check("INFO default sections",
@@ -1216,10 +1216,90 @@ def main():
         check("INFO unknown section is empty",
               c.cmd("INFO", "bogus"), "")
         check("INFO unemitted Redis section is empty",
-              c.cmd("INFO", "stats"), "")
+              c.cmd("INFO", "memory"), "")
         check("INFO unknown beside known is ignored",
               info_sections(c.cmd("INFO", "bogus", "keyspace")),
               ["Keyspace"])
+        # INFO stats: total_reads_processed /
+        # total_writes_processed count read/write *events* on
+        # client sockets, as in Redis, not read/write commands:
+        # one per read()/write() that transferred bytes. The
+        # RESETSTAT's own request read is counted away with the
+        # rest and its +OK is the first write after it, so the
+        # INFO stats right after reads 1/1 (its own request, that
+        # +OK; its reply write is not counted yet). A SET and a
+        # GET are one event each either way, a two-PING pipeline
+        # arriving in one read and answered in one batch write is
+        # one of each, and a command arriving in two chunks is
+        # two reads. CONFIG RESETSTAT zeroes both.
+        def stats_fields(raw):
+            fields = {}
+            for line in raw.split("\r\n"):
+                if ":" in line and not line.startswith("#"):
+                    k, v = line.split(":", 1)
+                    fields[k] = v
+            return fields
+
+        check("INFO stats canonical order",
+              info_sections(c.cmd("INFO", "stats", "server")),
+              ["Server", "Stats"])
+        check("CONFIG RESETSTAT for INFO stats",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        stats_raw = c.cmd("INFO", "stats")
+        check("INFO stats section only",
+              info_sections(stats_raw), ["Stats"])
+        check("INFO stats after RESETSTAT",
+              stats_fields(stats_raw),
+              {"total_reads_processed": "1",
+               "total_writes_processed": "1"})
+        check("SET for INFO stats", c.cmd("SET", "stats:k", "v"),
+              "OK")
+        check("GET for INFO stats", c.cmd("GET", "stats:k"), "v")
+        check("INFO stats counts events, not commands",
+              stats_fields(c.cmd("INFO", "STATS")),
+              {"total_reads_processed": "4",
+               "total_writes_processed": "4"})
+        c.s.sendall(b"*1\r\n$4\r\nPING\r\n" * 2)
+        check("pipelined PINGs for INFO stats",
+              [c._read_reply(), c._read_reply()],
+              ["PONG", "PONG"])
+        check("INFO stats pipeline is one read, one write",
+              stats_fields(c.cmd("INFO", "stats")),
+              {"total_reads_processed": "6",
+               "total_writes_processed": "6"})
+        # A partial command is a read event of its own: poll INFO
+        # clients until the partial sits in the input buffer (each
+        # poll is itself one read and one write, counted here),
+        # then complete it and check the exact totals.
+        partial_stats = Client(PORT)
+        partial_stats_payload = b"*1\r\n$4\r\nPIN"
+        partial_stats.s.sendall(partial_stats_payload)
+        polls = 0
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            polls += 1
+            if stats_fields(c.cmd(
+                    "INFO", "clients")).get(
+                    "client_recent_max_input_buffer") == \
+                    str(len(partial_stats_payload)):
+                break
+            time.sleep(0.01)
+        partial_stats.s.sendall(b"G\r\n")
+        check("partial PING completes for INFO stats",
+              partial_stats._read_reply(), "PONG")
+        check("INFO stats partial command is two reads",
+              stats_fields(c.cmd("INFO", "stats")),
+              {"total_reads_processed": str(9 + polls),
+               "total_writes_processed": str(8 + polls)})
+        partial_stats.close()
+        check("CONFIG RESETSTAT zeroes INFO stats",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("INFO stats zeroed by RESETSTAT",
+              stats_fields(c.cmd("INFO", "stats")),
+              {"total_reads_processed": "1",
+               "total_writes_processed": "1"})
+        check("DEL INFO stats key cleanup",
+              c.cmd("DEL", "stats:k"), 1)
         # INFO clients: connected_clients /
         # client_recent_max_input_buffer /
         # client_recent_max_output_buffer / blocked_clients /
@@ -10451,7 +10531,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.161.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.162.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
