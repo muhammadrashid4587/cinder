@@ -1310,7 +1310,8 @@ def main():
                "total_writes_processed": "1",
                "tracking_total_keys": "0",
                "tracking_total_items": "0",
-               "tracking_total_prefixes": "0"}, True))
+               "tracking_total_prefixes": "0",
+               "unexpected_error_replies": "0"}, True))
         check("SET for INFO stats", c.cmd("SET", "stats:k", "v"),
               "OK")
         check("GET for INFO stats", c.cmd("GET", "stats:k"), "v")
@@ -1324,7 +1325,8 @@ def main():
                "total_writes_processed": "4",
                "tracking_total_keys": "0",
                "tracking_total_items": "0",
-               "tracking_total_prefixes": "0"}, True))
+               "tracking_total_prefixes": "0",
+               "unexpected_error_replies": "0"}, True))
         c.s.sendall(b"*1\r\n$4\r\nPING\r\n" * 2)
         check("pipelined PINGs for INFO stats",
               [c._read_reply(), c._read_reply()],
@@ -1339,7 +1341,8 @@ def main():
                "total_writes_processed": "6",
                "tracking_total_keys": "0",
                "tracking_total_items": "0",
-               "tracking_total_prefixes": "0"}, True))
+               "tracking_total_prefixes": "0",
+               "unexpected_error_replies": "0"}, True))
         # A partial command is a read event of its own: poll INFO
         # clients until the partial sits in the input buffer (each
         # poll is itself one read and one write, counted here),
@@ -1370,7 +1373,8 @@ def main():
                "total_writes_processed": str(8 + polls),
                "tracking_total_keys": "0",
                "tracking_total_items": "0",
-               "tracking_total_prefixes": "0"}, True))
+               "tracking_total_prefixes": "0",
+               "unexpected_error_replies": "0"}, True))
         partial_stats.close()
         check("CONFIG RESETSTAT zeroes INFO stats",
               c.cmd("CONFIG", "RESETSTAT"), "OK")
@@ -1387,7 +1391,8 @@ def main():
                "total_writes_processed": "1",
                "tracking_total_keys": "0",
                "tracking_total_items": "0",
-               "tracking_total_prefixes": "0"}, True))
+               "tracking_total_prefixes": "0",
+               "unexpected_error_replies": "0"}, True))
         check("DEL INFO stats key cleanup",
               c.cmd("DEL", "stats:k"), 1)
         # INFO stats sync counters: sync_full /
@@ -1474,7 +1479,8 @@ def main():
                "total_writes_processed": "1",
                "tracking_total_keys": "0",
                "tracking_total_items": "0",
-               "tracking_total_prefixes": "0"}, True))
+               "tracking_total_prefixes": "0",
+               "unexpected_error_replies": "0"}, True))
         # INFO stats total_error_replies: dispatched commands
         # whose reply was a top-level error, counted where
         # errorstats sees it -- a queued error at EXEC, an
@@ -1499,7 +1505,8 @@ def main():
                "instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
-               "tracking_total_prefixes"])
+               "tracking_total_prefixes",
+               "unexpected_error_replies"])
         check("INFO stats total_error_replies zeroed",
               stats_without_cycles(ter_raw),
               ({"instantaneous_ops_per_sec": "0",
@@ -1513,7 +1520,8 @@ def main():
                "total_writes_processed": "1",
                "tracking_total_keys": "0",
                "tracking_total_items": "0",
-               "tracking_total_prefixes": "0"}, True))
+               "tracking_total_prefixes": "0",
+               "unexpected_error_replies": "0"}, True))
         check("SET for total_error_replies",
               c.cmd("SET", "ter:k", "v"), "OK")
         check("INCR error for total_error_replies",
@@ -1536,6 +1544,12 @@ def main():
         check("INFO errorstats ERR matches total_error_replies",
               "errorstat_ERR:count=3" in c.cmd("INFO", "errorstats"),
               True)
+        # Those three errors were a normal client's, so they
+        # are expected: unexpected_error_replies (the subset
+        # streamed from a primary) stays 0.
+        check("INFO stats unexpected_error_replies normal errors",
+              stats_fields(c.cmd("INFO", "stats")).get(
+                  "unexpected_error_replies"), "0")
         check("DEL total_error_replies key cleanup",
               c.cmd("DEL", "ter:k"), 1)
         check("CONFIG RESETSTAT zeroes total_error_replies",
@@ -1553,7 +1567,8 @@ def main():
                "total_writes_processed": "1",
                "tracking_total_keys": "0",
                "tracking_total_items": "0",
-               "tracking_total_prefixes": "0"}, True))
+               "tracking_total_prefixes": "0",
+               "unexpected_error_replies": "0"}, True))
         # INFO stats instantaneous_ops_per_sec: a rate sampled
         # from total_commands_processed, in Redis's place ahead
         # of sync_full. It reads 0 right after RESETSTAT (the
@@ -1662,13 +1677,14 @@ def main():
         cycles_raw = c.cmd("INFO", "stats")
         check("INFO stats eventloop_cycles field order",
               [line.split(":")[0] for line in cycles_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-8:],
+               if ":" in line and not line.startswith("#")][-9:],
               ["eventloop_cycles", "eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
-               "tracking_total_prefixes"])
+               "tracking_total_prefixes",
+               "unexpected_error_replies"])
         cycles_first = int(
             stats_fields(cycles_raw)["eventloop_cycles"])
         check("INFO stats eventloop_cycles after RESETSTAT",
@@ -1726,13 +1742,14 @@ def main():
         check("INFO stats eventloop_duration_sum field order",
               [line.split(":")[0]
                for line in dur_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-7:],
+               if ":" in line and not line.startswith("#")][-8:],
               ["eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
-               "tracking_total_prefixes"])
+               "tracking_total_prefixes",
+               "unexpected_error_replies"])
         dur_first = int(stats_fields(dur_raw)
                         ["eventloop_duration_sum"])
         check("INFO stats eventloop_duration_sum after RESETSTAT",
@@ -1800,12 +1817,13 @@ def main():
         check("INFO stats eventloop_duration_cmd_sum field order",
               [line.split(":")[0]
                for line in cmd_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-6:],
+               if ":" in line and not line.startswith("#")][-7:],
               ["eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
-               "tracking_total_prefixes"])
+               "tracking_total_prefixes",
+               "unexpected_error_replies"])
         cmd_first = int(stats_fields(cmd_raw)
                         ["eventloop_duration_cmd_sum"])
         check("INFO stats eventloop_duration_cmd_sum after RESETSTAT",
@@ -1873,11 +1891,12 @@ def main():
         check("INFO stats cycles_per_sec field order",
               [line.split(":")[0]
                for line in rate_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-5:],
+               if ":" in line and not line.startswith("#")][-6:],
               ["instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
-               "tracking_total_prefixes"])
+               "tracking_total_prefixes",
+               "unexpected_error_replies"])
         rate_first = int(stats_fields(rate_raw)[
             "instantaneous_eventloop_cycles_per_sec"])
         check("INFO stats cycles_per_sec after RESETSTAT",
@@ -1947,10 +1966,11 @@ def main():
         check("INFO stats duration_usec field order",
               [line.split(":")[0]
                for line in avg_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-4:],
+               if ":" in line and not line.startswith("#")][-5:],
               ["instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
-               "tracking_total_prefixes"])
+               "tracking_total_prefixes",
+               "unexpected_error_replies"])
         check("INFO stats duration_usec after RESETSTAT",
               avg_first, 0)
         # Idle: timeout turns feed the sampler, so after a
@@ -2004,9 +2024,10 @@ def main():
         check("INFO stats tracking totals field order",
               [line.split(":")[0]
                for line in trstats_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-3:],
+               if ":" in line and not line.startswith("#")][-4:],
               ["tracking_total_keys", "tracking_total_items",
-               "tracking_total_prefixes"])
+               "tracking_total_prefixes",
+               "unexpected_error_replies"])
         check("INFO stats tracking totals start at zero",
               tracking_counts(), ("0", "0"))
         check("SET trstats keys",
@@ -11409,7 +11430,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.173.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.174.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -11525,6 +11546,43 @@ def main():
         check("repl streamed HEXPIRE", 55 <= r.cmd("HTTL", "rephash", "FIELDS", "1", "f1")[0] <= 60, True)
         check("repl streamed HMSET", r.cmd("HGETALL", "rephash"),
               ["f1", "v1", "f2", "v2", "f3", "v3"])
+        # unexpected_error_replies: the subset of the replica's
+        # total_error_replies streamed from the primary. The
+        # sync dump and live writes above all applied cleanly,
+        # and the replica's own client errors (the XADD top and
+        # HSET wrongtype checks) are expected, so it reads 0.
+        # Diverge the replica with a local write, then have the
+        # primary stream a command that succeeds there and
+        # errors here: that one counts, in both counters.
+        def repl_error_counts():
+            f = stats_fields(r.cmd("INFO", "stats"))
+            return (f.get("total_error_replies"),
+                    f.get("unexpected_error_replies"))
+
+        repl_total_before, repl_unexpected_before = \
+            repl_error_counts()
+        check("repl unexpected_error_replies starts zero",
+              repl_unexpected_before, "0")
+        check("repl divergent local SET",
+              r.cmd("SET", "repdivergent", "hello"), "OK")
+        check("repl divergent primary RPUSH",
+              p.cmd("RPUSH", "repdivergent", "x"), 1)
+        repl_counts = None
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            repl_counts = repl_error_counts()
+            if repl_counts[1] == "1":
+                break
+            time.sleep(0.1)
+        check("repl unexpected_error_replies streamed error",
+              repl_counts,
+              (str(int(repl_total_before) + 1), "1"))
+        check("repl divergent key unchanged",
+              r.cmd("GET", "repdivergent"), "hello")
+        check("CONFIG RESETSTAT zeroes unexpected on replica",
+              r.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("repl unexpected_error_replies zeroed by RESETSTAT",
+              repl_error_counts(), ("0", "0"))
         # Replication offsets: the primary counts forwarded stream bytes,
         # the replica tracks the same position, and PSYNC answers
         # FULLRESYNC (no backlog yet) then a full sync.
@@ -12033,6 +12091,9 @@ def main():
         check("INFO stats total_error_replies outside dispatch",
               stats_fields(a.cmd("INFO", "stats")).get(
                   "total_error_replies"), "0")
+        check("INFO stats unexpected_error_replies outside dispatch",
+              stats_fields(a.cmd("INFO", "stats")).get(
+                  "unexpected_error_replies"), "0")
         check("INFO commandstats rejected-only usec_per_call",
               rc["multi"]["usec_per_call"], "0.00")
         # RESETSTAT zeroes rejected_calls with the rest; a fresh

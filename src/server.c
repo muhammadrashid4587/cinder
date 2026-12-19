@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.173.0"
+#define CINDER_VERSION "0.174.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -180,6 +180,25 @@ static long long g_sync_partial_err;
    so an error whose code found that table full still counts
    here. Cumulative statistic: CONFIG RESETSTAT zeroes it. */
 static long long g_error_replies;
+/* INFO stats' unexpected_error_replies, as in Redis: the subset
+   of total_error_replies whose error came from a command no
+   client asked this node to run -- in Redis, errors from an AOF
+   load or from replication, a streamed command that should have
+   applied cleanly because it succeeded on the primary. Cinder
+   counts the replication half at the same dispatch point
+   total_error_replies uses: a dispatched top-level error while
+   g_applying_replication is set (a live streamed command, or a
+   full-sync dump command arriving over the link), so it is
+   always a subset of the total. A normal client's error -- a
+   queued command's at EXEC, an unknown name, a WRONGTYPE -- is
+   expected and counts in the total only, and errors answered
+   outside dispatch count in neither, the boundary
+   total_error_replies already draws. AOF replay keeps that
+   boundary too: replay is not a reply to anyone and counts in
+   neither counter here, where Redis also counts its AOF-load
+   errors as unexpected. Cumulative statistic: CONFIG RESETSTAT
+   zeroes it with the total. */
+static long long g_unexpected_error_replies;
 /* INFO stats' instantaneous rates, as in Redis:
    instantaneous_ops_per_sec sampled from
    total_commands_processed, and instantaneous_input_kbps /
@@ -4071,7 +4090,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            keyspace hits/misses and expired/evicted keys, and
            the connection/network and read/write-event counters,
            the replication-sync counters,
-           total_error_replies, and the
+           total_error_replies /
+           unexpected_error_replies, and the
            instantaneous-rate sample window
            -- and nothing
            else: the slow log and the latency monitor have their
@@ -4106,7 +4126,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    expired/evicted keys, and the",
                 "    connection/network and read/write-event",
                 "    counters, the replication-sync counters,",
-                "    total_error_replies, and the",
+                "    total_error_replies /",
+                "    unexpected_error_replies, and the",
                 "    instantaneous-rate sample window.",
                 "    The slow log and latency monitor keep their",
                 "    own RESETs and are not cleared.",
@@ -4183,6 +4204,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             g_sync_partial_ok = 0;
             g_sync_partial_err = 0;
             g_error_replies = 0;
+            g_unexpected_error_replies = 0;
             ops_samples_reset();
             cycles_samples_reset();
             memset(g_latency_histograms, 0,
@@ -10215,8 +10237,12 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            connections keep no read table and contribute
            to neither of the first two, and default-mode
            connections contribute no prefixes. State, not
-           statistics, like tracking_clients.
-           CONFIG RESETSTAT zeroes all nine counters and
+           statistics, like tracking_clients. Then
+           `unexpected_error_replies`, the subset of
+           total_error_replies streamed from the primary
+           (see the counter at the top of the file), in
+           Redis's place after the tracking totals.
+           CONFIG RESETSTAT zeroes all ten counters and
            clears the instantaneous-rate sample windows,
            and leaves the tracking table alone.
            Commandstats is one
@@ -10391,6 +10417,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                           "tracking_total_prefixes:%zu\r\n",
                           tracking_prefixes);
             }
+            dbuf_putf(&info,
+                      "unexpected_error_replies:%lld\r\n",
+                      g_unexpected_error_replies);
         }
         if (want_keyspace) {
             dbuf_putf(&info, "# Keyspace\r\n");
@@ -10611,8 +10640,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
    line (as a failed call when the reply is a top-level error),
    and -- when the reply is an error -- in INFO
    errorstats under the reply's wire code, in INFO stats'
-   total_error_replies, and in INFO stats'
-   eventloop_duration_cmd_sum (see the SLOWLOG and
+   total_error_replies (and in unexpected_error_replies when
+   the command was streamed from the primary), and in INFO
+   stats' eventloop_duration_cmd_sum (see the SLOWLOG and
    LATENCY sections above
    dispatch_inner). SLOWLOG itself is never slow-logged and
    LATENCY itself is never sampled, but both are histogrammed
@@ -10635,7 +10665,11 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
     if (want_slowlog) slowlog_record(argv, argc, us);
     if (want_latency) latency_record_command(us);
     int failed = errorstats_record(reply);
-    if (failed) g_error_replies++;
+    if (failed) {
+        g_error_replies++;
+        if (g_applying_replication)
+            g_unexpected_error_replies++;
+    }
     if (us > 0) g_eventloop_duration_cmd_sum += us;
     latency_histogram_record(argv[0], us, failed);
     return rc;
