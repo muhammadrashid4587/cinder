@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.177.0"
+#define CINDER_VERSION "0.178.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -65,6 +65,24 @@ static long long g_commands_processed;
    client and counts for neither, as in Redis. All three are
    cumulative statistics: CONFIG RESETSTAT zeroes them. */
 static long long g_connections_received;
+/* INFO stats' concurrent_connections_peak, as in Redis: the
+   high-water mark of the connected-client count INFO clients
+   reports as connected_clients -- normal clients only, replica
+   connections and this node's outbound link to its primary
+   excluded, a connection already marked dead awaiting the
+   sweep no longer counted (see connected_clients_count).
+   Updated where a normal client can raise that count: in the
+   accept loop, right after the new connection joins the table,
+   so a client that connects and disconnects between two INFO
+   calls still moves the peak, and a connection that later
+   becomes a replica (SYNC/PSYNC) was a normal client when it
+   was accepted and counts then, though it drops out of
+   connected_clients once marked a replica. The outbound
+   replication link is dialed, not accepted, and never counts.
+   CONFIG RESETSTAT resets it to the connected-client count at
+   the reset, as in Redis, not to 0: the clients still connected
+   are the peak of the new window until more arrive. */
+static long long g_concurrent_connections_peak;
 static long long g_net_input_bytes;
 static long long g_net_output_bytes;
 /* INFO stats' total_net_repl_input_bytes /
@@ -887,6 +905,7 @@ static size_t g_deferred_count; /* replies parked across all clients;
                                    queue below; INFO reads it here */
 static int repl_is_replica(void);
 static size_t repl_connected_replicas(void);
+static size_t connected_clients_count(void);
 static void info_clients_counts(size_t *connected, size_t *blocked,
                                 size_t *recent_max_input_buffer,
                                 size_t *recent_max_output_buffer,
@@ -4190,7 +4209,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            total_error_replies /
            unexpected_error_replies /
            dump_payload_sanitizations, and the
-           instantaneous-rate sample window
+           instantaneous-rate sample window, and resets
+           concurrent_connections_peak to the current
+           connected-client count
            -- and nothing
            else: the slow log and the latency monitor have their
            own RESETs, and uptime, key count, replication offsets
@@ -4229,7 +4250,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    total_error_replies /",
                 "    unexpected_error_replies /",
                 "    dump_payload_sanitizations, and the",
-                "    instantaneous-rate sample window.",
+                "    instantaneous-rate sample window, and",
+                "    resets concurrent_connections_peak to",
+                "    the current connected-client count.",
                 "    The slow log and latency monitor keep their",
                 "    own RESETs and are not cleared.",
                 "REWRITE",
@@ -4309,6 +4332,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             g_error_replies = 0;
             g_unexpected_error_replies = 0;
             g_dump_payload_sanitizations = 0;
+            g_concurrent_connections_peak =
+                (long long)connected_clients_count();
             ops_samples_reset();
             cycles_samples_reset();
             memset(g_latency_histograms, 0,
@@ -10360,10 +10385,17 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            section (same sampler comment), so normal client
            traffic moves the total rates and not these, a
            primary's streamed writes are its output rate,
-           and a replica's are its input rate.
-           CONFIG RESETSTAT zeroes all thirteen counters and
+           and a replica's are its input rate, then
+           `concurrent_connections_peak`, the high-water
+           mark of connected_clients, updated in the accept
+           loop (see the counter at the top of the file), so
+           a replica connection counts at accept, while it is
+           still a normal client, and the outbound link to a
+           primary never counts.
+           CONFIG RESETSTAT zeroes all thirteen counters,
            clears the instantaneous-rate sample windows,
-           and leaves the tracking table alone.
+           resets the peak to the current connected-client
+           count, and leaves the tracking table alone.
            Commandstats is one
            `cmdstat_<command>` line per command with recorded
            calls, in COMMAND-table order,
@@ -10561,6 +10593,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                           instantaneous_output_repl_kbps(
                               repl_now));
             }
+            dbuf_putf(&info,
+                      "concurrent_connections_peak:%lld\r\n",
+                      g_concurrent_connections_peak);
         }
         if (want_keyspace) {
             dbuf_putf(&info, "# Keyspace\r\n");
@@ -11946,6 +11981,22 @@ static size_t repl_connected_replicas(void) {
     size_t n = 0;
     for (size_t i = 0; i < g_nclients; i++)
         if (g_clients[i].is_replica) n++;
+    return n;
+}
+
+/* The connected_clients count on its own -- normal clients
+   only, replica connections, the outbound link to the primary,
+   and connections already marked dead awaiting the sweep
+   excluded, the same exclusions info_clients_counts applies.
+   concurrent_connections_peak is this count's high-water mark:
+   the accept loop raises the peak to it after each accept, and
+   CONFIG RESETSTAT resets the peak to it. */
+static size_t connected_clients_count(void) {
+    size_t n = 0;
+    for (size_t i = 0; i < g_nclients; i++)
+        if (!g_clients[i].dead && !g_clients[i].is_replica &&
+            !g_clients[i].is_repl_link)
+            n++;
     return n;
 }
 
@@ -14596,6 +14647,23 @@ int main(int argc, char **argv) {
                         set_nonblocking(cfd);
                         set_tcp_nodelay(cfd);
                         client_add(cfd);
+                        /* A new normal client is the one
+                           moment connected_clients can rise,
+                           so the peak is raised here, not
+                           sampled at INFO: a client gone
+                           before the next INFO still counts.
+                           (If client_add ran out of memory it
+                           closed the socket and added nothing,
+                           and the count is unchanged.) */
+                        {
+                            long long connected_now =
+                                (long long)
+                                    connected_clients_count();
+                            if (connected_now >
+                                g_concurrent_connections_peak)
+                                g_concurrent_connections_peak =
+                                    connected_now;
+                        }
                     }
                 }
                 continue;

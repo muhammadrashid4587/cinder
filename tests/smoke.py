@@ -1250,10 +1250,18 @@ def main():
             # instantaneous_eventloop_cycles_per_sec is a
             # sampled rate, and
             # instantaneous_eventloop_duration_usec is a
-            # sampled average; pin cycles as an integer of at
-            # least 1 and the durations, the rate, and the
-            # average as non-negative integers, and compare
-            # every other field exactly.
+            # sampled average, and
+            # concurrent_connections_peak is a high-water
+            # mark over the server's whole history (or since
+            # the last RESETSTAT, which resets it to the
+            # count then connected), so its exact value
+            # depends on which clients have overlapped; pin
+            # cycles and the peak as integers of at least 1
+            # (the asking client itself) and the durations,
+            # the rate, and the average as non-negative
+            # integers, and compare every other field exactly.
+            # The peak's exact moves are pinned by the
+            # dedicated checks below.
             fields = stats_fields(raw)
             cycles = fields.pop("eventloop_cycles", "")
             duration = fields.pop("eventloop_duration_sum", "")
@@ -1263,12 +1271,16 @@ def main():
                 "instantaneous_eventloop_cycles_per_sec", "")
             duration_avg = fields.pop(
                 "instantaneous_eventloop_duration_usec", "")
+            peak = fields.pop(
+                "concurrent_connections_peak", "")
             return fields, (cycles.isdigit()
                             and int(cycles) >= 1
                             and duration.isdigit()
                             and cmd_duration.isdigit()
                             and cycles_rate.isdigit()
-                            and duration_avg.isdigit())
+                            and duration_avg.isdigit()
+                            and peak.isdigit()
+                            and int(peak) >= 1)
 
         def stats_without_ops(raw):
             # The instantaneous rates are sampled, so away from
@@ -1420,6 +1432,70 @@ def main():
                "instantaneous_output_repl_kbps": "0.00"}, True))
         check("DEL INFO stats key cleanup",
               c.cmd("DEL", "stats:k"), 1)
+        # INFO stats concurrent_connections_peak: the
+        # high-water mark of connected_clients (normal
+        # clients only), last in the field order, updated
+        # where a client is accepted rather than sampled at
+        # INFO, so a client gone before the next INFO still
+        # counts. RESETSTAT resets it to the count connected
+        # at the reset, not to 0. Poll connected_clients to
+        # synchronise with the server's accept/sweep before
+        # each exact reading.
+        def connected_clients():
+            return stats_fields(c.cmd(
+                "INFO", "clients")).get("connected_clients")
+
+        def wait_connected(want):
+            deadline = time.time() + 5.0
+            got = None
+            while time.time() < deadline:
+                got = connected_clients()
+                if got == want:
+                    break
+                time.sleep(0.01)
+            return got
+
+        def connections_peak():
+            return stats_fields(c.cmd(
+                "INFO", "stats")).get(
+                    "concurrent_connections_peak")
+
+        check("peak test starts with one client",
+              wait_connected("1"), "1")
+        check("CONFIG RESETSTAT for connections peak",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("connections peak resets to current count",
+              connections_peak(), "1")
+        peak_extra1 = Client(PORT)
+        peak_extra2 = Client(PORT)
+        check("peak test three clients connected",
+              wait_connected("3"), "3")
+        check("connections peak rises with clients",
+              connections_peak(), "3")
+        peak_extra1.close()
+        peak_extra2.close()
+        check("peak test back to one client",
+              wait_connected("1"), "1")
+        check("connections peak survives disconnects",
+              connections_peak(), "3")
+        peak_extra1 = Client(PORT)
+        check("peak test two clients connected",
+              wait_connected("2"), "2")
+        check("connections peak not lowered by fewer clients",
+              connections_peak(), "3")
+        check("CONFIG RESETSTAT peak with two connected",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("connections peak reset to two",
+              connections_peak(), "2")
+        peak_extra1.close()
+        check("peak test one client again",
+              wait_connected("1"), "1")
+        check("connections peak holds after reset window",
+              connections_peak(), "2")
+        check("CONFIG RESETSTAT peak back to one",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("connections peak reset to one",
+              connections_peak(), "1")
         # INFO stats sync counters: sync_full /
         # sync_partial_ok / sync_partial_err, counted where
         # SYNC/PSYNC decide. PSYNC ? -1 and SYNC are explicit
@@ -1541,7 +1617,8 @@ def main():
                "total_net_repl_input_bytes",
                "total_net_repl_output_bytes",
                "instantaneous_input_repl_kbps",
-               "instantaneous_output_repl_kbps"])
+               "instantaneous_output_repl_kbps",
+               "concurrent_connections_peak"])
         check("INFO stats total_error_replies zeroed",
               stats_without_cycles(ter_raw),
               ({"instantaneous_ops_per_sec": "0",
@@ -1722,7 +1799,7 @@ def main():
         cycles_raw = c.cmd("INFO", "stats")
         check("INFO stats eventloop_cycles field order",
               [line.split(":")[0] for line in cycles_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-14:],
+               if ":" in line and not line.startswith("#")][-15:],
               ["eventloop_cycles", "eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
@@ -1734,7 +1811,8 @@ def main():
                "total_net_repl_input_bytes",
                "total_net_repl_output_bytes",
                "instantaneous_input_repl_kbps",
-               "instantaneous_output_repl_kbps"])
+               "instantaneous_output_repl_kbps",
+               "concurrent_connections_peak"])
         cycles_first = int(
             stats_fields(cycles_raw)["eventloop_cycles"])
         check("INFO stats eventloop_cycles after RESETSTAT",
@@ -1792,7 +1870,7 @@ def main():
         check("INFO stats eventloop_duration_sum field order",
               [line.split(":")[0]
                for line in dur_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-13:],
+               if ":" in line and not line.startswith("#")][-14:],
               ["eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
@@ -1804,7 +1882,8 @@ def main():
                "total_net_repl_input_bytes",
                "total_net_repl_output_bytes",
                "instantaneous_input_repl_kbps",
-               "instantaneous_output_repl_kbps"])
+               "instantaneous_output_repl_kbps",
+               "concurrent_connections_peak"])
         dur_first = int(stats_fields(dur_raw)
                         ["eventloop_duration_sum"])
         check("INFO stats eventloop_duration_sum after RESETSTAT",
@@ -1872,7 +1951,7 @@ def main():
         check("INFO stats eventloop_duration_cmd_sum field order",
               [line.split(":")[0]
                for line in cmd_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-12:],
+               if ":" in line and not line.startswith("#")][-13:],
               ["eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
@@ -1883,7 +1962,8 @@ def main():
                "total_net_repl_input_bytes",
                "total_net_repl_output_bytes",
                "instantaneous_input_repl_kbps",
-               "instantaneous_output_repl_kbps"])
+               "instantaneous_output_repl_kbps",
+               "concurrent_connections_peak"])
         cmd_first = int(stats_fields(cmd_raw)
                         ["eventloop_duration_cmd_sum"])
         check("INFO stats eventloop_duration_cmd_sum after RESETSTAT",
@@ -1951,7 +2031,7 @@ def main():
         check("INFO stats cycles_per_sec field order",
               [line.split(":")[0]
                for line in rate_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-11:],
+               if ":" in line and not line.startswith("#")][-12:],
               ["instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
@@ -1961,7 +2041,8 @@ def main():
                "total_net_repl_input_bytes",
                "total_net_repl_output_bytes",
                "instantaneous_input_repl_kbps",
-               "instantaneous_output_repl_kbps"])
+               "instantaneous_output_repl_kbps",
+               "concurrent_connections_peak"])
         rate_first = int(stats_fields(rate_raw)[
             "instantaneous_eventloop_cycles_per_sec"])
         check("INFO stats cycles_per_sec after RESETSTAT",
@@ -2031,7 +2112,7 @@ def main():
         check("INFO stats duration_usec field order",
               [line.split(":")[0]
                for line in avg_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-10:],
+               if ":" in line and not line.startswith("#")][-11:],
               ["instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
                "tracking_total_prefixes",
@@ -2040,7 +2121,8 @@ def main():
                "total_net_repl_input_bytes",
                "total_net_repl_output_bytes",
                "instantaneous_input_repl_kbps",
-               "instantaneous_output_repl_kbps"])
+               "instantaneous_output_repl_kbps",
+               "concurrent_connections_peak"])
         check("INFO stats duration_usec after RESETSTAT",
               avg_first, 0)
         # Idle: timeout turns feed the sampler, so after a
@@ -2094,7 +2176,7 @@ def main():
         check("INFO stats tracking totals field order",
               [line.split(":")[0]
                for line in trstats_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-9:],
+               if ":" in line and not line.startswith("#")][-10:],
               ["tracking_total_keys", "tracking_total_items",
                "tracking_total_prefixes",
                "unexpected_error_replies",
@@ -2102,7 +2184,8 @@ def main():
                "total_net_repl_input_bytes",
                "total_net_repl_output_bytes",
                "instantaneous_input_repl_kbps",
-               "instantaneous_output_repl_kbps"])
+               "instantaneous_output_repl_kbps",
+               "concurrent_connections_peak"])
         check("INFO stats tracking totals start at zero",
               tracking_counts(), ("0", "0"))
         check("SET trstats keys",
@@ -2299,13 +2382,14 @@ def main():
         check("INFO stats dump sanitizations field order",
               [line.split(":")[0]
                for line in dps_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-6:],
+               if ":" in line and not line.startswith("#")][-7:],
               ["unexpected_error_replies",
                "dump_payload_sanitizations",
                "total_net_repl_input_bytes",
                "total_net_repl_output_bytes",
                "instantaneous_input_repl_kbps",
-               "instantaneous_output_repl_kbps"])
+               "instantaneous_output_repl_kbps",
+               "concurrent_connections_peak"])
         check("INFO stats dump sanitizations start at zero",
               sanitizations(), "0")
         check("SET dps source", c.cmd("SET", "dps:src", "hello"),
@@ -11613,7 +11697,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.177.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.178.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -11651,6 +11735,29 @@ def main():
         time.sleep(0.1)  # repgone expires before the sync: it must not appear
         replica = start_server(port=7778, data_dir=repl_replica_dir)
         r = Client(7778)
+        # concurrent_connections_peak boundary: on the
+        # replica-to-be, RESETSTAT with only r connected
+        # resets the peak to 1; the outbound link REPLICAOF
+        # then dials is not a client and must not raise it.
+        # On the primary, the replica connection arrives as
+        # a normal client and counts at accept (p plus it),
+        # then drops out of connected_clients once it is
+        # marked a replica, the peak keeping the 2.
+        deadline = time.time() + 5
+        repl_connected = None
+        while time.time() < deadline:
+            repl_connected = stats_fields(r.cmd(
+                "INFO", "clients")).get("connected_clients")
+            if repl_connected == "1":
+                break
+            time.sleep(0.01)
+        check("repl peak test one client on replica",
+              repl_connected, "1")
+        check("CONFIG RESETSTAT peak on replica",
+              r.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("repl connections peak before REPLICAOF",
+              stats_fields(r.cmd("INFO", "stats")).get(
+                  "concurrent_connections_peak"), "1")
         check("repl INFO master role", "role:master" in p.cmd("INFO"), True)
         check("repl REPLICAOF", r.cmd("REPLICAOF", "127.0.0.1", "7777"), "OK")
         check("repl REPLICAOF bad port", r.cmd("REPLICAOF", "127.0.0.1", "99999"),
@@ -11690,6 +11797,15 @@ def main():
         check("repl sync stream wrongtype", r.cmd("HSET", "repstream", "a", "1"), wrongtype)
         check("repl INFO replica role", "role:replica" in r.cmd("INFO"), True)
         check("repl INFO replicas", "connected_replicas:1" in p.cmd("INFO"), True)
+        check("repl connections peak link not a client",
+              stats_fields(r.cmd("INFO", "stats")).get(
+                  "concurrent_connections_peak"), "1")
+        check("repl connected clients primary excludes replica",
+              stats_fields(p.cmd("INFO", "clients")).get(
+                  "connected_clients"), "1")
+        check("repl connections peak primary counted accept",
+              stats_fields(p.cmd("INFO", "stats")).get(
+                  "concurrent_connections_peak"), "2")
         # Live writes stream after the sync.
         check("repl live SET", p.cmd("SET", "newkey", "live"), "OK")
         check("repl live XADD", p.cmd("XADD", "repstream", "1000-3", "f3", "v3"), "1000-3")
@@ -11916,9 +12032,10 @@ def main():
         check("INFO stats repl kbps field order",
               [line.split(":")[0]
                for line in repl_kbps_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-2:],
+               if ":" in line and not line.startswith("#")][-3:],
               ["instantaneous_input_repl_kbps",
-               "instantaneous_output_repl_kbps"])
+               "instantaneous_output_repl_kbps",
+               "concurrent_connections_peak"])
         check("repl kbps zeroed primary",
               repl_kbps(p), (0.0, 0.0))
         check("repl kbps zeroed replica",
