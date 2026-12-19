@@ -1240,6 +1240,15 @@ def main():
                     fields[k] = v
             return fields
 
+        def stats_without_ops(raw):
+            # instantaneous_ops_per_sec is a sampled rate, so
+            # away from a RESETSTAT its exact value depends on
+            # timing; pin that it is a non-negative integer and
+            # compare every other field exactly.
+            fields = stats_fields(raw)
+            ops = fields.pop("instantaneous_ops_per_sec", "")
+            return fields, ops.isdigit()
+
         check("INFO stats canonical order",
               info_sections(c.cmd("INFO", "stats", "server")),
               ["Server", "Stats"])
@@ -1250,7 +1259,8 @@ def main():
               info_sections(stats_raw), ["Stats"])
         check("INFO stats after RESETSTAT",
               stats_fields(stats_raw),
-              {"sync_full": "0",
+              {"instantaneous_ops_per_sec": "0",
+               "sync_full": "0",
                "sync_partial_ok": "0",
                "sync_partial_err": "0",
                "total_error_replies": "0",
@@ -1260,25 +1270,25 @@ def main():
               "OK")
         check("GET for INFO stats", c.cmd("GET", "stats:k"), "v")
         check("INFO stats counts events, not commands",
-              stats_fields(c.cmd("INFO", "STATS")),
-              {"sync_full": "0",
+              stats_without_ops(c.cmd("INFO", "STATS")),
+              ({"sync_full": "0",
                "sync_partial_ok": "0",
                "sync_partial_err": "0",
                "total_error_replies": "0",
                "total_reads_processed": "4",
-               "total_writes_processed": "4"})
+               "total_writes_processed": "4"}, True))
         c.s.sendall(b"*1\r\n$4\r\nPING\r\n" * 2)
         check("pipelined PINGs for INFO stats",
               [c._read_reply(), c._read_reply()],
               ["PONG", "PONG"])
         check("INFO stats pipeline is one read, one write",
-              stats_fields(c.cmd("INFO", "stats")),
-              {"sync_full": "0",
+              stats_without_ops(c.cmd("INFO", "stats")),
+              ({"sync_full": "0",
                "sync_partial_ok": "0",
                "sync_partial_err": "0",
                "total_error_replies": "0",
                "total_reads_processed": "6",
-               "total_writes_processed": "6"})
+               "total_writes_processed": "6"}, True))
         # A partial command is a read event of its own: poll INFO
         # clients until the partial sits in the input buffer (each
         # poll is itself one read and one write, counted here),
@@ -1300,19 +1310,20 @@ def main():
         check("partial PING completes for INFO stats",
               partial_stats._read_reply(), "PONG")
         check("INFO stats partial command is two reads",
-              stats_fields(c.cmd("INFO", "stats")),
-              {"sync_full": "0",
+              stats_without_ops(c.cmd("INFO", "stats")),
+              ({"sync_full": "0",
                "sync_partial_ok": "0",
                "sync_partial_err": "0",
                "total_error_replies": "0",
                "total_reads_processed": str(9 + polls),
-               "total_writes_processed": str(8 + polls)})
+               "total_writes_processed": str(8 + polls)}, True))
         partial_stats.close()
         check("CONFIG RESETSTAT zeroes INFO stats",
               c.cmd("CONFIG", "RESETSTAT"), "OK")
         check("INFO stats zeroed by RESETSTAT",
               stats_fields(c.cmd("INFO", "stats")),
-              {"sync_full": "0",
+              {"instantaneous_ops_per_sec": "0",
+               "sync_full": "0",
                "sync_partial_ok": "0",
                "sync_partial_err": "0",
                "total_error_replies": "0",
@@ -1393,7 +1404,8 @@ def main():
               c.cmd("CONFIG", "RESETSTAT"), "OK")
         check("INFO stats sync counters zeroed by RESETSTAT",
               stats_fields(c.cmd("INFO", "stats")),
-              {"sync_full": "0",
+              {"instantaneous_ops_per_sec": "0",
+               "sync_full": "0",
                "sync_partial_ok": "0",
                "sync_partial_err": "0",
                "total_error_replies": "0",
@@ -1412,12 +1424,14 @@ def main():
         check("INFO stats total_error_replies field order",
               [line.split(":")[0] for line in ter_raw.split("\r\n")
                if ":" in line and not line.startswith("#")],
-              ["sync_full", "sync_partial_ok", "sync_partial_err",
+              ["instantaneous_ops_per_sec", "sync_full",
+               "sync_partial_ok", "sync_partial_err",
                "total_error_replies", "total_reads_processed",
                "total_writes_processed"])
         check("INFO stats total_error_replies zeroed",
               stats_fields(ter_raw),
-              {"sync_full": "0",
+              {"instantaneous_ops_per_sec": "0",
+               "sync_full": "0",
                "sync_partial_ok": "0",
                "sync_partial_err": "0",
                "total_error_replies": "0",
@@ -1451,12 +1465,60 @@ def main():
               c.cmd("CONFIG", "RESETSTAT"), "OK")
         check("INFO stats total_error_replies zeroed again",
               stats_fields(c.cmd("INFO", "stats")),
-              {"sync_full": "0",
+              {"instantaneous_ops_per_sec": "0",
+               "sync_full": "0",
                "sync_partial_ok": "0",
                "sync_partial_err": "0",
                "total_error_replies": "0",
                "total_reads_processed": "1",
                "total_writes_processed": "1"})
+        # INFO stats instantaneous_ops_per_sec: a rate sampled
+        # from total_commands_processed, in Redis's place ahead
+        # of sync_full. It reads 0 right after RESETSTAT (the
+        # sample window is cleared with the counter, and the
+        # asking INFO alone does not span the 100 ms minimum
+        # window), rises under a burst once the window has
+        # spanned that minimum, is cleared back to 0 by
+        # RESETSTAT, and decays to 0 once the samples age out
+        # of the 1.6 s window on an idle server.
+        def ops_per_sec():
+            return int(stats_fields(
+                c.cmd("INFO", "stats"))["instantaneous_ops_per_sec"])
+
+        def ping_burst(n):
+            c.s.sendall(b"*1\r\n$4\r\nPING\r\n" * n)
+            return [c._read_reply() for _ in range(n)]
+
+        check("CONFIG RESETSTAT for instantaneous_ops_per_sec",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        ops_raw = c.cmd("INFO", "stats")
+        check("INFO stats instantaneous_ops_per_sec field order",
+              [line.split(":")[0] for line in ops_raw.split("\r\n")
+               if ":" in line and not line.startswith("#")][0],
+              "instantaneous_ops_per_sec")
+        check("INFO stats instantaneous_ops_per_sec zeroed",
+              stats_fields(ops_raw)["instantaneous_ops_per_sec"],
+              "0")
+        time.sleep(0.2)
+        check("PING burst for instantaneous_ops_per_sec",
+              ping_burst(100), ["PONG"] * 100)
+        check("INFO stats instantaneous_ops_per_sec under burst",
+              ops_per_sec() > 50, True)
+        check("CONFIG RESETSTAT clears instantaneous_ops_per_sec",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("INFO stats instantaneous_ops_per_sec cleared",
+              stats_fields(c.cmd("INFO", "stats"))
+              ["instantaneous_ops_per_sec"], "0")
+        time.sleep(0.2)
+        check("PING burst again for instantaneous_ops_per_sec",
+              ping_burst(100), ["PONG"] * 100)
+        check("INFO stats instantaneous_ops_per_sec rises again",
+              ops_per_sec() > 50, True)
+        time.sleep(1.75)
+        check("INFO stats instantaneous_ops_per_sec decays idle",
+              ops_per_sec(), 0)
+        check("CONFIG RESETSTAT after instantaneous_ops_per_sec",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
         # INFO clients: connected_clients /
         # client_recent_max_input_buffer /
         # client_recent_max_output_buffer / blocked_clients /
@@ -10688,7 +10750,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.164.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.165.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
