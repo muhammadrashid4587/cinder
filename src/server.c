@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.181.0"
+#define CINDER_VERSION "0.182.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -575,6 +575,12 @@ static ThreadPool *g_pool;
 static int g_nthreads = 1; /* worker threads; --threads, default 1 */
 static pthread_mutex_t g_bgsave_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_bgsave_in_progress;
+static long long g_bgsave_started_ms; /* epoch ms when the
+    in-flight BGSAVE began (before serializing, the same clock
+    rdb_last_bgsave_time_sec measures), 0 = none in flight.
+    INFO stats' rdb_current_bgsave_time_sec is its age in whole
+    seconds while a save runs, -1 when none does, as in Redis.
+    Guarded by g_bgsave_mu with the rest of the save status. */
 static int g_bgsave_last_status; /* 0 = none yet, 1 = ok, -1 = error */
 static long long g_bgsave_last_ms; /* epoch ms of the last finished save, 0 = never */
 static long long g_rdb_last_save_time; /* epoch seconds of the last
@@ -645,6 +651,7 @@ static void bgsave_run(void *arg) {
     free(job);
     pthread_mutex_lock(&g_bgsave_mu);
     g_bgsave_in_progress = 0;
+    g_bgsave_started_ms = 0;
     g_bgsave_last_status = rc == 0 ? 1 : -1;
     g_bgsave_last_ms = finished_ms;
     g_rdb_last_bgsave_time_sec =
@@ -666,7 +673,8 @@ static void bgsave_run(void *arg) {
 static void bgsave_info(int *in_progress, int *last_status, long long *last_ms,
                         long long *last_save_sec, long long *rdb_saves,
                         long long *changes_since_last_save,
-                        long long *last_bgsave_time_sec) {
+                        long long *last_bgsave_time_sec,
+                        long long *current_bgsave_time_sec) {
     pthread_mutex_lock(&g_bgsave_mu);
     *in_progress = g_bgsave_in_progress;
     *last_status = g_bgsave_last_status;
@@ -676,6 +684,17 @@ static void bgsave_info(int *in_progress, int *last_status, long long *last_ms,
     *changes_since_last_save =
         g_rdb_dirty - g_rdb_dirty_at_last_save;
     *last_bgsave_time_sec = g_rdb_last_bgsave_time_sec;
+    /* -1 when no background save is in flight, as in Redis;
+       otherwise the in-flight save's age in whole seconds,
+       from the same pre-serialize start its eventual
+       rdb_last_bgsave_time_sec will measure. A synchronous
+       SAVE is never in flight here and reads -1. */
+    *current_bgsave_time_sec =
+        (g_bgsave_in_progress && g_bgsave_started_ms > 0)
+            ? (now_ms() - g_bgsave_started_ms) / 1000
+            : -1;
+    if (*current_bgsave_time_sec < -1)
+        *current_bgsave_time_sec = 0;
     pthread_mutex_unlock(&g_bgsave_mu);
 }
 
@@ -4287,8 +4306,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            -- and nothing
            else: the slow log and the latency monitor have their
            own RESETs, and uptime, key count, replication offsets,
-           last-save state, rdb_changes_since_last_save and
-           rdb_last_bgsave_time_sec are state, not
+           last-save state, rdb_changes_since_last_save,
+           rdb_last_bgsave_time_sec and
+           rdb_current_bgsave_time_sec are state, not
            statistics. REWRITE
            stays an honest error: there is no config file to
            rewrite (settings come from the command line and do not
@@ -4330,8 +4350,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    the current connected-client count.",
                 "    The slow log and latency monitor keep their",
                 "    own RESETs and are not cleared, and",
-                "    rdb_changes_since_last_save and",
-                "    rdb_last_bgsave_time_sec stand: they are",
+                "    rdb_changes_since_last_save,",
+                "    rdb_last_bgsave_time_sec and",
+                "    rdb_current_bgsave_time_sec stand: they are",
                 "    persistence state, not statistics.",
                 "REWRITE",
                 "    Not supported: cinder has no config file to rewrite.",
@@ -10488,15 +10509,19 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            then `rdb_last_bgsave_time_sec`, how long the last
            BGSAVE took in whole seconds (serialize plus the
            worker's write), -1 until one finishes, a
-           synchronous SAVE not moving it (same block).
+           synchronous SAVE not moving it (same block), then
+           `rdb_current_bgsave_time_sec`, the in-flight
+           BGSAVE's age in whole seconds from that same
+           start, -1 when none is in flight.
            CONFIG RESETSTAT zeroes all fourteen counters,
            clears the instantaneous-rate sample windows,
            resets the peak to the current connected-client
            count, and leaves the tracking table,
-           rdb_changes_since_last_save and
-           rdb_last_bgsave_time_sec alone -- the latter two
-           are persistence state, not statistics, as in
-           Redis.
+           rdb_changes_since_last_save,
+           rdb_last_bgsave_time_sec and
+           rdb_current_bgsave_time_sec alone -- the latter
+           three are persistence state, not statistics, as
+           in Redis.
            Commandstats is one
            `cmdstat_<command>` line per command with recorded
            calls, in COMMAND-table order,
@@ -10571,11 +10596,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 int in_progress = 0, last_status = 0;
                 long long last_ms = 0, last_save_sec = 0, rdb_saves = 0,
                     changes_since_last_save = 0,
-                    last_bgsave_time_sec = -1;
+                    last_bgsave_time_sec = -1,
+                    current_bgsave_time_sec = -1;
                 bgsave_info(&in_progress, &last_status, &last_ms,
                             &last_save_sec, &rdb_saves,
                             &changes_since_last_save,
-                            &last_bgsave_time_sec);
+                            &last_bgsave_time_sec,
+                            &current_bgsave_time_sec);
                 dbuf_putf(&info, "bgsave_in_progress:%d\r\n", in_progress);
                 dbuf_putf(&info, "last_bgsave_status:%s\r\n",
                           last_status == 0 ? "none" : last_status == 1 ? "ok" : "error");
@@ -10706,11 +10733,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 int in_progress = 0, last_status = 0;
                 long long last_ms = 0, last_save_sec = 0, rdb_saves = 0,
                     changes_since_last_save = 0,
-                    last_bgsave_time_sec = -1;
+                    last_bgsave_time_sec = -1,
+                    current_bgsave_time_sec = -1;
                 bgsave_info(&in_progress, &last_status, &last_ms,
                             &last_save_sec, &rdb_saves,
                             &changes_since_last_save,
-                            &last_bgsave_time_sec);
+                            &last_bgsave_time_sec,
+                            &current_bgsave_time_sec);
                 dbuf_putf(&info, "rdb_saves:%lld\r\n", rdb_saves);
                 dbuf_putf(&info,
                           "rdb_changes_since_last_save:%lld\r\n",
@@ -10718,6 +10747,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 dbuf_putf(&info,
                           "rdb_last_bgsave_time_sec:%lld\r\n",
                           last_bgsave_time_sec);
+                dbuf_putf(&info,
+                          "rdb_current_bgsave_time_sec:%lld\r\n",
+                          current_bgsave_time_sec);
             }
         }
         if (want_keyspace) {
@@ -10886,16 +10918,20 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
         int in_progress = 0, last_status = 0;
         long long last_ms = 0, last_save_sec = 0, rdb_saves = 0,
             changes_since_last_save = 0,
-            last_bgsave_time_sec = -1;
+            last_bgsave_time_sec = -1,
+            current_bgsave_time_sec = -1;
         bgsave_info(&in_progress, &last_status, &last_ms,
                     &last_save_sec, &rdb_saves,
                     &changes_since_last_save,
-                    &last_bgsave_time_sec);
+                    &last_bgsave_time_sec,
+                    &current_bgsave_time_sec);
         if (in_progress)
             return dbuf_error(reply, "background save already in progress"), 0;
         /* The BGSAVE's clock starts here, before serializing:
            rdb_last_bgsave_time_sec covers the whole background
-           save, not just the worker's write. */
+           save, not just the worker's write, and
+           rdb_current_bgsave_time_sec ages from this same
+           start while the worker runs. */
         long long bgsave_started_ms = now_ms();
         /* Serialize on the event-loop thread: the snapshot is a
            consistent picture of the store, and the worker only ever
@@ -10918,10 +10954,12 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
         snprintf(job->path, sizeof(job->path), "%s", g_rdb_path);
         pthread_mutex_lock(&g_bgsave_mu);
         g_bgsave_in_progress = 1;
+        g_bgsave_started_ms = bgsave_started_ms;
         pthread_mutex_unlock(&g_bgsave_mu);
         if (tp_submit(g_pool, bgsave_run, job) < 0) {
             pthread_mutex_lock(&g_bgsave_mu);
             g_bgsave_in_progress = 0;
+            g_bgsave_started_ms = 0;
             pthread_mutex_unlock(&g_bgsave_mu);
             free(job->data);
             free(job);
@@ -10940,11 +10978,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
         int in_progress = 0, last_status = 0;
         long long last_ms = 0, last_save_sec = 0, rdb_saves = 0,
             changes_since_last_save = 0,
-            last_bgsave_time_sec = -1;
+            last_bgsave_time_sec = -1,
+            current_bgsave_time_sec = -1;
         bgsave_info(&in_progress, &last_status, &last_ms,
                     &last_save_sec, &rdb_saves,
                     &changes_since_last_save,
-                    &last_bgsave_time_sec);
+                    &last_bgsave_time_sec,
+                    &current_bgsave_time_sec);
         dbuf_int(reply, last_save_sec);
         return 0;
     }
