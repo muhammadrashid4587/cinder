@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.178.0"
+#define CINDER_VERSION "0.179.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -582,6 +582,16 @@ static long long g_rdb_last_save_time; /* epoch seconds of the last
     g_bgsave_last_ms, which records when the last background save
     finished either way, this only moves on a save that actually
     landed, matching real Redis `rdb_last_save_time`. */
+static long long g_rdb_saves; /* INFO stats' rdb_saves, as in Redis:
+    completed snapshot saves -- a SAVE that wrote dump.rdb, or a
+    BGSAVE whose worker landed it -- since startup or the last
+    CONFIG RESETSTAT, which zeroes it with the other cumulative
+    statistics (last-save state itself is state and stands). A
+    save that fails, a BGSAVE refused while one is in progress,
+    and the snapshot a replica receives over the replication link
+    (loaded, not saved here) count nothing. Guarded by
+    g_bgsave_mu with the rest of the save status block, since the
+    BGSAVE worker is one of the two places that increments it. */
 
 typedef struct {
     char *data; /* serialized snapshot bytes; the worker frees them */
@@ -598,7 +608,10 @@ static void bgsave_run(void *arg) {
     g_bgsave_in_progress = 0;
     g_bgsave_last_status = rc == 0 ? 1 : -1;
     g_bgsave_last_ms = now_ms();
-    if (rc == 0) g_rdb_last_save_time = now_ms() / 1000;
+    if (rc == 0) {
+        g_rdb_last_save_time = now_ms() / 1000;
+        g_rdb_saves++;
+    }
     pthread_mutex_unlock(&g_bgsave_mu);
     printf("cinder: background save %s\n", rc == 0 ? "finished" : "failed");
     fflush(stdout);
@@ -606,12 +619,13 @@ static void bgsave_run(void *arg) {
 
 /* Copy the background-save status out from under the mutex. */
 static void bgsave_info(int *in_progress, int *last_status, long long *last_ms,
-                        long long *last_save_sec) {
+                        long long *last_save_sec, long long *rdb_saves) {
     pthread_mutex_lock(&g_bgsave_mu);
     *in_progress = g_bgsave_in_progress;
     *last_status = g_bgsave_last_status;
     *last_ms = g_bgsave_last_ms;
     *last_save_sec = g_rdb_last_save_time;
+    *rdb_saves = g_rdb_saves;
     pthread_mutex_unlock(&g_bgsave_mu);
 }
 
@@ -4209,9 +4223,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            total_error_replies /
            unexpected_error_replies /
            dump_payload_sanitizations, and the
-           instantaneous-rate sample window, and resets
-           concurrent_connections_peak to the current
-           connected-client count
+           instantaneous-rate sample window, and rdb_saves,
+           and resets concurrent_connections_peak to the
+           current connected-client count
            -- and nothing
            else: the slow log and the latency monitor have their
            own RESETs, and uptime, key count, replication offsets
@@ -4251,7 +4265,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    unexpected_error_replies /",
                 "    dump_payload_sanitizations, and the",
                 "    instantaneous-rate sample window, and",
-                "    resets concurrent_connections_peak to",
+                "    rdb_saves, and resets",
+                "    concurrent_connections_peak to",
                 "    the current connected-client count.",
                 "    The slow log and latency monitor keep their",
                 "    own RESETs and are not cleared.",
@@ -4334,6 +4349,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             g_dump_payload_sanitizations = 0;
             g_concurrent_connections_peak =
                 (long long)connected_clients_count();
+            pthread_mutex_lock(&g_bgsave_mu);
+            g_rdb_saves = 0;
+            pthread_mutex_unlock(&g_bgsave_mu);
             ops_samples_reset();
             cycles_samples_reset();
             memset(g_latency_histograms, 0,
@@ -10391,8 +10409,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            loop (see the counter at the top of the file), so
            a replica connection counts at accept, while it is
            still a normal client, and the outbound link to a
-           primary never counts.
-           CONFIG RESETSTAT zeroes all thirteen counters,
+           primary never counts, then `rdb_saves`, completed
+           snapshot saves -- a SAVE that wrote dump.rdb or a
+           BGSAVE whose worker landed it (see the counter by
+           the save status block); a failed save, a BGSAVE
+           refused while one is in progress, and a snapshot
+           received over the replication link count nothing.
+           CONFIG RESETSTAT zeroes all fourteen counters,
            clears the instantaneous-rate sample windows,
            resets the peak to the current connected-client
            count, and leaves the tracking table alone.
@@ -10468,8 +10491,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             dbuf_putf(&info, "threadpool_jobs_completed:%lld\r\n", tp_jobs_completed(g_pool));
             {
                 int in_progress = 0, last_status = 0;
-                long long last_ms = 0, last_save_sec = 0;
-                bgsave_info(&in_progress, &last_status, &last_ms, &last_save_sec);
+                long long last_ms = 0, last_save_sec = 0, rdb_saves = 0;
+                bgsave_info(&in_progress, &last_status, &last_ms,
+                            &last_save_sec, &rdb_saves);
                 dbuf_putf(&info, "bgsave_in_progress:%d\r\n", in_progress);
                 dbuf_putf(&info, "last_bgsave_status:%s\r\n",
                           last_status == 0 ? "none" : last_status == 1 ? "ok" : "error");
@@ -10596,6 +10620,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             dbuf_putf(&info,
                       "concurrent_connections_peak:%lld\r\n",
                       g_concurrent_connections_peak);
+            {
+                int in_progress = 0, last_status = 0;
+                long long last_ms = 0, last_save_sec = 0, rdb_saves = 0;
+                bgsave_info(&in_progress, &last_status, &last_ms,
+                            &last_save_sec, &rdb_saves);
+                dbuf_putf(&info, "rdb_saves:%lld\r\n", rdb_saves);
+            }
         }
         if (want_keyspace) {
             dbuf_putf(&info, "# Keyspace\r\n");
@@ -10747,6 +10778,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             return dbuf_error(reply, "ERR failed to write snapshot"), 0;
         pthread_mutex_lock(&g_bgsave_mu);
         g_rdb_last_save_time = now_ms() / 1000;
+        g_rdb_saves++;
         pthread_mutex_unlock(&g_bgsave_mu);
         aof_fsync();
         dbuf_simple(reply, "OK");
@@ -10759,8 +10791,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            in progress is rejected rather than queued behind it, so a
            client never waits on a stale snapshot. */
         int in_progress = 0, last_status = 0;
-        long long last_ms = 0, last_save_sec = 0;
-        bgsave_info(&in_progress, &last_status, &last_ms, &last_save_sec);
+        long long last_ms = 0, last_save_sec = 0, rdb_saves = 0;
+        bgsave_info(&in_progress, &last_status, &last_ms,
+                    &last_save_sec, &rdb_saves);
         if (in_progress)
             return dbuf_error(reply, "background save already in progress"), 0;
         /* Serialize on the event-loop thread: the snapshot is a
@@ -10800,8 +10833,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            value INFO reports as rdb_last_save_time, as in real
            Redis. Read-only: nothing is logged or replicated. */
         int in_progress = 0, last_status = 0;
-        long long last_ms = 0, last_save_sec = 0;
-        bgsave_info(&in_progress, &last_status, &last_ms, &last_save_sec);
+        long long last_ms = 0, last_save_sec = 0, rdb_saves = 0;
+        bgsave_info(&in_progress, &last_status, &last_ms,
+                    &last_save_sec, &rdb_saves);
         dbuf_int(reply, last_save_sec);
         return 0;
     }

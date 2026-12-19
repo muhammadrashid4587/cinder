@@ -1334,7 +1334,8 @@ def main():
                "total_net_repl_input_bytes": "0",
                "total_net_repl_output_bytes": "0",
                "instantaneous_input_repl_kbps": "0.00",
-               "instantaneous_output_repl_kbps": "0.00"}, True))
+               "instantaneous_output_repl_kbps": "0.00",
+               "rdb_saves": "0"}, True))
         check("SET for INFO stats", c.cmd("SET", "stats:k", "v"),
               "OK")
         check("GET for INFO stats", c.cmd("GET", "stats:k"), "v")
@@ -1352,7 +1353,8 @@ def main():
                "unexpected_error_replies": "0",
                "dump_payload_sanitizations": "0",
                "total_net_repl_input_bytes": "0",
-               "total_net_repl_output_bytes": "0"}, True))
+               "total_net_repl_output_bytes": "0",
+               "rdb_saves": "0"}, True))
         c.s.sendall(b"*1\r\n$4\r\nPING\r\n" * 2)
         check("pipelined PINGs for INFO stats",
               [c._read_reply(), c._read_reply()],
@@ -1371,7 +1373,8 @@ def main():
                "unexpected_error_replies": "0",
                "dump_payload_sanitizations": "0",
                "total_net_repl_input_bytes": "0",
-               "total_net_repl_output_bytes": "0"}, True))
+               "total_net_repl_output_bytes": "0",
+               "rdb_saves": "0"}, True))
         # A partial command is a read event of its own: poll INFO
         # clients until the partial sits in the input buffer (each
         # poll is itself one read and one write, counted here),
@@ -1406,7 +1409,8 @@ def main():
                "unexpected_error_replies": "0",
                "dump_payload_sanitizations": "0",
                "total_net_repl_input_bytes": "0",
-               "total_net_repl_output_bytes": "0"}, True))
+               "total_net_repl_output_bytes": "0",
+               "rdb_saves": "0"}, True))
         partial_stats.close()
         check("CONFIG RESETSTAT zeroes INFO stats",
               c.cmd("CONFIG", "RESETSTAT"), "OK")
@@ -1429,7 +1433,8 @@ def main():
                "total_net_repl_input_bytes": "0",
                "total_net_repl_output_bytes": "0",
                "instantaneous_input_repl_kbps": "0.00",
-               "instantaneous_output_repl_kbps": "0.00"}, True))
+               "instantaneous_output_repl_kbps": "0.00",
+               "rdb_saves": "0"}, True))
         check("DEL INFO stats key cleanup",
               c.cmd("DEL", "stats:k"), 1)
         # INFO stats concurrent_connections_peak: the
@@ -1586,7 +1591,8 @@ def main():
                "total_net_repl_input_bytes": "0",
                "total_net_repl_output_bytes": "0",
                "instantaneous_input_repl_kbps": "0.00",
-               "instantaneous_output_repl_kbps": "0.00"}, True))
+               "instantaneous_output_repl_kbps": "0.00",
+               "rdb_saves": "0"}, True))
         # INFO stats total_error_replies: dispatched commands
         # whose reply was a top-level error, counted where
         # errorstats sees it -- a queued error at EXEC, an
@@ -1618,7 +1624,8 @@ def main():
                "total_net_repl_output_bytes",
                "instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
-               "concurrent_connections_peak"])
+               "concurrent_connections_peak",
+               "rdb_saves"])
         check("INFO stats total_error_replies zeroed",
               stats_without_cycles(ter_raw),
               ({"instantaneous_ops_per_sec": "0",
@@ -1638,7 +1645,8 @@ def main():
                "total_net_repl_input_bytes": "0",
                "total_net_repl_output_bytes": "0",
                "instantaneous_input_repl_kbps": "0.00",
-               "instantaneous_output_repl_kbps": "0.00"}, True))
+               "instantaneous_output_repl_kbps": "0.00",
+               "rdb_saves": "0"}, True))
         check("SET for total_error_replies",
               c.cmd("SET", "ter:k", "v"), "OK")
         check("INCR error for total_error_replies",
@@ -1690,7 +1698,8 @@ def main():
                "total_net_repl_input_bytes": "0",
                "total_net_repl_output_bytes": "0",
                "instantaneous_input_repl_kbps": "0.00",
-               "instantaneous_output_repl_kbps": "0.00"}, True))
+               "instantaneous_output_repl_kbps": "0.00",
+               "rdb_saves": "0"}, True))
         # INFO stats instantaneous_ops_per_sec: a rate sampled
         # from total_commands_processed, in Redis's place ahead
         # of sync_full. It reads 0 right after RESETSTAT (the
@@ -1799,7 +1808,7 @@ def main():
         cycles_raw = c.cmd("INFO", "stats")
         check("INFO stats eventloop_cycles field order",
               [line.split(":")[0] for line in cycles_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-15:],
+               if ":" in line and not line.startswith("#")][-16:],
               ["eventloop_cycles", "eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
@@ -1812,7 +1821,8 @@ def main():
                "total_net_repl_output_bytes",
                "instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
-               "concurrent_connections_peak"])
+               "concurrent_connections_peak",
+               "rdb_saves"])
         cycles_first = int(
             stats_fields(cycles_raw)["eventloop_cycles"])
         check("INFO stats eventloop_cycles after RESETSTAT",
@@ -1870,7 +1880,7 @@ def main():
         check("INFO stats eventloop_duration_sum field order",
               [line.split(":")[0]
                for line in dur_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-14:],
+               if ":" in line and not line.startswith("#")][-15:],
               ["eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
@@ -1883,7 +1893,8 @@ def main():
                "total_net_repl_output_bytes",
                "instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
-               "concurrent_connections_peak"])
+               "concurrent_connections_peak",
+               "rdb_saves"])
         dur_first = int(stats_fields(dur_raw)
                         ["eventloop_duration_sum"])
         check("INFO stats eventloop_duration_sum after RESETSTAT",
@@ -1951,7 +1962,7 @@ def main():
         check("INFO stats eventloop_duration_cmd_sum field order",
               [line.split(":")[0]
                for line in cmd_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-13:],
+               if ":" in line and not line.startswith("#")][-14:],
               ["eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
@@ -1963,7 +1974,8 @@ def main():
                "total_net_repl_output_bytes",
                "instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
-               "concurrent_connections_peak"])
+               "concurrent_connections_peak",
+               "rdb_saves"])
         cmd_first = int(stats_fields(cmd_raw)
                         ["eventloop_duration_cmd_sum"])
         check("INFO stats eventloop_duration_cmd_sum after RESETSTAT",
@@ -2031,7 +2043,7 @@ def main():
         check("INFO stats cycles_per_sec field order",
               [line.split(":")[0]
                for line in rate_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-12:],
+               if ":" in line and not line.startswith("#")][-13:],
               ["instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
@@ -2042,7 +2054,8 @@ def main():
                "total_net_repl_output_bytes",
                "instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
-               "concurrent_connections_peak"])
+               "concurrent_connections_peak",
+               "rdb_saves"])
         rate_first = int(stats_fields(rate_raw)[
             "instantaneous_eventloop_cycles_per_sec"])
         check("INFO stats cycles_per_sec after RESETSTAT",
@@ -2112,7 +2125,7 @@ def main():
         check("INFO stats duration_usec field order",
               [line.split(":")[0]
                for line in avg_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-11:],
+               if ":" in line and not line.startswith("#")][-12:],
               ["instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
                "tracking_total_prefixes",
@@ -2122,7 +2135,8 @@ def main():
                "total_net_repl_output_bytes",
                "instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
-               "concurrent_connections_peak"])
+               "concurrent_connections_peak",
+               "rdb_saves"])
         check("INFO stats duration_usec after RESETSTAT",
               avg_first, 0)
         # Idle: timeout turns feed the sampler, so after a
@@ -2176,7 +2190,7 @@ def main():
         check("INFO stats tracking totals field order",
               [line.split(":")[0]
                for line in trstats_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-10:],
+               if ":" in line and not line.startswith("#")][-11:],
               ["tracking_total_keys", "tracking_total_items",
                "tracking_total_prefixes",
                "unexpected_error_replies",
@@ -2185,7 +2199,8 @@ def main():
                "total_net_repl_output_bytes",
                "instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
-               "concurrent_connections_peak"])
+               "concurrent_connections_peak",
+               "rdb_saves"])
         check("INFO stats tracking totals start at zero",
               tracking_counts(), ("0", "0"))
         check("SET trstats keys",
@@ -2382,14 +2397,15 @@ def main():
         check("INFO stats dump sanitizations field order",
               [line.split(":")[0]
                for line in dps_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-7:],
+               if ":" in line and not line.startswith("#")][-8:],
               ["unexpected_error_replies",
                "dump_payload_sanitizations",
                "total_net_repl_input_bytes",
                "total_net_repl_output_bytes",
                "instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
-               "concurrent_connections_peak"])
+               "concurrent_connections_peak",
+               "rdb_saves"])
         check("INFO stats dump sanitizations start at zero",
               sanitizations(), "0")
         check("SET dps source", c.cmd("SET", "dps:src", "hello"),
@@ -11578,12 +11594,19 @@ def main():
                     return int(line.split(":", 1)[1])
             return -1
 
+        def rdb_saves():
+            for line in c.cmd("INFO", "stats").split("\r\n"):
+                if line.startswith("rdb_saves:"):
+                    return int(line.split(":", 1)[1])
+            return -1
+
         info = c.cmd("INFO")
         check("bgsave INFO threads", "threads:2" in info, True)
         check("bgsave INFO no save yet", "last_bgsave_status:none" in info, True)
         check("bgsave INFO rdb_last_save_time 0 before any save",
               rdb_last_save_time(info), 0)
         check("bgsave LASTSAVE 0 before any save", c.cmd("LASTSAVE"), 0)
+        check("bgsave rdb_saves 0 before any save", rdb_saves(), 0)
         check("bgsave LASTSAVE arity",
               c.cmd("LASTSAVE", "x"),
               ("error", "ERR wrong number of arguments for 'lastsave' command"))
@@ -11606,6 +11629,7 @@ def main():
             time.sleep(0.05)
         check("bgsave completes", saved, True)
         check("bgsave INFO not in progress", "bgsave_in_progress:0" in c.cmd("INFO"), True)
+        check("bgsave rdb_saves 1 after BGSAVE", rdb_saves(), 1)
         # rdb_last_save_time is epoch seconds of the last successful
         # save: 0 until one lands, then within a few seconds of now,
         # and in step with last_bgsave_time_ms.
@@ -11629,6 +11653,7 @@ def main():
         t2 = rdb_last_save_time(c.cmd("INFO"))
         check("bgsave INFO rdb_last_save_time advances on SAVE", t2 > t1, True)
         check("bgsave LASTSAVE advances on SAVE", c.cmd("LASTSAVE"), t2)
+        check("bgsave rdb_saves 3 after two SAVEs", rdb_saves(), 3)
         check("bgsave INFO jobs completed",
               "threadpool_jobs_completed:1" in c.cmd("INFO"), True)
         with open(os.path.join(bg_dir, "dump.rdb"), "rb") as f:
@@ -11650,6 +11675,18 @@ def main():
             time.sleep(0.05)
         check("bgsave second completes", saved, True)
         check("bgsave GET while saving", c.cmd("GET", "bgstr"), "hello")
+        check("bgsave rdb_saves 4 after second BGSAVE", rdb_saves(), 4)
+        # rdb_saves is a cumulative statistic: RESETSTAT zeroes
+        # it (last-save state stands), and the next completed
+        # save counts from there.
+        check("bgsave CONFIG RESETSTAT for rdb_saves",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("bgsave rdb_saves zeroed by RESETSTAT", rdb_saves(), 0)
+        check("bgsave LASTSAVE survives RESETSTAT",
+              c.cmd("LASTSAVE") > 0, True)
+        check("bgsave SAVE after RESETSTAT", c.cmd("SAVE"), "OK")
+        check("bgsave rdb_saves 1 after post-reset SAVE",
+              rdb_saves(), 1)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -11697,7 +11734,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.178.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.179.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -12032,10 +12069,11 @@ def main():
         check("INFO stats repl kbps field order",
               [line.split(":")[0]
                for line in repl_kbps_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-3:],
+               if ":" in line and not line.startswith("#")][-4:],
               ["instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
-               "concurrent_connections_peak"])
+               "concurrent_connections_peak",
+               "rdb_saves"])
         check("repl kbps zeroed primary",
               repl_kbps(p), (0.0, 0.0))
         check("repl kbps zeroed replica",
