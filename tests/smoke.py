@@ -1247,11 +1247,13 @@ def main():
             # INFO's own cycle, plus any idle turns since),
             # eventloop_duration_sum /
             # eventloop_duration_cmd_sum are measured time,
-            # and instantaneous_eventloop_cycles_per_sec is
-            # a sampled rate; pin cycles as an integer of at
-            # least 1 and the durations and the rate as
-            # non-negative integers, and compare every other
-            # field exactly.
+            # instantaneous_eventloop_cycles_per_sec is a
+            # sampled rate, and
+            # instantaneous_eventloop_duration_usec is a
+            # sampled average; pin cycles as an integer of at
+            # least 1 and the durations, the rate, and the
+            # average as non-negative integers, and compare
+            # every other field exactly.
             fields = stats_fields(raw)
             cycles = fields.pop("eventloop_cycles", "")
             duration = fields.pop("eventloop_duration_sum", "")
@@ -1259,11 +1261,14 @@ def main():
                 "eventloop_duration_cmd_sum", "")
             cycles_rate = fields.pop(
                 "instantaneous_eventloop_cycles_per_sec", "")
+            duration_avg = fields.pop(
+                "instantaneous_eventloop_duration_usec", "")
             return fields, (cycles.isdigit()
                             and int(cycles) >= 1
                             and duration.isdigit()
                             and cmd_duration.isdigit()
-                            and cycles_rate.isdigit())
+                            and cycles_rate.isdigit()
+                            and duration_avg.isdigit())
 
         def stats_without_ops(raw):
             # The instantaneous rates are sampled, so away from
@@ -1473,7 +1478,8 @@ def main():
                "total_writes_processed", "eventloop_cycles",
                "eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
-               "instantaneous_eventloop_cycles_per_sec"])
+               "instantaneous_eventloop_cycles_per_sec",
+               "instantaneous_eventloop_duration_usec"])
         check("INFO stats total_error_replies zeroed",
               stats_without_cycles(ter_raw),
               ({"instantaneous_ops_per_sec": "0",
@@ -1630,10 +1636,11 @@ def main():
         cycles_raw = c.cmd("INFO", "stats")
         check("INFO stats eventloop_cycles field order",
               [line.split(":")[0] for line in cycles_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-4:],
+               if ":" in line and not line.startswith("#")][-5:],
               ["eventloop_cycles", "eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
-               "instantaneous_eventloop_cycles_per_sec"])
+               "instantaneous_eventloop_cycles_per_sec",
+               "instantaneous_eventloop_duration_usec"])
         cycles_first = int(
             stats_fields(cycles_raw)["eventloop_cycles"])
         check("INFO stats eventloop_cycles after RESETSTAT",
@@ -1691,10 +1698,11 @@ def main():
         check("INFO stats eventloop_duration_sum field order",
               [line.split(":")[0]
                for line in dur_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-3:],
+               if ":" in line and not line.startswith("#")][-4:],
               ["eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
-               "instantaneous_eventloop_cycles_per_sec"])
+               "instantaneous_eventloop_cycles_per_sec",
+               "instantaneous_eventloop_duration_usec"])
         dur_first = int(stats_fields(dur_raw)
                         ["eventloop_duration_sum"])
         check("INFO stats eventloop_duration_sum after RESETSTAT",
@@ -1762,9 +1770,10 @@ def main():
         check("INFO stats eventloop_duration_cmd_sum field order",
               [line.split(":")[0]
                for line in cmd_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-2:],
+               if ":" in line and not line.startswith("#")][-3:],
               ["eventloop_duration_cmd_sum",
-               "instantaneous_eventloop_cycles_per_sec"])
+               "instantaneous_eventloop_cycles_per_sec",
+               "instantaneous_eventloop_duration_usec"])
         cmd_first = int(stats_fields(cmd_raw)
                         ["eventloop_duration_cmd_sum"])
         check("INFO stats eventloop_duration_cmd_sum after RESETSTAT",
@@ -1832,8 +1841,9 @@ def main():
         check("INFO stats cycles_per_sec field order",
               [line.split(":")[0]
                for line in rate_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-1],
-              "instantaneous_eventloop_cycles_per_sec")
+               if ":" in line and not line.startswith("#")][-2:],
+              ["instantaneous_eventloop_cycles_per_sec",
+               "instantaneous_eventloop_duration_usec"])
         rate_first = int(stats_fields(rate_raw)[
             "instantaneous_eventloop_cycles_per_sec"])
         check("INFO stats cycles_per_sec after RESETSTAT",
@@ -1866,6 +1876,74 @@ def main():
         rate_after_reset = cycles_per_sec()
         check("INFO stats cycles_per_sec cleared by RESETSTAT",
               rate_after_reset < burst_rate, True)
+        # INFO stats instantaneous_eventloop_duration_usec:
+        # the recent average processing time of a loop cycle
+        # in microseconds, in Redis's place after
+        # instantaneous_eventloop_cycles_per_sec -- the same
+        # ring, each sample also recording
+        # eventloop_duration_sum, the average that sum's
+        # growth over the window divided by the cycles'
+        # growth. The blocked epoll_wait is not processing,
+        # so an idle server averages its timeout turns'
+        # handling time, far under the 100 ms wait, not the
+        # wait itself; sequential commands average their
+        # cycles' handling the same way. It reads 0 until
+        # the window spans 100 ms, and CONFIG RESETSTAT
+        # clears the ring with the counters, so the INFO
+        # right after reads 0 (retried a few times so a
+        # starved client delayed past the minimum window
+        # does not flake the check).
+        def duration_usec():
+            return int(stats_fields(c.cmd("INFO", "stats"))[
+                "instantaneous_eventloop_duration_usec"])
+
+        def duration_usec_after_reset():
+            for _ in range(5):
+                c.cmd("CONFIG", "RESETSTAT")
+                raw = c.cmd("INFO", "stats")
+                value = int(stats_fields(raw)[
+                    "instantaneous_eventloop_duration_usec"])
+                if value == 0:
+                    return raw, value
+            return raw, value
+
+        check("CONFIG RESETSTAT for duration_usec",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        avg_raw, avg_first = duration_usec_after_reset()
+        check("INFO stats duration_usec field order",
+              [line.split(":")[0]
+               for line in avg_raw.split("\r\n")
+               if ":" in line and not line.startswith("#")][-1],
+              "instantaneous_eventloop_duration_usec")
+        check("INFO stats duration_usec after RESETSTAT",
+              avg_first, 0)
+        # Idle: timeout turns feed the sampler, so after a
+        # sleep the average is their handling time -- above
+        # 0 and far under the 100 ms wait it excludes.
+        # Retry a few sleeps so a starved server under
+        # parallel load does not flake the check.
+        idle_avg = 0
+        idle_avg_ok = False
+        for _ in range(5):
+            time.sleep(0.35)
+            idle_avg = duration_usec()
+            if 1 <= idle_avg < 100000:
+                idle_avg_ok = True
+                break
+        check("INFO stats duration_usec idle average",
+              idle_avg_ok, True)
+        # Sequential PINGs are a cycle each; their average
+        # handling time is likewise real processing time,
+        # far under the wait.
+        check("sequential PINGs for duration_usec",
+              [c.cmd("PING") for _ in range(100)],
+              ["PONG"] * 100)
+        burst_avg = duration_usec()
+        check("INFO stats duration_usec under burst",
+              1 <= burst_avg < 100000, True)
+        _, avg_after_reset = duration_usec_after_reset()
+        check("INFO stats duration_usec cleared by RESETSTAT",
+              avg_after_reset, 0)
         # INFO clients: connected_clients /
         # client_recent_max_input_buffer /
         # client_recent_max_output_buffer / blocked_clients /
@@ -11097,7 +11175,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.170.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.171.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

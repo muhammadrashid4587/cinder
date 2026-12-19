@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.170.0"
+#define CINDER_VERSION "0.171.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -282,10 +282,12 @@ static void ops_samples_reset(void)
     g_ops_sample_next = 0;
     g_ops_sample_len = 0;
 }
-/* INFO stats' instantaneous_eventloop_cycles_per_sec, as in
-   Redis: the recent turn rate of the epoll loop, sampled from
-   eventloop_cycles the same way the rates above are sampled
-   from their counters -- a 16-entry ring, at most one sample
+/* INFO stats' instantaneous_eventloop_cycles_per_sec and
+   instantaneous_eventloop_duration_usec, as in Redis: the
+   recent turn rate of the epoll loop and the recent average
+   processing time of a turn, sampled from eventloop_cycles
+   and eventloop_duration_sum the same way the rates above
+   are sampled from their counters -- a 16-entry ring, at most one sample
    every 100 ms, the rate the counter's growth since the
    oldest sample still inside the last 1.6 s divided by that
    sample's age, with the current counter as the endpoint, so
@@ -297,12 +299,27 @@ static void ops_samples_reset(void)
    samples this counter from its cron for the same reason.
    The rate reads 0 until the window spans 100 ms (at
    startup, or right after a reset); CONFIG RESETSTAT clears
-   the ring with the counter it samples, as in Redis, so the
+   the ring with the counters it samples, as in Redis, so the
    next INFO reads 0 unless idle turns since the reset have
-   already spanned the minimum window. */
+   already spanned the minimum window. The duration average
+   reads the same ring: each sample also records
+   eventloop_duration_sum, and the average is that sum's
+   growth since the oldest sample still inside the window
+   divided by eventloop_cycles' growth over the same span.
+   Both endpoints sit at a cycle's start -- the sample is
+   taken where the loop turns, the asking INFO runs inside
+   its own cycle -- so at each end the cycle count includes
+   a cycle whose duration is not in the sum yet, the offsets
+   cancel, and the quotient is the mean processing time of
+   the completed cycles between them, the blocked wait
+   excluded as it is from the sum itself: an idle server
+   averages its timeout turns' handling time, far under the
+   100 ms wait, not the wait. It reads 0 on the same terms
+   as the rate, and RESETSTAT clears it with the ring. */
 static struct {
     long long ms;
     long long cycles;
+    long long duration_sum;
 } g_cycles_samples[OPS_SAMPLE_COUNT];
 static int g_cycles_sample_next; /* ring write position */
 static int g_cycles_sample_len;  /* entries in use */
@@ -319,6 +336,8 @@ static void cycles_sample(long long now)
     g_cycles_samples[g_cycles_sample_next].ms = now;
     g_cycles_samples[g_cycles_sample_next].cycles =
         g_eventloop_cycles;
+    g_cycles_samples[g_cycles_sample_next].duration_sum =
+        g_eventloop_duration_sum;
     g_cycles_sample_next =
         (g_cycles_sample_next + 1) % OPS_SAMPLE_COUNT;
     if (g_cycles_sample_len < OPS_SAMPLE_COUNT)
@@ -338,6 +357,25 @@ static long long instantaneous_eventloop_cycles_per_sec(
             g_eventloop_cycles - g_cycles_samples[idx].cycles;
         if (delta <= 0) return 0;
         return delta * 1000 / age;
+    }
+    return 0;
+}
+
+static long long instantaneous_eventloop_duration_usec(
+    long long now)
+{
+    for (int i = 0; i < g_cycles_sample_len; i++) {
+        int idx = (g_cycles_sample_next - g_cycles_sample_len +
+                   i + OPS_SAMPLE_COUNT) % OPS_SAMPLE_COUNT;
+        long long age = now - g_cycles_samples[idx].ms;
+        if (age > OPS_SAMPLE_WINDOW_MS) continue;
+        if (age < OPS_SAMPLE_INTERVAL_MS) return 0;
+        long long cycles =
+            g_eventloop_cycles - g_cycles_samples[idx].cycles;
+        long long duration = g_eventloop_duration_sum -
+                             g_cycles_samples[idx].duration_sum;
+        if (cycles <= 0 || duration <= 0) return 0;
+        return duration / cycles;
     }
     return 0;
 }
@@ -10155,7 +10193,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            `instantaneous_eventloop_cycles_per_sec`, the
            recent cycle rate sampled from eventloop_cycles
            on loop turns, so an idle server reads its timeout
-           cadence rather than 0 (same sampler comment).
+           cadence rather than 0, then
+           `instantaneous_eventloop_duration_usec`, the
+           recent average processing time of a cycle in
+           microseconds -- eventloop_duration_sum's growth
+           over the same sample window divided by
+           eventloop_cycles' growth, the blocked wait
+           excluded (same sampler comment).
            CONFIG RESETSTAT zeroes all nine counters and
            clears the instantaneous-rate sample windows.
            Commandstats is one
@@ -10310,6 +10354,11 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                           "instantaneous_eventloop_cycles_per_sec"
                           ":%lld\r\n",
                           instantaneous_eventloop_cycles_per_sec(
+                              now_ms()));
+            dbuf_putf(&info,
+                          "instantaneous_eventloop_duration_usec"
+                          ":%lld\r\n",
+                          instantaneous_eventloop_duration_usec(
                               now_ms()));
         }
         if (want_keyspace) {
@@ -14112,7 +14161,7 @@ int main(int argc, char **argv) {
            here and closes just before the next wait. */
         g_eventloop_cycles++;
         g_eventloop_cycle_start_us = monotonic_us();
-        /* Feed instantaneous_eventloop_cycles_per_sec's ring
+        /* Feed the instantaneous eventloop fields' ring
            where the loop turns, idle timeout turns included
            (see the sampler at the top of the file); the
            sampler throttles itself to one sample per
