@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.165.0"
+#define CINDER_VERSION "0.166.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -121,31 +121,42 @@ static long long g_sync_partial_err;
    so an error whose code found that table full still counts
    here. Cumulative statistic: CONFIG RESETSTAT zeroes it. */
 static long long g_error_replies;
-/* INFO stats' instantaneous_ops_per_sec, as in Redis: a rate
-   sampled from total_commands_processed over a short window,
-   not a cumulative counter. A sample (time, command count) is
-   recorded where commands are counted, at most once every
-   100 ms, into a 16-entry ring -- Redis's own sampling shape
-   (its cron samples the counter into a 16-entry ring). The
-   reported rate is the commands counted since the oldest
-   sample still inside the last 1.6 s, divided by that sample's
-   age, with the current count as the endpoint, so a burst
-   shows at the next INFO rather than at the next sample. It
-   reads 0 until the window spans 100 ms (a rate over a shorter
-   span would be noise, as at startup or right after a reset)
-   and decays back to 0 once every sample has aged out of the
+/* INFO stats' instantaneous rates, as in Redis:
+   instantaneous_ops_per_sec sampled from
+   total_commands_processed, and instantaneous_input_kbps /
+   instantaneous_output_kbps sampled the same way from
+   total_net_input_bytes / total_net_output_bytes (reported in
+   kilobytes per second, bytes / 1024, with Redis's two
+   decimals) -- rates over a short window, not cumulative
+   counters. One sample (time, command count, input bytes,
+   output bytes) is recorded where commands are counted, at
+   most once every 100 ms, into a 16-entry ring -- Redis's own
+   sampling shape (its cron samples the counters into 16-entry
+   rings). A reported rate is the counter's growth since the
+   oldest sample still inside the last 1.6 s, divided by that
+   sample's age, with the current counter as the endpoint, so
+   a burst shows at the next INFO rather than at the next
+   sample: for input that endpoint includes the asking INFO's
+   own request bytes, for output it does not include its reply
+   (counted when written, not when composed), the same
+   boundary the cumulative counters draw. The rates read 0
+   until the window spans 100 ms (a rate over a shorter span
+   would be noise, as at startup or right after a reset) and
+   decay back to 0 once every sample has aged out of the
    window, so an idle server reports 0 however busy it was
-   before. Whatever total_commands_processed counts, this
-   counts: replicated commands included, AOF replay not, since
-   replay never bumps the counter. CONFIG RESETSTAT clears the
-   sample window with the counter it samples, as in Redis, so
-   the next INFO reads 0. */
+   before. Whatever the sampled counters count, these count:
+   replicated commands and replication-link bytes included,
+   AOF replay not, since replay bumps no counter. CONFIG
+   RESETSTAT clears the sample window with the counters it
+   samples, as in Redis, so the next INFO reads 0. */
 #define OPS_SAMPLE_COUNT 16
 #define OPS_SAMPLE_INTERVAL_MS 100
 #define OPS_SAMPLE_WINDOW_MS 1600
 static struct {
     long long ms;
     long long commands;
+    long long input_bytes;
+    long long output_bytes;
 } g_ops_samples[OPS_SAMPLE_COUNT];
 static int g_ops_sample_next; /* ring write position */
 static int g_ops_sample_len;  /* entries in use, <= OPS_SAMPLE_COUNT */
@@ -160,27 +171,51 @@ static void ops_sample(long long now)
     }
     g_ops_samples[g_ops_sample_next].ms = now;
     g_ops_samples[g_ops_sample_next].commands = g_commands_processed;
+    g_ops_samples[g_ops_sample_next].input_bytes = g_net_input_bytes;
+    g_ops_samples[g_ops_sample_next].output_bytes = g_net_output_bytes;
     g_ops_sample_next =
         (g_ops_sample_next + 1) % OPS_SAMPLE_COUNT;
     if (g_ops_sample_len < OPS_SAMPLE_COUNT) g_ops_sample_len++;
 }
 
-static long long instantaneous_ops_per_sec(long long now)
+/* Counter growth per second since the oldest sample still
+   inside the window, walking the ring from its oldest entry
+   forward; 0 until the window spans the sample interval and
+   again once every sample has aged out. */
+static double instantaneous_rate(long long now, long long current,
+                                 int which)
 {
-    /* Oldest sample still inside the window, walking the ring
-       from its oldest entry forward. */
     for (int i = 0; i < g_ops_sample_len; i++) {
         int idx = (g_ops_sample_next - g_ops_sample_len + i +
                    OPS_SAMPLE_COUNT) % OPS_SAMPLE_COUNT;
         long long age = now - g_ops_samples[idx].ms;
         if (age > OPS_SAMPLE_WINDOW_MS) continue;
         if (age < OPS_SAMPLE_INTERVAL_MS) return 0;
-        long long delta =
-            g_commands_processed - g_ops_samples[idx].commands;
+        long long then = which == 0 ? g_ops_samples[idx].commands
+                         : which == 1
+                             ? g_ops_samples[idx].input_bytes
+                             : g_ops_samples[idx].output_bytes;
+        long long delta = current - then;
         if (delta <= 0) return 0;
-        return delta * 1000 / age;
+        return (double)delta * 1000.0 / (double)age;
     }
     return 0;
+}
+
+static long long instantaneous_ops_per_sec(long long now)
+{
+    return (long long)instantaneous_rate(now, g_commands_processed,
+                                          0);
+}
+
+static double instantaneous_input_kbps(long long now)
+{
+    return instantaneous_rate(now, g_net_input_bytes, 1) / 1024.0;
+}
+
+static double instantaneous_output_kbps(long long now)
+{
+    return instantaneous_rate(now, g_net_output_bytes, 2) / 1024.0;
 }
 
 static void ops_samples_reset(void)
@@ -3872,7 +3907,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            the connection/network and read/write-event counters,
            the replication-sync counters,
            total_error_replies, and the
-           instantaneous_ops_per_sec sample window
+           instantaneous-rate sample window
            -- and nothing
            else: the slow log and the latency monitor have their
            own RESETs, and uptime, key count, replication offsets
@@ -3907,7 +3942,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    connection/network and read/write-event",
                 "    counters, the replication-sync counters,",
                 "    total_error_replies, and the",
-                "    instantaneous_ops_per_sec sample window.",
+                "    instantaneous-rate sample window.",
                 "    The slow log and latency monitor keep their",
                 "    own RESETs and are not cleared.",
                 "REWRITE",
@@ -9948,12 +9983,17 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            queue under --aof-fsync always is not in obl and
            does not count until it is released into the
            output buffer).
-           Stats is `instantaneous_ops_per_sec` (the command
-           rate sampled from total_commands_processed over the
-           last 1.6 s at most -- see the sampler at the top of
-           the file; 0 until the sample window spans 100 ms and
-           again once it has aged out on an idle server, and
-           CONFIG RESETSTAT clears the window), then
+           Stats is `instantaneous_ops_per_sec` /
+           `instantaneous_input_kbps` /
+           `instantaneous_output_kbps` (the command and net
+           byte rates sampled from total_commands_processed
+           and total_net_input_bytes / total_net_output_bytes
+           over the last 1.6 s at most -- see the sampler at
+           the top of the file; kbps is bytes per second /
+           1024 with two decimals, as in Redis; 0 until the
+           sample window spans 100 ms and again once it has
+           aged out on an idle server, and CONFIG RESETSTAT
+           clears the window), then
            `sync_full` / `sync_partial_ok` /
            `sync_partial_err` (full syncs served, partial
            resyncs answered +CONTINUE, and partial resyncs
@@ -9970,7 +10010,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            read()/write() that transferred bytes, so this INFO's
            own request read is already counted and its reply
            write is not, and CONFIG RESETSTAT zeroes all six
-           counters and clears the ops sample window.
+           counters and clears the instantaneous-rate sample
+           window.
            Commandstats is one
            `cmdstat_<command>` line per command with recorded
            calls, in COMMAND-table order,
@@ -10089,8 +10130,18 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
         }
         if (want_stats) {
             dbuf_putf(&info, "# Stats\r\n");
-            dbuf_putf(&info, "instantaneous_ops_per_sec:%lld\r\n",
-                          instantaneous_ops_per_sec(now_ms()));
+            {
+                long long stats_now = now_ms();
+                dbuf_putf(&info,
+                              "instantaneous_ops_per_sec:%lld\r\n",
+                              instantaneous_ops_per_sec(stats_now));
+                dbuf_putf(&info,
+                              "instantaneous_input_kbps:%.2f\r\n",
+                              instantaneous_input_kbps(stats_now));
+                dbuf_putf(&info,
+                              "instantaneous_output_kbps:%.2f\r\n",
+                              instantaneous_output_kbps(stats_now));
+            }
             dbuf_putf(&info, "sync_full:%lld\r\n", g_sync_full);
             dbuf_putf(&info, "sync_partial_ok:%lld\r\n",
                           g_sync_partial_ok);

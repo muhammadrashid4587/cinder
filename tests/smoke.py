@@ -1241,13 +1241,23 @@ def main():
             return fields
 
         def stats_without_ops(raw):
-            # instantaneous_ops_per_sec is a sampled rate, so
-            # away from a RESETSTAT its exact value depends on
-            # timing; pin that it is a non-negative integer and
-            # compare every other field exactly.
+            # The instantaneous rates are sampled, so away from
+            # a RESETSTAT their exact values depend on timing;
+            # pin their shapes (ops a non-negative integer, the
+            # kbps pair Redis's two-decimal form) and compare
+            # every other field exactly.
             fields = stats_fields(raw)
             ops = fields.pop("instantaneous_ops_per_sec", "")
-            return fields, ops.isdigit()
+            ikbps = fields.pop("instantaneous_input_kbps", "")
+            okbps = fields.pop("instantaneous_output_kbps", "")
+
+            def kbps_shape(v):
+                whole, dot, frac = v.partition(".")
+                return (whole.isdigit() and dot == "."
+                        and len(frac) == 2 and frac.isdigit())
+
+            return fields, (ops.isdigit() and kbps_shape(ikbps)
+                            and kbps_shape(okbps))
 
         check("INFO stats canonical order",
               info_sections(c.cmd("INFO", "stats", "server")),
@@ -1260,6 +1270,8 @@ def main():
         check("INFO stats after RESETSTAT",
               stats_fields(stats_raw),
               {"instantaneous_ops_per_sec": "0",
+               "instantaneous_input_kbps": "0.00",
+               "instantaneous_output_kbps": "0.00",
                "sync_full": "0",
                "sync_partial_ok": "0",
                "sync_partial_err": "0",
@@ -1323,6 +1335,8 @@ def main():
         check("INFO stats zeroed by RESETSTAT",
               stats_fields(c.cmd("INFO", "stats")),
               {"instantaneous_ops_per_sec": "0",
+               "instantaneous_input_kbps": "0.00",
+               "instantaneous_output_kbps": "0.00",
                "sync_full": "0",
                "sync_partial_ok": "0",
                "sync_partial_err": "0",
@@ -1405,6 +1419,8 @@ def main():
         check("INFO stats sync counters zeroed by RESETSTAT",
               stats_fields(c.cmd("INFO", "stats")),
               {"instantaneous_ops_per_sec": "0",
+               "instantaneous_input_kbps": "0.00",
+               "instantaneous_output_kbps": "0.00",
                "sync_full": "0",
                "sync_partial_ok": "0",
                "sync_partial_err": "0",
@@ -1424,13 +1440,17 @@ def main():
         check("INFO stats total_error_replies field order",
               [line.split(":")[0] for line in ter_raw.split("\r\n")
                if ":" in line and not line.startswith("#")],
-              ["instantaneous_ops_per_sec", "sync_full",
+              ["instantaneous_ops_per_sec",
+               "instantaneous_input_kbps",
+               "instantaneous_output_kbps", "sync_full",
                "sync_partial_ok", "sync_partial_err",
                "total_error_replies", "total_reads_processed",
                "total_writes_processed"])
         check("INFO stats total_error_replies zeroed",
               stats_fields(ter_raw),
               {"instantaneous_ops_per_sec": "0",
+               "instantaneous_input_kbps": "0.00",
+               "instantaneous_output_kbps": "0.00",
                "sync_full": "0",
                "sync_partial_ok": "0",
                "sync_partial_err": "0",
@@ -1466,6 +1486,8 @@ def main():
         check("INFO stats total_error_replies zeroed again",
               stats_fields(c.cmd("INFO", "stats")),
               {"instantaneous_ops_per_sec": "0",
+               "instantaneous_input_kbps": "0.00",
+               "instantaneous_output_kbps": "0.00",
                "sync_full": "0",
                "sync_partial_ok": "0",
                "sync_partial_err": "0",
@@ -1518,6 +1540,48 @@ def main():
         check("INFO stats instantaneous_ops_per_sec decays idle",
               ops_per_sec(), 0)
         check("CONFIG RESETSTAT after instantaneous_ops_per_sec",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        # INFO stats instantaneous_input_kbps /
+        # instantaneous_output_kbps: the net byte rates sampled
+        # the same way from total_net_input_bytes /
+        # total_net_output_bytes, in Redis's place after
+        # instantaneous_ops_per_sec and its two-decimal kbps
+        # form (bytes per second / 1024). They read 0.00 right
+        # after RESETSTAT (the sample window is cleared with
+        # the counters), rise under a burst once the window has
+        # spanned 100 ms, and decay to 0.00 once the samples age
+        # out of the 1.6 s window on an idle server.
+        def kbps_pair():
+            f = stats_fields(c.cmd("INFO", "stats"))
+            return (float(f["instantaneous_input_kbps"]),
+                    float(f["instantaneous_output_kbps"]))
+
+        check("CONFIG RESETSTAT for instantaneous kbps",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        kbps_raw = c.cmd("INFO", "stats")
+        check("INFO stats instantaneous kbps field order",
+              [line.split(":")[0]
+               for line in kbps_raw.split("\r\n")
+               if ":" in line and not line.startswith("#")][:3],
+              ["instantaneous_ops_per_sec",
+               "instantaneous_input_kbps",
+               "instantaneous_output_kbps"])
+        check("INFO stats instantaneous kbps zeroed",
+              (stats_fields(kbps_raw)
+               ["instantaneous_input_kbps"],
+               stats_fields(kbps_raw)
+               ["instantaneous_output_kbps"]),
+              ("0.00", "0.00"))
+        time.sleep(0.2)
+        check("PING burst for instantaneous kbps",
+              ping_burst(100), ["PONG"] * 100)
+        ikbps, okbps = kbps_pair()
+        check("INFO stats instantaneous kbps under burst",
+              (ikbps > 1.0, okbps > 1.0), (True, True))
+        time.sleep(1.75)
+        check("INFO stats instantaneous kbps decays idle",
+              kbps_pair(), (0.0, 0.0))
+        check("CONFIG RESETSTAT after instantaneous kbps",
               c.cmd("CONFIG", "RESETSTAT"), "OK")
         # INFO clients: connected_clients /
         # client_recent_max_input_buffer /
@@ -10750,7 +10814,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.165.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.166.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
