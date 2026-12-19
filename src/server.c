@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.174.0"
+#define CINDER_VERSION "0.175.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -199,6 +199,27 @@ static long long g_error_replies;
    errors as unexpected. Cumulative statistic: CONFIG RESETSTAT
    zeroes it with the total. */
 static long long g_unexpected_error_replies;
+/* INFO stats' dump_payload_sanitizations, as in Redis: DUMP
+   payloads put through the deep whole-payload validation RESTORE
+   already does -- parsed strict into a scratch store and adopted
+   only when the parse is exact (see rdb_restore). Cinder always
+   validates that way, with no sanitize-dump-payload config to
+   skip it, but the counter follows Redis's default
+   (sanitize-dump-payload clients): only a payload a client asked
+   this node to restore counts, so a RESTORE streamed from the
+   primary or replayed from the AOF is validated the same way and
+   counts nothing, the boundary the other cumulative counters
+   draw for replay. A payload that reaches the parse counts
+   whether it is adopted or refused as Bad data format -- the
+   sanitization ran either way -- while one refused before the
+   parse (BUSYKEY, which is checked before the payload is looked
+   at, malformed hex, a wrong version or checksum, or a RESTORE
+   refused on its arguments) counts nothing, and DUMP itself,
+   which only serializes, counts nothing. A queued RESTORE counts
+   at EXEC, and a MIGRATE destination counts the RESTORE it
+   receives as the client request it is. Cumulative statistic:
+   CONFIG RESETSTAT zeroes it. */
+static long long g_dump_payload_sanitizations;
 /* INFO stats' instantaneous rates, as in Redis:
    instantaneous_ops_per_sec sampled from
    total_commands_processed, and instantaneous_input_kbps /
@@ -3568,7 +3589,11 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            rewritten in canonical form — absolute expiry,
            REPLACE, the payload as given — so a replay or a
            replica lands on the same expiry instant instead of
-           re-arming a relative TTL from whenever it runs. */
+           re-arming a relative TTL from whenever it runs. A
+           client payload that reaches the whole-payload parse
+           counts in INFO stats' dump_payload_sanitizations,
+           adopted or not (see the counter at the top of the
+           file). */
         if (argc < 4)
             return dbuf_error(reply, "wrong number of arguments for 'restore' command"), 0;
         long long ttl;
@@ -3627,9 +3652,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 return dbuf_error(reply, "out of memory"), 0;
             }
         }
+        int sanitized = 0;
         int rc = rdb_restore(g_store, argv[1], argv[3], expire_at,
                              replace,
-                             idle_sec >= 0 ? idle_sec * 1000 : -1);
+                             idle_sec >= 0 ? idle_sec * 1000 : -1,
+                             &sanitized);
+        if (sanitized && !g_replaying && !g_applying_replication)
+            g_dump_payload_sanitizations++;
         if (rc != 0) {
             for (int i = 0; i < nparts; i++) free(rargv[i]);
             free(rargv);
@@ -4091,7 +4120,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            the connection/network and read/write-event counters,
            the replication-sync counters,
            total_error_replies /
-           unexpected_error_replies, and the
+           unexpected_error_replies /
+           dump_payload_sanitizations, and the
            instantaneous-rate sample window
            -- and nothing
            else: the slow log and the latency monitor have their
@@ -4127,7 +4157,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    connection/network and read/write-event",
                 "    counters, the replication-sync counters,",
                 "    total_error_replies /",
-                "    unexpected_error_replies, and the",
+                "    unexpected_error_replies /",
+                "    dump_payload_sanitizations, and the",
                 "    instantaneous-rate sample window.",
                 "    The slow log and latency monitor keep their",
                 "    own RESETs and are not cleared.",
@@ -4205,6 +4236,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             g_sync_partial_err = 0;
             g_error_replies = 0;
             g_unexpected_error_replies = 0;
+            g_dump_payload_sanitizations = 0;
             ops_samples_reset();
             cycles_samples_reset();
             memset(g_latency_histograms, 0,
@@ -10241,8 +10273,12 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            `unexpected_error_replies`, the subset of
            total_error_replies streamed from the primary
            (see the counter at the top of the file), in
-           Redis's place after the tracking totals.
-           CONFIG RESETSTAT zeroes all ten counters and
+           Redis's place after the tracking totals, then
+           `dump_payload_sanitizations`, client DUMP payloads
+           put through RESTORE's whole-payload validation
+           (same counter comment), in Redis's place after
+           that.
+           CONFIG RESETSTAT zeroes all eleven counters and
            clears the instantaneous-rate sample windows,
            and leaves the tracking table alone.
            Commandstats is one
@@ -10420,6 +10456,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             dbuf_putf(&info,
                       "unexpected_error_replies:%lld\r\n",
                       g_unexpected_error_replies);
+            dbuf_putf(&info,
+                      "dump_payload_sanitizations:%lld\r\n",
+                      g_dump_payload_sanitizations);
         }
         if (want_keyspace) {
             dbuf_putf(&info, "# Keyspace\r\n");

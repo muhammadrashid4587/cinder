@@ -1311,7 +1311,8 @@ def main():
                "tracking_total_keys": "0",
                "tracking_total_items": "0",
                "tracking_total_prefixes": "0",
-               "unexpected_error_replies": "0"}, True))
+               "unexpected_error_replies": "0",
+               "dump_payload_sanitizations": "0"}, True))
         check("SET for INFO stats", c.cmd("SET", "stats:k", "v"),
               "OK")
         check("GET for INFO stats", c.cmd("GET", "stats:k"), "v")
@@ -1326,7 +1327,8 @@ def main():
                "tracking_total_keys": "0",
                "tracking_total_items": "0",
                "tracking_total_prefixes": "0",
-               "unexpected_error_replies": "0"}, True))
+               "unexpected_error_replies": "0",
+               "dump_payload_sanitizations": "0"}, True))
         c.s.sendall(b"*1\r\n$4\r\nPING\r\n" * 2)
         check("pipelined PINGs for INFO stats",
               [c._read_reply(), c._read_reply()],
@@ -1342,7 +1344,8 @@ def main():
                "tracking_total_keys": "0",
                "tracking_total_items": "0",
                "tracking_total_prefixes": "0",
-               "unexpected_error_replies": "0"}, True))
+               "unexpected_error_replies": "0",
+               "dump_payload_sanitizations": "0"}, True))
         # A partial command is a read event of its own: poll INFO
         # clients until the partial sits in the input buffer (each
         # poll is itself one read and one write, counted here),
@@ -1374,7 +1377,8 @@ def main():
                "tracking_total_keys": "0",
                "tracking_total_items": "0",
                "tracking_total_prefixes": "0",
-               "unexpected_error_replies": "0"}, True))
+               "unexpected_error_replies": "0",
+               "dump_payload_sanitizations": "0"}, True))
         partial_stats.close()
         check("CONFIG RESETSTAT zeroes INFO stats",
               c.cmd("CONFIG", "RESETSTAT"), "OK")
@@ -1392,7 +1396,8 @@ def main():
                "tracking_total_keys": "0",
                "tracking_total_items": "0",
                "tracking_total_prefixes": "0",
-               "unexpected_error_replies": "0"}, True))
+               "unexpected_error_replies": "0",
+               "dump_payload_sanitizations": "0"}, True))
         check("DEL INFO stats key cleanup",
               c.cmd("DEL", "stats:k"), 1)
         # INFO stats sync counters: sync_full /
@@ -1480,7 +1485,8 @@ def main():
                "tracking_total_keys": "0",
                "tracking_total_items": "0",
                "tracking_total_prefixes": "0",
-               "unexpected_error_replies": "0"}, True))
+               "unexpected_error_replies": "0",
+               "dump_payload_sanitizations": "0"}, True))
         # INFO stats total_error_replies: dispatched commands
         # whose reply was a top-level error, counted where
         # errorstats sees it -- a queued error at EXEC, an
@@ -1506,7 +1512,8 @@ def main():
                "instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
                "tracking_total_prefixes",
-               "unexpected_error_replies"])
+               "unexpected_error_replies",
+               "dump_payload_sanitizations"])
         check("INFO stats total_error_replies zeroed",
               stats_without_cycles(ter_raw),
               ({"instantaneous_ops_per_sec": "0",
@@ -1521,7 +1528,8 @@ def main():
                "tracking_total_keys": "0",
                "tracking_total_items": "0",
                "tracking_total_prefixes": "0",
-               "unexpected_error_replies": "0"}, True))
+               "unexpected_error_replies": "0",
+               "dump_payload_sanitizations": "0"}, True))
         check("SET for total_error_replies",
               c.cmd("SET", "ter:k", "v"), "OK")
         check("INCR error for total_error_replies",
@@ -1568,7 +1576,8 @@ def main():
                "tracking_total_keys": "0",
                "tracking_total_items": "0",
                "tracking_total_prefixes": "0",
-               "unexpected_error_replies": "0"}, True))
+               "unexpected_error_replies": "0",
+               "dump_payload_sanitizations": "0"}, True))
         # INFO stats instantaneous_ops_per_sec: a rate sampled
         # from total_commands_processed, in Redis's place ahead
         # of sync_full. It reads 0 right after RESETSTAT (the
@@ -1677,14 +1686,15 @@ def main():
         cycles_raw = c.cmd("INFO", "stats")
         check("INFO stats eventloop_cycles field order",
               [line.split(":")[0] for line in cycles_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-9:],
+               if ":" in line and not line.startswith("#")][-10:],
               ["eventloop_cycles", "eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
                "tracking_total_prefixes",
-               "unexpected_error_replies"])
+               "unexpected_error_replies",
+               "dump_payload_sanitizations"])
         cycles_first = int(
             stats_fields(cycles_raw)["eventloop_cycles"])
         check("INFO stats eventloop_cycles after RESETSTAT",
@@ -1742,14 +1752,15 @@ def main():
         check("INFO stats eventloop_duration_sum field order",
               [line.split(":")[0]
                for line in dur_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-8:],
+               if ":" in line and not line.startswith("#")][-9:],
               ["eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
                "tracking_total_prefixes",
-               "unexpected_error_replies"])
+               "unexpected_error_replies",
+               "dump_payload_sanitizations"])
         dur_first = int(stats_fields(dur_raw)
                         ["eventloop_duration_sum"])
         check("INFO stats eventloop_duration_sum after RESETSTAT",
@@ -1817,13 +1828,14 @@ def main():
         check("INFO stats eventloop_duration_cmd_sum field order",
               [line.split(":")[0]
                for line in cmd_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-7:],
+               if ":" in line and not line.startswith("#")][-8:],
               ["eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
                "tracking_total_prefixes",
-               "unexpected_error_replies"])
+               "unexpected_error_replies",
+               "dump_payload_sanitizations"])
         cmd_first = int(stats_fields(cmd_raw)
                         ["eventloop_duration_cmd_sum"])
         check("INFO stats eventloop_duration_cmd_sum after RESETSTAT",
@@ -1891,12 +1903,13 @@ def main():
         check("INFO stats cycles_per_sec field order",
               [line.split(":")[0]
                for line in rate_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-6:],
+               if ":" in line and not line.startswith("#")][-7:],
               ["instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
                "tracking_total_prefixes",
-               "unexpected_error_replies"])
+               "unexpected_error_replies",
+               "dump_payload_sanitizations"])
         rate_first = int(stats_fields(rate_raw)[
             "instantaneous_eventloop_cycles_per_sec"])
         check("INFO stats cycles_per_sec after RESETSTAT",
@@ -1966,11 +1979,12 @@ def main():
         check("INFO stats duration_usec field order",
               [line.split(":")[0]
                for line in avg_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-5:],
+               if ":" in line and not line.startswith("#")][-6:],
               ["instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
                "tracking_total_prefixes",
-               "unexpected_error_replies"])
+               "unexpected_error_replies",
+               "dump_payload_sanitizations"])
         check("INFO stats duration_usec after RESETSTAT",
               avg_first, 0)
         # Idle: timeout turns feed the sampler, so after a
@@ -2024,10 +2038,11 @@ def main():
         check("INFO stats tracking totals field order",
               [line.split(":")[0]
                for line in trstats_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-4:],
+               if ":" in line and not line.startswith("#")][-5:],
               ["tracking_total_keys", "tracking_total_items",
                "tracking_total_prefixes",
-               "unexpected_error_replies"])
+               "unexpected_error_replies",
+               "dump_payload_sanitizations"])
         check("INFO stats tracking totals start at zero",
               tracking_counts(), ("0", "0"))
         check("SET trstats keys",
@@ -2199,6 +2214,110 @@ def main():
               trpfx_gone, "0")
         check("DEL trpfx key cleanup",
               c.cmd("DEL", "trpfx:a"), 1)
+        # INFO stats dump_payload_sanitizations: client DUMP
+        # payloads put through RESTORE's deep whole-payload
+        # validation, in Redis's place after
+        # unexpected_error_replies. A payload that reaches the
+        # strict parse counts whether it is adopted or refused
+        # as Bad data format; one refused before the parse --
+        # BUSYKEY (checked before the payload is looked at),
+        # malformed hex, a wrong checksum, or a RESTORE refused
+        # on its arguments -- counts nothing, and DUMP, which
+        # only serializes, counts nothing. A queued RESTORE
+        # counts at EXEC, and CONFIG RESETSTAT zeroes it. (A
+        # RESTORE streamed from a primary is validated the same
+        # way and counts nothing on the replica, Redis's
+        # sanitize-dump-payload clients default; that boundary
+        # is pinned in the replication section below.)
+        def sanitizations():
+            return stats_fields(c.cmd("INFO", "stats")).get(
+                "dump_payload_sanitizations")
+
+        check("CONFIG RESETSTAT for dump sanitizations",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        dps_raw = c.cmd("INFO", "stats")
+        check("INFO stats dump sanitizations field order",
+              [line.split(":")[0]
+               for line in dps_raw.split("\r\n")
+               if ":" in line and not line.startswith("#")][-2:],
+              ["unexpected_error_replies",
+               "dump_payload_sanitizations"])
+        check("INFO stats dump sanitizations start at zero",
+              sanitizations(), "0")
+        check("SET dps source", c.cmd("SET", "dps:src", "hello"),
+              "OK")
+        dps_payload = c.cmd("DUMP", "dps:src")
+        check("DUMP counts no sanitization", sanitizations(), "0")
+        check("RESTORE for dump sanitizations",
+              c.cmd("RESTORE", "dps:dst", "0", dps_payload), "OK")
+        check("INFO stats dump sanitizations counts restore",
+              sanitizations(), "1")
+        check("RESTORE busykey for dump sanitizations",
+              c.cmd("RESTORE", "dps:dst", "0", dps_payload),
+              ("error", "BUSYKEY Target key name already exists."))
+        check("RESTORE busykey garbage for dump sanitizations",
+              c.cmd("RESTORE", "dps:dst", "0", "garbage"),
+              ("error", "BUSYKEY Target key name already exists."))
+        dps_tampered = (dps_payload[:4] +
+                        ("0" if dps_payload[4] != "0" else "1") +
+                        dps_payload[5:])
+        check("RESTORE tampered for dump sanitizations",
+              c.cmd("RESTORE", "dps:dst", "0", dps_tampered,
+                    "REPLACE"),
+              ("error",
+               "ERR DUMP payload version or checksum are wrong"))
+        check("RESTORE garbage for dump sanitizations",
+              c.cmd("RESTORE", "dps:bad", "0", "nothex!!"),
+              ("error", "ERR Bad data format"))
+        check("RESTORE negative ttl for dump sanitizations",
+              c.cmd("RESTORE", "dps:bad", "-1", dps_payload),
+              ("error", "ERR Invalid TTL value, must be >= 0"))
+        check("RESTORE unknown option for dump sanitizations",
+              c.cmd("RESTORE", "dps:bad", "0", dps_payload,
+                    "BOGUS"),
+              ("error", "ERR syntax error"))
+        check("INFO stats dump sanitizations refusals add none",
+              sanitizations(), "1")
+        # A payload with a valid version and CRC64 trailer whose
+        # value does not parse (here: a type byte no value has)
+        # reaches the deep parse and counts, refused or not.
+        dps_crc_table = []
+        for _i in range(256):
+            _crc = _i
+            for _ in range(8):
+                _crc = ((_crc >> 1) ^ 0xad93d23594c935a9
+                        if _crc & 1 else _crc >> 1)
+            dps_crc_table.append(_crc)
+        dps_body = b"\xff\x01\x00"
+        dps_sum = 0
+        for _b in dps_body:
+            dps_sum = (dps_crc_table[(dps_sum ^ _b) & 0xff]
+                       ^ (dps_sum >> 8))
+        dps_forged = (dps_body
+                      + dps_sum.to_bytes(8, "little")).hex()
+        check("RESTORE forged bad type for dump sanitizations",
+              c.cmd("RESTORE", "dps:bad", "0", dps_forged),
+              ("error", "ERR Bad data format"))
+        check("INFO stats dump sanitizations counts bad parse",
+              sanitizations(), "2")
+        check("MULTI for dump sanitizations", c.cmd("MULTI"), "OK")
+        check("RESTORE queued for dump sanitizations",
+              c.cmd("RESTORE", "dps:tx", "0", dps_payload),
+              "QUEUED")
+        dps_other = Client(PORT)
+        check("queued RESTORE counts no sanitization yet",
+              stats_fields(dps_other.cmd("INFO", "stats")).get(
+                  "dump_payload_sanitizations"), "2")
+        dps_other.close()
+        check("EXEC for dump sanitizations", c.cmd("EXEC"), ["OK"])
+        check("INFO stats dump sanitizations counts at EXEC",
+              sanitizations(), "3")
+        check("CONFIG RESETSTAT zeroes dump sanitizations",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("INFO stats dump sanitizations zeroed",
+              sanitizations(), "0")
+        check("DEL dps keys cleanup",
+              c.cmd("DEL", "dps:src", "dps:dst", "dps:tx"), 3)
         # INFO clients: connected_clients /
         # client_recent_max_input_buffer /
         # client_recent_max_output_buffer / blocked_clients /
@@ -11430,7 +11549,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.174.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.175.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -11583,6 +11702,35 @@ def main():
               r.cmd("CONFIG", "RESETSTAT"), "OK")
         check("repl unexpected_error_replies zeroed by RESETSTAT",
               repl_error_counts(), ("0", "0"))
+        # dump_payload_sanitizations: the RESTORE a client asks
+        # the primary for counts there; the same RESTORE streamed
+        # to the replica is validated whole the same way and
+        # counts nothing there (Redis's sanitize-dump-payload
+        # clients default). The replica's counter was zeroed by
+        # the RESETSTAT above and no client has restored on it.
+        def sanitizations_on(client):
+            return stats_fields(client.cmd("INFO", "stats")).get(
+                "dump_payload_sanitizations")
+
+        check("repl SET dps source",
+              p.cmd("SET", "dpsrepl:src", "hello"), "OK")
+        dpsrepl_before = int(sanitizations_on(p))
+        check("repl RESTORE on primary",
+              p.cmd("RESTORE", "dpsrepl:dst", "0",
+                    p.cmd("DUMP", "dpsrepl:src")), "OK")
+        check("repl dump sanitizations count on primary",
+              sanitizations_on(p), str(dpsrepl_before + 1))
+        dpsrepl_arrived = None
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            dpsrepl_arrived = r.cmd("GET", "dpsrepl:dst")
+            if dpsrepl_arrived == "hello":
+                break
+            time.sleep(0.1)
+        check("repl streamed RESTORE arrived",
+              dpsrepl_arrived, "hello")
+        check("repl dump sanitizations streamed counts none",
+              sanitizations_on(r), "0")
         # Replication offsets: the primary counts forwarded stream bytes,
         # the replica tracks the same position, and PSYNC answers
         # FULLRESYNC (no backlog yet) then a full sync.

@@ -1226,7 +1226,9 @@ static int restore_parse(Store *tmp, const char *key,
 }
 
 int rdb_restore(Store *s, const char *key, const char *payload,
-                long long expire_at, int replace, long long idle_ms) {
+                long long expire_at, int replace, long long idle_ms,
+                int *sanitized) {
+    if (sanitized) *sanitized = 0;
     /* BUSYKEY before the payload is even looked at, as in Redis:
        a restore onto an existing key without REPLACE fails the
        same way whatever the payload holds. */
@@ -1262,7 +1264,13 @@ int rdb_restore(Store *s, const char *key, const char *payload,
         return -2;
     }
     /* The placeholder name only ever lives in the scratch store;
-       store_adopt renames the entry as it moves it. */
+       store_adopt renames the entry as it moves it. Reaching the
+       parse is the deep sanitization: the payload is validated
+       whole, stricter than a snapshot record, before any of it is
+       adopted, so it counts whether the parse accepts it or not.
+       A payload refused earlier -- BUSYKEY, malformed hex, a wrong
+       version or checksum -- was never sanitized. */
+    if (sanitized) *sanitized = 1;
     int rc = restore_parse(tmp, "cinder:restore", data,
                            len - DUMP_TRAILER_LEN);
     free(data);

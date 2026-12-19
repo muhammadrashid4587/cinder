@@ -106,8 +106,14 @@ int rdb_dump(Store *s, const char *key, char **out, size_t *outlen);
    the key already exists and replace is 0 (checked before the
    payload is looked at, as in Redis), -1 when the payload is not
    a well-formed value, -2 on out of memory, -3 when the payload
-   version or checksum is wrong. */
+   version or checksum is wrong. *sanitized (when non-NULL) is set
+   to 1 when the payload got as far as that whole-payload parse --
+   hex decoded, version and checksum verified -- whether the parse
+   then accepted it or not, and left 0 when it never did (BUSYKEY,
+   malformed hex, a wrong version or checksum): the deep
+   sanitization INFO stats' dump_payload_sanitizations counts. */
 int rdb_restore(Store *s, const char *key, const char *payload,
-                long long expire_at, int replace, long long idle_ms);
+                long long expire_at, int replace, long long idle_ms,
+                int *sanitized);
 
 #endif
