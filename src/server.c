@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.179.0"
+#define CINDER_VERSION "0.180.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -592,16 +592,40 @@ static long long g_rdb_saves; /* INFO stats' rdb_saves, as in Redis:
     (loaded, not saved here) count nothing. Guarded by
     g_bgsave_mu with the rest of the save status block, since the
     BGSAVE worker is one of the two places that increments it. */
+static long long g_rdb_dirty; /* mutating commands propagated (to
+    the AOF and replicas) in this process -- one per command that
+    actually changed state, however many keys it touched, counted
+    in propagate_command (and at XREADGROUP's two direct-append
+    sites, which propagate without it). Reads, no-op writes (a
+    refused SET NX, a DEL of a missing key), errors, and AOF
+    replay / snapshot load at startup (already-persisted state
+    being restored) count nothing; a write streamed from a
+    primary counts here, as it does on a Redis replica. Only the
+    event loop increments it. */
+static long long g_rdb_dirty_at_last_save; /* g_rdb_dirty as of
+    the last snapshot that actually landed: a SAVE captures the
+    current value (it serializes on the loop, so the snapshot
+    holds every change counted so far), a BGSAVE captures the
+    value at serialize time and the worker installs it only if
+    the write lands, so writes that arrive while a BGSAVE is in
+    flight -- not in its snapshot -- stay counted after it
+    completes, and a failed save moves nothing. INFO stats'
+    rdb_changes_since_last_save is the difference, as in Redis.
+    It is persistence state, not a statistic: CONFIG RESETSTAT
+    leaves both counters alone. Guarded by g_bgsave_mu, since
+    the BGSAVE worker installs it. */
 
 typedef struct {
     char *data; /* serialized snapshot bytes; the worker frees them */
     size_t len;
     char path[1024]; /* dump.rdb path, copied at submit time */
+    long long dirty_at_snapshot; /* g_rdb_dirty at serialize time */
 } BgsaveJob;
 
 static void bgsave_run(void *arg) {
     BgsaveJob *job = arg;
     int rc = rdb_write_snapshot(job->path, ".bgsave.tmp", job->data, job->len);
+    long long dirty_at_snapshot = job->dirty_at_snapshot;
     free(job->data);
     free(job);
     pthread_mutex_lock(&g_bgsave_mu);
@@ -611,6 +635,10 @@ static void bgsave_run(void *arg) {
     if (rc == 0) {
         g_rdb_last_save_time = now_ms() / 1000;
         g_rdb_saves++;
+        /* Only forward: a SAVE that landed while this BGSAVE was
+           in flight already captured a later point. */
+        if (dirty_at_snapshot > g_rdb_dirty_at_last_save)
+            g_rdb_dirty_at_last_save = dirty_at_snapshot;
     }
     pthread_mutex_unlock(&g_bgsave_mu);
     printf("cinder: background save %s\n", rc == 0 ? "finished" : "failed");
@@ -619,15 +647,22 @@ static void bgsave_run(void *arg) {
 
 /* Copy the background-save status out from under the mutex. */
 static void bgsave_info(int *in_progress, int *last_status, long long *last_ms,
-                        long long *last_save_sec, long long *rdb_saves) {
+                        long long *last_save_sec, long long *rdb_saves,
+                        long long *changes_since_last_save) {
     pthread_mutex_lock(&g_bgsave_mu);
     *in_progress = g_bgsave_in_progress;
     *last_status = g_bgsave_last_status;
     *last_ms = g_bgsave_last_ms;
     *last_save_sec = g_rdb_last_save_time;
     *rdb_saves = g_rdb_saves;
+    *changes_since_last_save =
+        g_rdb_dirty - g_rdb_dirty_at_last_save;
     pthread_mutex_unlock(&g_bgsave_mu);
 }
+
+/* One mutating command propagated: one more change the last
+   landed snapshot does not hold (see g_rdb_dirty). */
+static void rdb_note_change(void) { g_rdb_dirty++; }
 
 static void on_signal(int sig) {
     (void)sig;
@@ -1442,6 +1477,10 @@ static void rewrite_clear(void) {
    the non-rewritten form is encoded from argv too. */
 static unsigned long long propagate_command(char **argv, int argc,
                                             const char *raw, size_t rawlen) {
+    /* Every caller gates on dispatch's mutated return, so this
+       is the one place a propagated change is counted for
+       rdb_changes_since_last_save. */
+    rdb_note_change();
     char **av = g_rewrite_argv ? g_rewrite_argv : argv;
     int ac = g_rewrite_argv ? g_rewrite_argc : argc;
     unsigned long long seq = aof_append(av, ac);
@@ -4228,8 +4267,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            current connected-client count
            -- and nothing
            else: the slow log and the latency monitor have their
-           own RESETs, and uptime, key count, replication offsets
-           and last-save state are state, not statistics. REWRITE
+           own RESETs, and uptime, key count, replication offsets,
+           last-save state and rdb_changes_since_last_save are
+           state, not statistics. REWRITE
            stays an honest error: there is no config file to
            rewrite (settings come from the command line and do not
            persist across a restart). */
@@ -4269,7 +4309,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    concurrent_connections_peak to",
                 "    the current connected-client count.",
                 "    The slow log and latency monitor keep their",
-                "    own RESETs and are not cleared.",
+                "    own RESETs and are not cleared, and",
+                "    rdb_changes_since_last_save stands: it is",
+                "    persistence state, not a statistic.",
                 "REWRITE",
                 "    Not supported: cinder has no config file to rewrite.",
                 "HELP",
@@ -10414,11 +10456,20 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            BGSAVE whose worker landed it (see the counter by
            the save status block); a failed save, a BGSAVE
            refused while one is in progress, and a snapshot
-           received over the replication link count nothing.
+           received over the replication link count nothing,
+           then `rdb_changes_since_last_save`, mutating
+           commands propagated since the last snapshot that
+           landed (same block): one per command that changed
+           state, reads and no-op writes counting nothing, a
+           SAVE clearing it, a BGSAVE clearing only the
+           changes its snapshot held (writes during the save
+           stay counted), a failed save clearing nothing.
            CONFIG RESETSTAT zeroes all fourteen counters,
            clears the instantaneous-rate sample windows,
            resets the peak to the current connected-client
-           count, and leaves the tracking table alone.
+           count, and leaves the tracking table and
+           rdb_changes_since_last_save alone -- the latter is
+           persistence state, not a statistic, as in Redis.
            Commandstats is one
            `cmdstat_<command>` line per command with recorded
            calls, in COMMAND-table order,
@@ -10491,9 +10542,11 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             dbuf_putf(&info, "threadpool_jobs_completed:%lld\r\n", tp_jobs_completed(g_pool));
             {
                 int in_progress = 0, last_status = 0;
-                long long last_ms = 0, last_save_sec = 0, rdb_saves = 0;
+                long long last_ms = 0, last_save_sec = 0, rdb_saves = 0,
+                    changes_since_last_save = 0;
                 bgsave_info(&in_progress, &last_status, &last_ms,
-                            &last_save_sec, &rdb_saves);
+                            &last_save_sec, &rdb_saves,
+                            &changes_since_last_save);
                 dbuf_putf(&info, "bgsave_in_progress:%d\r\n", in_progress);
                 dbuf_putf(&info, "last_bgsave_status:%s\r\n",
                           last_status == 0 ? "none" : last_status == 1 ? "ok" : "error");
@@ -10622,10 +10675,15 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                       g_concurrent_connections_peak);
             {
                 int in_progress = 0, last_status = 0;
-                long long last_ms = 0, last_save_sec = 0, rdb_saves = 0;
+                long long last_ms = 0, last_save_sec = 0, rdb_saves = 0,
+                    changes_since_last_save = 0;
                 bgsave_info(&in_progress, &last_status, &last_ms,
-                            &last_save_sec, &rdb_saves);
+                            &last_save_sec, &rdb_saves,
+                            &changes_since_last_save);
                 dbuf_putf(&info, "rdb_saves:%lld\r\n", rdb_saves);
+                dbuf_putf(&info,
+                          "rdb_changes_since_last_save:%lld\r\n",
+                          changes_since_last_save);
             }
         }
         if (want_keyspace) {
@@ -10779,6 +10837,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
         pthread_mutex_lock(&g_bgsave_mu);
         g_rdb_last_save_time = now_ms() / 1000;
         g_rdb_saves++;
+        g_rdb_dirty_at_last_save = g_rdb_dirty;
         pthread_mutex_unlock(&g_bgsave_mu);
         aof_fsync();
         dbuf_simple(reply, "OK");
@@ -10791,9 +10850,11 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            in progress is rejected rather than queued behind it, so a
            client never waits on a stale snapshot. */
         int in_progress = 0, last_status = 0;
-        long long last_ms = 0, last_save_sec = 0, rdb_saves = 0;
+        long long last_ms = 0, last_save_sec = 0, rdb_saves = 0,
+            changes_since_last_save = 0;
         bgsave_info(&in_progress, &last_status, &last_ms,
-                    &last_save_sec, &rdb_saves);
+                    &last_save_sec, &rdb_saves,
+                    &changes_since_last_save);
         if (in_progress)
             return dbuf_error(reply, "background save already in progress"), 0;
         /* Serialize on the event-loop thread: the snapshot is a
@@ -10810,6 +10871,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
         }
         job->data = data;
         job->len = len;
+        /* The snapshot holds every change counted up to here and
+           none after, whenever the worker lands it. */
+        job->dirty_at_snapshot = g_rdb_dirty;
         snprintf(job->path, sizeof(job->path), "%s", g_rdb_path);
         pthread_mutex_lock(&g_bgsave_mu);
         g_bgsave_in_progress = 1;
@@ -10833,9 +10897,11 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            value INFO reports as rdb_last_save_time, as in real
            Redis. Read-only: nothing is logged or replicated. */
         int in_progress = 0, last_status = 0;
-        long long last_ms = 0, last_save_sec = 0, rdb_saves = 0;
+        long long last_ms = 0, last_save_sec = 0, rdb_saves = 0,
+            changes_since_last_save = 0;
         bgsave_info(&in_progress, &last_status, &last_ms,
-                    &last_save_sec, &rdb_saves);
+                    &last_save_sec, &rdb_saves,
+                    &changes_since_last_save);
         dbuf_int(reply, last_save_sec);
         return 0;
     }
@@ -14024,6 +14090,7 @@ static void handle_xreadgroup(Client *c, char **argv, int argc) {
     if (a.block_ms < 0 || rc != 0) {
         unsigned long long aof_seq = 0;
         if (rc == 1 && changed && !g_replaying) {
+            rdb_note_change(); /* propagates without propagate_command */
             aof_seq = aof_append(argv, argc);
             Dbuf raw = {0};
             emit_resp_cmd(&raw, argv, argc);
@@ -14282,6 +14349,7 @@ static void xread_blocked_check(void) {
         }
         unsigned long long aof_seq = 0;
         if (rc == 1 && changed && !g_replaying) {
+            rdb_note_change(); /* propagates without propagate_command */
             aof_seq = aof_append(b->argv, b->argc);
             Dbuf raw = {0};
             emit_resp_cmd(&raw, b->argv, b->argc);

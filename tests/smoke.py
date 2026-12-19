@@ -1255,13 +1255,20 @@ def main():
             # mark over the server's whole history (or since
             # the last RESETSTAT, which resets it to the
             # count then connected), so its exact value
-            # depends on which clients have overlapped; pin
+            # depends on which clients have overlapped, and
+            # rdb_changes_since_last_save counts every
+            # mutating command since the last landed snapshot
+            # (RESETSTAT does not zero it: persistence state,
+            # not a statistic), so on this long-lived server
+            # its exact value is history, not the window; pin
             # cycles and the peak as integers of at least 1
             # (the asking client itself) and the durations,
-            # the rate, and the average as non-negative
-            # integers, and compare every other field exactly.
-            # The peak's exact moves are pinned by the
-            # dedicated checks below.
+            # the rate, the average, and the changes count as
+            # non-negative integers, and compare every other
+            # field exactly. The peak's and the changes
+            # count's exact moves are pinned by the dedicated
+            # checks below (the latter on the fresh BGSAVE
+            # server).
             fields = stats_fields(raw)
             cycles = fields.pop("eventloop_cycles", "")
             duration = fields.pop("eventloop_duration_sum", "")
@@ -1273,6 +1280,8 @@ def main():
                 "instantaneous_eventloop_duration_usec", "")
             peak = fields.pop(
                 "concurrent_connections_peak", "")
+            changes = fields.pop(
+                "rdb_changes_since_last_save", "")
             return fields, (cycles.isdigit()
                             and int(cycles) >= 1
                             and duration.isdigit()
@@ -1280,7 +1289,8 @@ def main():
                             and cycles_rate.isdigit()
                             and duration_avg.isdigit()
                             and peak.isdigit()
-                            and int(peak) >= 1)
+                            and int(peak) >= 1
+                            and changes.isdigit())
 
         def stats_without_ops(raw):
             # The instantaneous rates are sampled, so away from
@@ -1625,7 +1635,8 @@ def main():
                "instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
                "concurrent_connections_peak",
-               "rdb_saves"])
+               "rdb_saves",
+               "rdb_changes_since_last_save"])
         check("INFO stats total_error_replies zeroed",
               stats_without_cycles(ter_raw),
               ({"instantaneous_ops_per_sec": "0",
@@ -1808,7 +1819,7 @@ def main():
         cycles_raw = c.cmd("INFO", "stats")
         check("INFO stats eventloop_cycles field order",
               [line.split(":")[0] for line in cycles_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-16:],
+               if ":" in line and not line.startswith("#")][-17:],
               ["eventloop_cycles", "eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
@@ -1822,7 +1833,8 @@ def main():
                "instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
                "concurrent_connections_peak",
-               "rdb_saves"])
+               "rdb_saves",
+               "rdb_changes_since_last_save"])
         cycles_first = int(
             stats_fields(cycles_raw)["eventloop_cycles"])
         check("INFO stats eventloop_cycles after RESETSTAT",
@@ -1880,7 +1892,7 @@ def main():
         check("INFO stats eventloop_duration_sum field order",
               [line.split(":")[0]
                for line in dur_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-15:],
+               if ":" in line and not line.startswith("#")][-16:],
               ["eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
@@ -1894,7 +1906,8 @@ def main():
                "instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
                "concurrent_connections_peak",
-               "rdb_saves"])
+               "rdb_saves",
+               "rdb_changes_since_last_save"])
         dur_first = int(stats_fields(dur_raw)
                         ["eventloop_duration_sum"])
         check("INFO stats eventloop_duration_sum after RESETSTAT",
@@ -1962,7 +1975,7 @@ def main():
         check("INFO stats eventloop_duration_cmd_sum field order",
               [line.split(":")[0]
                for line in cmd_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-14:],
+               if ":" in line and not line.startswith("#")][-15:],
               ["eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
@@ -1975,7 +1988,8 @@ def main():
                "instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
                "concurrent_connections_peak",
-               "rdb_saves"])
+               "rdb_saves",
+               "rdb_changes_since_last_save"])
         cmd_first = int(stats_fields(cmd_raw)
                         ["eventloop_duration_cmd_sum"])
         check("INFO stats eventloop_duration_cmd_sum after RESETSTAT",
@@ -2043,7 +2057,7 @@ def main():
         check("INFO stats cycles_per_sec field order",
               [line.split(":")[0]
                for line in rate_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-13:],
+               if ":" in line and not line.startswith("#")][-14:],
               ["instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
@@ -2055,7 +2069,8 @@ def main():
                "instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
                "concurrent_connections_peak",
-               "rdb_saves"])
+               "rdb_saves",
+               "rdb_changes_since_last_save"])
         rate_first = int(stats_fields(rate_raw)[
             "instantaneous_eventloop_cycles_per_sec"])
         check("INFO stats cycles_per_sec after RESETSTAT",
@@ -2125,7 +2140,7 @@ def main():
         check("INFO stats duration_usec field order",
               [line.split(":")[0]
                for line in avg_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-12:],
+               if ":" in line and not line.startswith("#")][-13:],
               ["instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
                "tracking_total_prefixes",
@@ -2136,7 +2151,8 @@ def main():
                "instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
                "concurrent_connections_peak",
-               "rdb_saves"])
+               "rdb_saves",
+               "rdb_changes_since_last_save"])
         check("INFO stats duration_usec after RESETSTAT",
               avg_first, 0)
         # Idle: timeout turns feed the sampler, so after a
@@ -2190,7 +2206,7 @@ def main():
         check("INFO stats tracking totals field order",
               [line.split(":")[0]
                for line in trstats_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-11:],
+               if ":" in line and not line.startswith("#")][-12:],
               ["tracking_total_keys", "tracking_total_items",
                "tracking_total_prefixes",
                "unexpected_error_replies",
@@ -2200,7 +2216,8 @@ def main():
                "instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
                "concurrent_connections_peak",
-               "rdb_saves"])
+               "rdb_saves",
+               "rdb_changes_since_last_save"])
         check("INFO stats tracking totals start at zero",
               tracking_counts(), ("0", "0"))
         check("SET trstats keys",
@@ -2397,7 +2414,7 @@ def main():
         check("INFO stats dump sanitizations field order",
               [line.split(":")[0]
                for line in dps_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-8:],
+               if ":" in line and not line.startswith("#")][-9:],
               ["unexpected_error_replies",
                "dump_payload_sanitizations",
                "total_net_repl_input_bytes",
@@ -2405,7 +2422,8 @@ def main():
                "instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
                "concurrent_connections_peak",
-               "rdb_saves"])
+               "rdb_saves",
+               "rdb_changes_since_last_save"])
         check("INFO stats dump sanitizations start at zero",
               sanitizations(), "0")
         check("SET dps source", c.cmd("SET", "dps:src", "hello"),
@@ -11600,6 +11618,13 @@ def main():
                     return int(line.split(":", 1)[1])
             return -1
 
+        def rdb_changes():
+            for line in c.cmd("INFO", "stats").split("\r\n"):
+                if line.startswith(
+                        "rdb_changes_since_last_save:"):
+                    return int(line.split(":", 1)[1])
+            return -1
+
         info = c.cmd("INFO")
         check("bgsave INFO threads", "threads:2" in info, True)
         check("bgsave INFO no save yet", "last_bgsave_status:none" in info, True)
@@ -11607,6 +11632,8 @@ def main():
               rdb_last_save_time(info), 0)
         check("bgsave LASTSAVE 0 before any save", c.cmd("LASTSAVE"), 0)
         check("bgsave rdb_saves 0 before any save", rdb_saves(), 0)
+        check("bgsave rdb_changes 0 before any write",
+              rdb_changes(), 0)
         check("bgsave LASTSAVE arity",
               c.cmd("LASTSAVE", "x"),
               ("error", "ERR wrong number of arguments for 'lastsave' command"))
@@ -11617,6 +11644,17 @@ def main():
         check("bgsave HSET", c.cmd("HSET", "bghash", "f1", "v1"), 1)
         check("bgsave SET ttl", c.cmd("SET", "bgttl", "v", "EX", "100"), "OK")
         check("bgsave SET expiring", c.cmd("SET", "bggone", "v", "PX", "50"), "OK")
+        # Six mutating commands, one change each however many
+        # elements they carried; reads and no-op writes add none.
+        check("bgsave rdb_changes 6 after six writes",
+              rdb_changes(), 6)
+        check("bgsave GET counts no change",
+              c.cmd("GET", "bgstr"), "hello")
+        check("bgsave SET NX refused counts no change",
+              c.cmd("SET", "bgstr", "other", "NX"), None)
+        check("bgsave DEL missing counts no change",
+              c.cmd("DEL", "bgmissing"), 0)
+        check("bgsave rdb_changes still 6", rdb_changes(), 6)
         time.sleep(0.1)
         check("bgsave BGSAVE", c.cmd("BGSAVE"), "Background saving started")
         # The save runs on a worker thread; poll INFO until it lands.
@@ -11630,6 +11668,8 @@ def main():
         check("bgsave completes", saved, True)
         check("bgsave INFO not in progress", "bgsave_in_progress:0" in c.cmd("INFO"), True)
         check("bgsave rdb_saves 1 after BGSAVE", rdb_saves(), 1)
+        check("bgsave rdb_changes 0 after BGSAVE lands",
+              rdb_changes(), 0)
         # rdb_last_save_time is epoch seconds of the last successful
         # save: 0 until one lands, then within a few seconds of now,
         # and in step with last_bgsave_time_ms.
@@ -11645,8 +11685,13 @@ def main():
         check("bgsave LASTSAVE near now",
               abs(c.cmd("LASTSAVE") - int(time.time())) <= 5, True)
         # A synchronous SAVE advances it too: two saves a second apart
-        # must report a later epoch second.
+        # must report a later epoch second. Two changes since the
+        # BGSAVE (a SET and its DEL) clear when the SAVE lands.
+        check("bgsave SET change", c.cmd("SET", "bgchg", "v"), "OK")
+        check("bgsave DEL change", c.cmd("DEL", "bgchg"), 1)
+        check("bgsave rdb_changes 2 before SAVE", rdb_changes(), 2)
         check("bgsave SAVE", c.cmd("SAVE"), "OK")
+        check("bgsave rdb_changes 0 after SAVE", rdb_changes(), 0)
         t1 = rdb_last_save_time(c.cmd("INFO"))
         time.sleep(1.2)
         check("bgsave SAVE again", c.cmd("SAVE"), "OK")
@@ -11666,6 +11711,11 @@ def main():
         # its completion timestamp must advance past the first save's.
         t_before = bgsave_ms(c.cmd("INFO"))
         check("bgsave again", c.cmd("BGSAVE"), "Background saving started")
+        # Serialized before this reply, so this write is not in
+        # the snapshot whenever the worker lands it: it stays
+        # counted after completion either way.
+        check("bgsave SET during BGSAVE",
+              c.cmd("SET", "bgchg", "v"), "OK")
         deadline = time.time() + 5
         saved = False
         while time.time() < deadline:
@@ -11676,17 +11726,27 @@ def main():
         check("bgsave second completes", saved, True)
         check("bgsave GET while saving", c.cmd("GET", "bgstr"), "hello")
         check("bgsave rdb_saves 4 after second BGSAVE", rdb_saves(), 4)
+        check("bgsave rdb_changes 1 for write during BGSAVE",
+              rdb_changes(), 1)
+        check("bgsave DEL during-BGSAVE key",
+              c.cmd("DEL", "bgchg"), 1)
+        check("bgsave rdb_changes 2", rdb_changes(), 2)
         # rdb_saves is a cumulative statistic: RESETSTAT zeroes
         # it (last-save state stands), and the next completed
-        # save counts from there.
+        # save counts from there. rdb_changes_since_last_save
+        # is persistence state, not a statistic: it stands.
         check("bgsave CONFIG RESETSTAT for rdb_saves",
               c.cmd("CONFIG", "RESETSTAT"), "OK")
         check("bgsave rdb_saves zeroed by RESETSTAT", rdb_saves(), 0)
+        check("bgsave rdb_changes survives RESETSTAT",
+              rdb_changes(), 2)
         check("bgsave LASTSAVE survives RESETSTAT",
               c.cmd("LASTSAVE") > 0, True)
         check("bgsave SAVE after RESETSTAT", c.cmd("SAVE"), "OK")
         check("bgsave rdb_saves 1 after post-reset SAVE",
               rdb_saves(), 1)
+        check("bgsave rdb_changes 0 after post-reset SAVE",
+              rdb_changes(), 0)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -11734,7 +11794,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.179.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.180.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -12069,11 +12129,12 @@ def main():
         check("INFO stats repl kbps field order",
               [line.split(":")[0]
                for line in repl_kbps_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-4:],
+               if ":" in line and not line.startswith("#")][-5:],
               ["instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
                "concurrent_connections_peak",
-               "rdb_saves"])
+               "rdb_saves",
+               "rdb_changes_since_last_save"])
         check("repl kbps zeroed primary",
               repl_kbps(p), (0.0, 0.0))
         check("repl kbps zeroed replica",
