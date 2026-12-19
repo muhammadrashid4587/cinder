@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.175.0"
+#define CINDER_VERSION "0.176.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -67,6 +67,38 @@ static long long g_commands_processed;
 static long long g_connections_received;
 static long long g_net_input_bytes;
 static long long g_net_output_bytes;
+/* INFO stats' total_net_repl_input_bytes /
+   total_net_repl_output_bytes, as in Redis: the
+   replication share of the net byte counters above, counted
+   at the same read()/write() sites and only for bytes that
+   actually transferred, so each is always a subset of its
+   total. A socket counts while it is a replication socket
+   at the moment of transfer -- a replica connection on the
+   primary (is_replica) or this node's outbound link to its
+   primary (is_repl_link); a normal client's bytes count in
+   the totals only, and MIGRATE's outbound socket, not a
+   client, counts in neither pair. The flag-at-transfer
+   boundary draws the handshake line: on the primary the
+   SYNC/PSYNC request (and any AUTH ahead of it) is read
+   while the connection is still a normal client, so it is
+   not replication input, while everything written back
+   once it is marked a replica -- the +FULLRESYNC/+CONTINUE
+   line, the full-sync dump or backlog replay, the live
+   stream, and the +PONG or read-only error answering a
+   replica's PING -- is replication output, as is a PING
+   read from the replica after that. On the replica the
+   link is a replication socket from creation, so the AUTH
+   (when --masterauth is set) and PSYNC request written on
+   it are replication output and the +OK, sync markers,
+   dump, backlog replay, and live stream read back are
+   replication input; replies to streamed commands are
+   discarded and never written, so they add no output. A
+   chained replica counts both sides independently: input
+   on its link to its primary, output to its own replicas.
+   Cumulative statistics: CONFIG RESETSTAT zeroes both
+   with the totals they are subsets of. */
+static long long g_net_repl_input_bytes;
+static long long g_net_repl_output_bytes;
 /* INFO stats' read/write counters, as in Redis:
    total_reads_processed / total_writes_processed count read and
    write *events* on client sockets, not read/write commands --
@@ -4118,6 +4150,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            thread-pool jobs, completed AOF syncs, INFO's
            keyspace hits/misses and expired/evicted keys, and
            the connection/network and read/write-event counters,
+           total_net_repl_input_bytes /
+           total_net_repl_output_bytes,
            the replication-sync counters,
            total_error_replies /
            unexpected_error_replies /
@@ -4155,7 +4189,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    INFO's keyspace hits/misses and",
                 "    expired/evicted keys, and the",
                 "    connection/network and read/write-event",
-                "    counters, the replication-sync counters,",
+                "    counters, total_net_repl_input_bytes /",
+                "    total_net_repl_output_bytes, the",
+                "    replication-sync counters,",
                 "    total_error_replies /",
                 "    unexpected_error_replies /",
                 "    dump_payload_sanitizations, and the",
@@ -4224,6 +4260,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             g_connections_received = 0;
             g_net_input_bytes = 0;
             g_net_output_bytes = 0;
+            g_net_repl_input_bytes = 0;
+            g_net_repl_output_bytes = 0;
             g_reads_processed = 0;
             g_writes_processed = 0;
             g_eventloop_cycles = 0;
@@ -10277,8 +10315,11 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            `dump_payload_sanitizations`, client DUMP payloads
            put through RESTORE's whole-payload validation
            (same counter comment), in Redis's place after
-           that.
-           CONFIG RESETSTAT zeroes all eleven counters and
+           that, then `total_net_repl_input_bytes` /
+           `total_net_repl_output_bytes`, the replication
+           share of the Server section's net byte counters
+           (same counter comment).
+           CONFIG RESETSTAT zeroes all thirteen counters and
            clears the instantaneous-rate sample windows,
            and leaves the tracking table alone.
            Commandstats is one
@@ -10459,6 +10500,12 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             dbuf_putf(&info,
                       "dump_payload_sanitizations:%lld\r\n",
                       g_dump_payload_sanitizations);
+            dbuf_putf(&info,
+                      "total_net_repl_input_bytes:%lld\r\n",
+                      g_net_repl_input_bytes);
+            dbuf_putf(&info,
+                      "total_net_repl_output_bytes:%lld\r\n",
+                      g_net_repl_output_bytes);
         }
         if (want_keyspace) {
             dbuf_putf(&info, "# Keyspace\r\n");
@@ -11783,6 +11830,8 @@ static void deferred_flush_client(Client *c) {
             ssize_t w = write(c->fd, c->out.data + off, c->out.len - off);
             if (w <= 0) break;
             g_net_output_bytes += w;
+            if (c->is_replica || c->is_repl_link)
+                g_net_repl_output_bytes += w;
             g_writes_processed++;
             off += (size_t)w;
         }
@@ -14550,6 +14599,8 @@ int main(int argc, char **argv) {
                 ssize_t w = write(c->fd, c->out.data, c->out.len);
                 if (w > 0) {
                     g_net_output_bytes += w;
+                    if (c->is_replica || c->is_repl_link)
+                        g_net_repl_output_bytes += w;
                     g_writes_processed++;
                     memmove(c->out.data, c->out.data + w, c->out.len - (size_t)w);
                     c->out.len -= (size_t)w;
@@ -14581,6 +14632,8 @@ int main(int argc, char **argv) {
                 } else {
                     c->inlen += (size_t)r;
                     g_net_input_bytes += r;
+                    if (c->is_replica || c->is_repl_link)
+                        g_net_repl_input_bytes += r;
                     g_reads_processed++;
                 }
                 /* Execute every complete command in the buffer. */
@@ -15155,6 +15208,8 @@ int main(int argc, char **argv) {
                     ssize_t w = write(c->fd, c->out.data, c->out.len);
                     if (w > 0) {
                         g_net_output_bytes += w;
+                        if (c->is_replica || c->is_repl_link)
+                            g_net_repl_output_bytes += w;
                         g_writes_processed++;
                         memmove(c->out.data, c->out.data + w,
                                 c->out.len - (size_t)w);
@@ -15219,6 +15274,8 @@ int main(int argc, char **argv) {
                 ssize_t w = write(c->fd, c->out.data + off, c->out.len - off);
                 if (w <= 0) break;
                 g_net_output_bytes += w;
+                if (c->is_replica || c->is_repl_link)
+                    g_net_repl_output_bytes += w;
                 g_writes_processed++;
                 off += (size_t)w;
             }
