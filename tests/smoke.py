@@ -1250,14 +1250,20 @@ def main():
               info_sections(stats_raw), ["Stats"])
         check("INFO stats after RESETSTAT",
               stats_fields(stats_raw),
-              {"total_reads_processed": "1",
+              {"sync_full": "0",
+               "sync_partial_ok": "0",
+               "sync_partial_err": "0",
+               "total_reads_processed": "1",
                "total_writes_processed": "1"})
         check("SET for INFO stats", c.cmd("SET", "stats:k", "v"),
               "OK")
         check("GET for INFO stats", c.cmd("GET", "stats:k"), "v")
         check("INFO stats counts events, not commands",
               stats_fields(c.cmd("INFO", "STATS")),
-              {"total_reads_processed": "4",
+              {"sync_full": "0",
+               "sync_partial_ok": "0",
+               "sync_partial_err": "0",
+               "total_reads_processed": "4",
                "total_writes_processed": "4"})
         c.s.sendall(b"*1\r\n$4\r\nPING\r\n" * 2)
         check("pipelined PINGs for INFO stats",
@@ -1265,7 +1271,10 @@ def main():
               ["PONG", "PONG"])
         check("INFO stats pipeline is one read, one write",
               stats_fields(c.cmd("INFO", "stats")),
-              {"total_reads_processed": "6",
+              {"sync_full": "0",
+               "sync_partial_ok": "0",
+               "sync_partial_err": "0",
+               "total_reads_processed": "6",
                "total_writes_processed": "6"})
         # A partial command is a read event of its own: poll INFO
         # clients until the partial sits in the input buffer (each
@@ -1289,17 +1298,101 @@ def main():
               partial_stats._read_reply(), "PONG")
         check("INFO stats partial command is two reads",
               stats_fields(c.cmd("INFO", "stats")),
-              {"total_reads_processed": str(9 + polls),
+              {"sync_full": "0",
+               "sync_partial_ok": "0",
+               "sync_partial_err": "0",
+               "total_reads_processed": str(9 + polls),
                "total_writes_processed": str(8 + polls)})
         partial_stats.close()
         check("CONFIG RESETSTAT zeroes INFO stats",
               c.cmd("CONFIG", "RESETSTAT"), "OK")
         check("INFO stats zeroed by RESETSTAT",
               stats_fields(c.cmd("INFO", "stats")),
-              {"total_reads_processed": "1",
+              {"sync_full": "0",
+               "sync_partial_ok": "0",
+               "sync_partial_err": "0",
+               "total_reads_processed": "1",
                "total_writes_processed": "1"})
         check("DEL INFO stats key cleanup",
               c.cmd("DEL", "stats:k"), 1)
+        # INFO stats sync counters: sync_full /
+        # sync_partial_ok / sync_partial_err, counted where
+        # SYNC/PSYNC decide. PSYNC ? -1 and SYNC are explicit
+        # full syncs (sync_full only); a PSYNC naming an unknown
+        # run id, a future offset, or an unparseable offset is a
+        # refused partial (sync_partial_err, and sync_full for
+        # the fallback); a PSYNC at the current offset is a
+        # partial resync (+CONTINUE, sync_partial_ok only).
+        # CONFIG RESETSTAT zeroes all three.
+        def sync_counts():
+            f = stats_fields(c.cmd("INFO", "stats"))
+            return (f.get("sync_full"), f.get("sync_partial_ok"),
+                    f.get("sync_partial_err"))
+
+        def raw_sync(payload, marker):
+            rs = socket.create_connection(("127.0.0.1", PORT),
+                                          timeout=5.0)
+            try:
+                rs.sendall(payload)
+                data = b""
+                while marker not in data:
+                    chunk = rs.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                return data
+            finally:
+                rs.close()
+
+        check("INFO stats sync counters start zeroed",
+              sync_counts(), ("0", "0", "0"))
+        check("PSYNC ? -1 is a full sync",
+              b"+FULLRESYNC " in raw_sync(b"PSYNC ? -1\r\n",
+                                          b"FULLSYNC OK"), True)
+        check("INFO stats after PSYNC ? -1",
+              sync_counts(), ("1", "0", "0"))
+        check("SYNC is a full sync",
+              b"FULLSYNC OK" in raw_sync(b"SYNC\r\n",
+                                         b"FULLSYNC OK"), True)
+        check("INFO stats after SYNC",
+              sync_counts(), ("2", "0", "0"))
+        check("PSYNC unknown run id falls back to full",
+              b"+FULLRESYNC " in raw_sync(
+                  b"PSYNC 0000000000000000000000000000000000000000"
+                  b" 0\r\n", b"FULLSYNC OK"), True)
+        check("INFO stats after refused partial (run id)",
+              sync_counts(), ("3", "0", "1"))
+        repl_fields = stats_fields(c.cmd("INFO", "replication"))
+        sync_replid = repl_fields["master_replid"]
+        sync_offset = int(repl_fields["master_repl_offset"])
+        check("PSYNC at current offset partial-resyncs",
+              raw_sync(f"PSYNC {sync_replid} {sync_offset}\r\n"
+                       .encode(), b"\r\n"),
+              f"+CONTINUE {sync_replid} {sync_offset}\r\n"
+              .encode())
+        check("INFO stats after partial resync",
+              sync_counts(), ("3", "1", "1"))
+        check("PSYNC future offset falls back to full",
+              b"+FULLRESYNC " in raw_sync(
+                  f"PSYNC {sync_replid} {sync_offset + 999999}\r\n"
+                  .encode(), b"FULLSYNC OK"), True)
+        check("INFO stats after refused partial (offset)",
+              sync_counts(), ("4", "1", "2"))
+        check("PSYNC unparseable offset falls back to full",
+              b"+FULLRESYNC " in raw_sync(
+                  f"PSYNC {sync_replid} notanumber\r\n".encode(),
+                  b"FULLSYNC OK"), True)
+        check("INFO stats after refused partial (bad offset)",
+              sync_counts(), ("5", "1", "3"))
+        check("CONFIG RESETSTAT zeroes sync counters",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("INFO stats sync counters zeroed by RESETSTAT",
+              stats_fields(c.cmd("INFO", "stats")),
+              {"sync_full": "0",
+               "sync_partial_ok": "0",
+               "sync_partial_err": "0",
+               "total_reads_processed": "1",
+               "total_writes_processed": "1"})
         # INFO clients: connected_clients /
         # client_recent_max_input_buffer /
         # client_recent_max_output_buffer / blocked_clients /
@@ -10531,7 +10624,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.162.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.163.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

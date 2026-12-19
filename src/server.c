@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.162.0"
+#define CINDER_VERSION "0.163.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -86,6 +86,25 @@ static long long g_net_output_bytes;
    1/1 -- its own request, and that +OK. */
 static long long g_reads_processed;
 static long long g_writes_processed;
+/* INFO stats' replication-sync counters, as in Redis:
+   sync_full counts full syncs served to a replica connection
+   (SYNC, PSYNC ? -1 asking for one outright, and a PSYNC whose
+   partial resync was refused and fell back to a full sync);
+   sync_partial_ok counts PSYNCs answered +CONTINUE from the
+   backlog; sync_partial_err counts PSYNCs that named a run id
+   other than "?" and were refused a partial resync -- an unknown
+   run id, an offset no longer (or not yet) in the backlog, or an
+   unparseable offset -- each of which also counts in sync_full,
+   since the replica is then full-synced. PSYNC ? -1 is an
+   explicit full-sync request, not a refused partial, so it adds
+   to sync_full only. Counted where SYNC/PSYNC decide, on the
+   primary serving the sync; a malformed SYNC/PSYNC (wrong arity)
+   and one refused at the NOAUTH gate serve no sync and count
+   nothing. Cumulative statistics: CONFIG RESETSTAT zeroes all
+   three. */
+static long long g_sync_full;
+static long long g_sync_partial_ok;
+static long long g_sync_partial_err;
 static size_t g_max_entries; /* 0 = unlimited */
 static int g_replaying;
 static int g_applying_replication; /* dispatching a streamed command */
@@ -3763,7 +3782,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            INFO commandstats, latencystats and errorstats, finished
            thread-pool jobs, completed AOF syncs, INFO's
            keyspace hits/misses and expired/evicted keys, and
-           the connection/network and read/write-event counters
+           the connection/network and read/write-event counters,
+           and the replication-sync counters
            -- and nothing
            else: the slow log and the latency monitor have their
            own RESETs, and uptime, key count, replication offsets
@@ -3796,7 +3816,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    INFO's keyspace hits/misses and",
                 "    expired/evicted keys, and the",
                 "    connection/network and read/write-event",
-                "    counters.",
+                "    counters, and the replication-sync counters.",
                 "    The slow log and latency monitor keep their",
                 "    own RESETs and are not cleared.",
                 "REWRITE",
@@ -3863,6 +3883,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             g_net_output_bytes = 0;
             g_reads_processed = 0;
             g_writes_processed = 0;
+            g_sync_full = 0;
+            g_sync_partial_ok = 0;
+            g_sync_partial_err = 0;
             memset(g_latency_histograms, 0,
                    sizeof(g_latency_histograms));
             errorstats_reset();
@@ -9832,13 +9855,19 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            queue under --aof-fsync always is not in obl and
            does not count until it is released into the
            output buffer).
-           Stats is `total_reads_processed` /
-           `total_writes_processed`: read and write events on
+           Stats is `sync_full` / `sync_partial_ok` /
+           `sync_partial_err` (full syncs served, partial
+           resyncs answered +CONTINUE, and partial resyncs
+           refused and fallen back to a full sync -- see the
+           counters at the top of the file) ahead of
+           `total_reads_processed` /
+           `total_writes_processed`, Redis's relative order:
+           read and write events on
            client sockets, as in Redis, not read/write commands
            (see the counters at the top of the file) -- one per
            read()/write() that transferred bytes, so this INFO's
            own request read is already counted and its reply
-           write is not, and CONFIG RESETSTAT zeroes both.
+           write is not, and CONFIG RESETSTAT zeroes all five.
            Commandstats is one
            `cmdstat_<command>` line per command with recorded
            calls, in COMMAND-table order,
@@ -9957,6 +9986,11 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
         }
         if (want_stats) {
             dbuf_putf(&info, "# Stats\r\n");
+            dbuf_putf(&info, "sync_full:%lld\r\n", g_sync_full);
+            dbuf_putf(&info, "sync_partial_ok:%lld\r\n",
+                          g_sync_partial_ok);
+            dbuf_putf(&info, "sync_partial_err:%lld\r\n",
+                          g_sync_partial_err);
             dbuf_putf(&info, "total_reads_processed:%lld\r\n",
                           g_reads_processed);
             dbuf_putf(&info, "total_writes_processed:%lld\r\n",
@@ -14181,6 +14215,7 @@ int main(int argc, char **argv) {
                     } else if (strcasecmp(cargv[0], "SYNC") == 0 && cargc == 1) {
                         /* A replica asking for a full sync. */
                         c->is_replica = 1;
+                        g_sync_full++;
                         send_full_sync(c);
                     } else if (strcasecmp(cargv[0], "PSYNC") == 0 && cargc == 3) {
                         /* A replica asking to resume from an offset.
@@ -14192,10 +14227,17 @@ int main(int argc, char **argv) {
                         c->is_replica = 1;
                         if (strcasecmp(cargv[1], g_replid) == 0 &&
                             backlog_contains(want)) {
+                            g_sync_partial_ok++;
                             dbuf_putf(&c->out, "+CONTINUE %s %lld\r\n",
                                       g_replid, want);
                             backlog_send(c, want);
                         } else {
+                            /* "?" asks for a full sync outright;
+                               any other run id was a partial
+                               resync attempt this node refused. */
+                            if (strcmp(cargv[1], "?") != 0)
+                                g_sync_partial_err++;
+                            g_sync_full++;
                             dbuf_putf(&c->out, "+FULLRESYNC %s %lld\r\n",
                                       g_replid, g_master_repl_offset);
                             send_full_sync(c);
