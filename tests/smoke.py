@@ -1309,7 +1309,8 @@ def main():
                "total_reads_processed": "1",
                "total_writes_processed": "1",
                "tracking_total_keys": "0",
-               "tracking_total_items": "0"}, True))
+               "tracking_total_items": "0",
+               "tracking_total_prefixes": "0"}, True))
         check("SET for INFO stats", c.cmd("SET", "stats:k", "v"),
               "OK")
         check("GET for INFO stats", c.cmd("GET", "stats:k"), "v")
@@ -1322,7 +1323,8 @@ def main():
                "total_reads_processed": "4",
                "total_writes_processed": "4",
                "tracking_total_keys": "0",
-               "tracking_total_items": "0"}, True))
+               "tracking_total_items": "0",
+               "tracking_total_prefixes": "0"}, True))
         c.s.sendall(b"*1\r\n$4\r\nPING\r\n" * 2)
         check("pipelined PINGs for INFO stats",
               [c._read_reply(), c._read_reply()],
@@ -1336,7 +1338,8 @@ def main():
                "total_reads_processed": "6",
                "total_writes_processed": "6",
                "tracking_total_keys": "0",
-               "tracking_total_items": "0"}, True))
+               "tracking_total_items": "0",
+               "tracking_total_prefixes": "0"}, True))
         # A partial command is a read event of its own: poll INFO
         # clients until the partial sits in the input buffer (each
         # poll is itself one read and one write, counted here),
@@ -1366,7 +1369,8 @@ def main():
                "total_reads_processed": str(9 + polls),
                "total_writes_processed": str(8 + polls),
                "tracking_total_keys": "0",
-               "tracking_total_items": "0"}, True))
+               "tracking_total_items": "0",
+               "tracking_total_prefixes": "0"}, True))
         partial_stats.close()
         check("CONFIG RESETSTAT zeroes INFO stats",
               c.cmd("CONFIG", "RESETSTAT"), "OK")
@@ -1382,7 +1386,8 @@ def main():
                "total_reads_processed": "1",
                "total_writes_processed": "1",
                "tracking_total_keys": "0",
-               "tracking_total_items": "0"}, True))
+               "tracking_total_items": "0",
+               "tracking_total_prefixes": "0"}, True))
         check("DEL INFO stats key cleanup",
               c.cmd("DEL", "stats:k"), 1)
         # INFO stats sync counters: sync_full /
@@ -1468,7 +1473,8 @@ def main():
                "total_reads_processed": "1",
                "total_writes_processed": "1",
                "tracking_total_keys": "0",
-               "tracking_total_items": "0"}, True))
+               "tracking_total_items": "0",
+               "tracking_total_prefixes": "0"}, True))
         # INFO stats total_error_replies: dispatched commands
         # whose reply was a top-level error, counted where
         # errorstats sees it -- a queued error at EXEC, an
@@ -1492,7 +1498,8 @@ def main():
                "eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
-               "tracking_total_keys", "tracking_total_items"])
+               "tracking_total_keys", "tracking_total_items",
+               "tracking_total_prefixes"])
         check("INFO stats total_error_replies zeroed",
               stats_without_cycles(ter_raw),
               ({"instantaneous_ops_per_sec": "0",
@@ -1505,7 +1512,8 @@ def main():
                "total_reads_processed": "1",
                "total_writes_processed": "1",
                "tracking_total_keys": "0",
-               "tracking_total_items": "0"}, True))
+               "tracking_total_items": "0",
+               "tracking_total_prefixes": "0"}, True))
         check("SET for total_error_replies",
               c.cmd("SET", "ter:k", "v"), "OK")
         check("INCR error for total_error_replies",
@@ -1544,7 +1552,8 @@ def main():
                "total_reads_processed": "1",
                "total_writes_processed": "1",
                "tracking_total_keys": "0",
-               "tracking_total_items": "0"}, True))
+               "tracking_total_items": "0",
+               "tracking_total_prefixes": "0"}, True))
         # INFO stats instantaneous_ops_per_sec: a rate sampled
         # from total_commands_processed, in Redis's place ahead
         # of sync_full. It reads 0 right after RESETSTAT (the
@@ -1653,12 +1662,13 @@ def main():
         cycles_raw = c.cmd("INFO", "stats")
         check("INFO stats eventloop_cycles field order",
               [line.split(":")[0] for line in cycles_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-7:],
+               if ":" in line and not line.startswith("#")][-8:],
               ["eventloop_cycles", "eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
-               "tracking_total_keys", "tracking_total_items"])
+               "tracking_total_keys", "tracking_total_items",
+               "tracking_total_prefixes"])
         cycles_first = int(
             stats_fields(cycles_raw)["eventloop_cycles"])
         check("INFO stats eventloop_cycles after RESETSTAT",
@@ -1716,12 +1726,13 @@ def main():
         check("INFO stats eventloop_duration_sum field order",
               [line.split(":")[0]
                for line in dur_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-6:],
+               if ":" in line and not line.startswith("#")][-7:],
               ["eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
-               "tracking_total_keys", "tracking_total_items"])
+               "tracking_total_keys", "tracking_total_items",
+               "tracking_total_prefixes"])
         dur_first = int(stats_fields(dur_raw)
                         ["eventloop_duration_sum"])
         check("INFO stats eventloop_duration_sum after RESETSTAT",
@@ -1789,11 +1800,12 @@ def main():
         check("INFO stats eventloop_duration_cmd_sum field order",
               [line.split(":")[0]
                for line in cmd_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-5:],
+               if ":" in line and not line.startswith("#")][-6:],
               ["eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
-               "tracking_total_keys", "tracking_total_items"])
+               "tracking_total_keys", "tracking_total_items",
+               "tracking_total_prefixes"])
         cmd_first = int(stats_fields(cmd_raw)
                         ["eventloop_duration_cmd_sum"])
         check("INFO stats eventloop_duration_cmd_sum after RESETSTAT",
@@ -1861,10 +1873,11 @@ def main():
         check("INFO stats cycles_per_sec field order",
               [line.split(":")[0]
                for line in rate_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-4:],
+               if ":" in line and not line.startswith("#")][-5:],
               ["instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
-               "tracking_total_keys", "tracking_total_items"])
+               "tracking_total_keys", "tracking_total_items",
+               "tracking_total_prefixes"])
         rate_first = int(stats_fields(rate_raw)[
             "instantaneous_eventloop_cycles_per_sec"])
         check("INFO stats cycles_per_sec after RESETSTAT",
@@ -1934,9 +1947,10 @@ def main():
         check("INFO stats duration_usec field order",
               [line.split(":")[0]
                for line in avg_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-3:],
+               if ":" in line and not line.startswith("#")][-4:],
               ["instantaneous_eventloop_duration_usec",
-               "tracking_total_keys", "tracking_total_items"])
+               "tracking_total_keys", "tracking_total_items",
+               "tracking_total_prefixes"])
         check("INFO stats duration_usec after RESETSTAT",
               avg_first, 0)
         # Idle: timeout turns feed the sampler, so after a
@@ -1990,8 +2004,9 @@ def main():
         check("INFO stats tracking totals field order",
               [line.split(":")[0]
                for line in trstats_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-2:],
-              ["tracking_total_keys", "tracking_total_items"])
+               if ":" in line and not line.startswith("#")][-3:],
+              ["tracking_total_keys", "tracking_total_items",
+               "tracking_total_prefixes"])
         check("INFO stats tracking totals start at zero",
               tracking_counts(), ("0", "0"))
         check("SET trstats keys",
@@ -2062,6 +2077,107 @@ def main():
               trstats_gone, ("0", "0"))
         check("DEL trstats keys cleanup",
               c.cmd("DEL", "trstats:a", "trstats:b"), 2)
+        # INFO stats tracking_total_prefixes: the distinct
+        # BCAST prefixes, in Redis's place after
+        # tracking_total_items, counted live off the
+        # per-connection prefix lists -- a prefix two
+        # connections broadcast on counts once, a duplicate
+        # PREFIX on one connection is deduplicated when
+        # TRACKING ON parses it, a BCAST connection with no
+        # PREFIX holds the empty prefix (shared the same
+        # way), and default-mode tracking contributes none.
+        # A prefix survives the invalidations it earns;
+        # TRACKING OFF, a re-issued TRACKING ON, and
+        # disconnect drop it, and CONFIG RESETSTAT leaves
+        # it alone (state, not statistics).
+        def tracking_prefixes():
+            return stats_fields(c.cmd("INFO", "stats")).get(
+                "tracking_total_prefixes")
+
+        check("INFO stats tracking prefixes start at zero",
+              tracking_prefixes(), "0")
+        trpfx = Client(PORT)
+        check("TRACKING ON BCAST for tracking prefixes",
+              trpfx.cmd("CLIENT", "TRACKING", "ON", "BCAST",
+                        "PREFIX", "trpfx:", "PREFIX", "trpfx:",
+                        "PREFIX", "other:"), "OK")
+        check("INFO stats tracking prefixes one connection",
+              tracking_prefixes(), "2")
+        trpfx2 = Client(PORT)
+        check("TRACKING ON BCAST second for prefixes",
+              trpfx2.cmd("CLIENT", "TRACKING", "ON", "BCAST",
+                         "PREFIX", "trpfx:", "PREFIX", "third:"),
+              "OK")
+        check("INFO stats tracking shared prefix counts once",
+              tracking_prefixes(), "3")
+        trpfx_default = Client(PORT)
+        check("TRACKING ON default for tracking prefixes",
+              trpfx_default.cmd("CLIENT", "TRACKING", "ON"),
+              "OK")
+        check("tracked read for tracking prefixes",
+              trpfx_default.cmd("GET", "trpfx:missing"), None)
+        check("INFO stats tracking default adds no prefix",
+              tracking_prefixes(), "3")
+        check("TRACKING OFF default for tracking prefixes",
+              trpfx_default.cmd("CLIENT", "TRACKING", "OFF"),
+              "OK")
+        trpfx_default.close()
+        trpfx_all = Client(PORT)
+        check("TRACKING ON BCAST no prefix for prefixes",
+              trpfx_all.cmd("CLIENT", "TRACKING", "ON", "BCAST"),
+              "OK")
+        check("INFO stats tracking empty prefix counts",
+              tracking_prefixes(), "4")
+        trpfx_all2 = Client(PORT)
+        check("TRACKING ON BCAST no prefix second",
+              trpfx_all2.cmd("CLIENT", "TRACKING", "ON",
+                             "BCAST"), "OK")
+        check("INFO stats tracking shared empty prefix once",
+              tracking_prefixes(), "4")
+        check("CONFIG RESETSTAT leaves tracking prefixes",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("INFO stats tracking prefixes survive RESETSTAT",
+              tracking_prefixes(), "4")
+        check("SET under tracked prefix invalidates",
+              c.cmd("SET", "trpfx:a", "1"), "OK")
+        check("invalidate trpfx:a first BCAST connection",
+              trpfx._read_reply(),
+              ["invalidate", ["trpfx:a"]])
+        check("invalidate trpfx:a second BCAST connection",
+              trpfx2._read_reply(),
+              ["invalidate", ["trpfx:a"]])
+        check("invalidate trpfx:a empty-prefix connection",
+              trpfx_all._read_reply(),
+              ["invalidate", ["trpfx:a"]])
+        check("invalidate trpfx:a second empty-prefix conn",
+              trpfx_all2._read_reply(),
+              ["invalidate", ["trpfx:a"]])
+        check("INFO stats tracking prefix survives invalidate",
+              tracking_prefixes(), "4")
+        check("TRACKING OFF for tracking prefixes",
+              trpfx.cmd("CLIENT", "TRACKING", "OFF"), "OK")
+        check("INFO stats tracking OFF drops its prefixes",
+              tracking_prefixes(), "3")
+        check("TRACKING ON BCAST again replaces prefixes",
+              trpfx2.cmd("CLIENT", "TRACKING", "ON", "BCAST",
+                         "PREFIX", "fresh:"), "OK")
+        check("INFO stats tracking re-ON replaces prefixes",
+              tracking_prefixes(), "2")
+        trpfx.close()
+        trpfx2.close()
+        trpfx_all.close()
+        trpfx_all2.close()
+        trpfx_gone = None
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            trpfx_gone = tracking_prefixes()
+            if trpfx_gone == "0":
+                break
+            time.sleep(0.01)
+        check("INFO stats tracking prefixes gone after close",
+              trpfx_gone, "0")
+        check("DEL trpfx key cleanup",
+              c.cmd("DEL", "trpfx:a"), 1)
         # INFO clients: connected_clients /
         # client_recent_max_input_buffer /
         # client_recent_max_output_buffer / blocked_clients /
@@ -11293,7 +11409,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.172.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.173.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.172.0"
+#define CINDER_VERSION "0.173.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -791,7 +791,8 @@ static void info_clients_counts(size_t *connected, size_t *blocked,
                                 size_t *in_timeout_table);
 static void repl_info_replicas(Dbuf *info);
 static void info_tracking_counts(size_t *total_keys,
-                                 size_t *total_items);
+                                 size_t *total_items,
+                                 size_t *total_prefixes);
 
 /* Parse the "FIELDS numfields field ..." tail of a hash-field TTL
    command, starting at argv[i]. On success returns the number of
@@ -10202,14 +10203,18 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            over the same sample window divided by
            eventloop_cycles' growth, the blocked wait
            excluded (same sampler comment), then
-           `tracking_total_keys` / `tracking_total_items`,
-           the size of the CLIENT TRACKING table counted
-           live off the connection table (see
-           info_tracking_counts): distinct keys tracked in
-           the default mode, and the per-connection entries
-           behind them, so a key two connections track is
-           one key and two items; BCAST connections keep no
-           read table and contribute neither. State, not
+           `tracking_total_keys` / `tracking_total_items` /
+           `tracking_total_prefixes`, the size of the
+           CLIENT TRACKING table counted live off the
+           connection table (see info_tracking_counts):
+           distinct keys tracked in the default mode, the
+           per-connection entries behind them, so a key two
+           connections track is one key and two items, and
+           the distinct BCAST prefixes, so a prefix two
+           connections broadcast on is one prefix; BCAST
+           connections keep no read table and contribute
+           to neither of the first two, and default-mode
+           connections contribute no prefixes. State, not
            statistics, like tracking_clients.
            CONFIG RESETSTAT zeroes all nine counters and
            clears the instantaneous-rate sample windows,
@@ -10374,12 +10379,17 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                               now_ms()));
             {
                 size_t tracking_keys = 0, tracking_items = 0;
+                size_t tracking_prefixes = 0;
                 info_tracking_counts(&tracking_keys,
-                                     &tracking_items);
+                                     &tracking_items,
+                                     &tracking_prefixes);
                 dbuf_putf(&info, "tracking_total_keys:%zu\r\n",
                           tracking_keys);
                 dbuf_putf(&info, "tracking_total_items:%zu\r\n",
                           tracking_items);
+                dbuf_putf(&info,
+                          "tracking_total_prefixes:%zu\r\n",
+                          tracking_prefixes);
             }
         }
         if (want_keyspace) {
@@ -11925,98 +11935,145 @@ static void info_clients_counts(size_t *connected, size_t *blocked,
     *in_timeout_table = timeout_table;
 }
 
-/* INFO stats' tracking_total_keys / tracking_total_items, as in
-   Redis: the size of the client-tracking table, counted live off
-   the connection table with the same exclusions
-   info_clients_counts applies (dead, replica, and primary-link
-   connections do not count). Cinder keeps the table per
-   connection -- each default-mode tracking connection's
-   tracked_keys list, deduplicated within the connection when a
-   read records a key -- where Redis keeps one table keyed by
-   key with the tracking clients under it, so the two totals are
-   read off those lists: tracking_total_items is the sum of the
-   list sizes (the key/client entries, a key two connections
-   track counting twice) and tracking_total_keys is the number
-   of distinct keys across the lists (that same key counting
-   once). BCAST connections keep no read table -- they
-   invalidate by prefix -- so they contribute neither, as in
-   Redis, whose BCAST prefixes live outside this table; OPTIN /
-   OPTOUT connections contribute the reads they actually
-   recorded. A key leaves both totals when its invalidation is
-   flushed, and the whole list goes with TRACKING OFF, a
-   re-issued TRACKING ON, RESET, a flush, or disconnect, exactly
-   as the table itself moves. State, not statistics: CONFIG
-   RESETSTAT leaves both alone, as it leaves tracking_clients.
-   The distinct count sorts a borrowed-pointer copy of the
-   entries rather than comparing every pair, so a large table
-   costs O(n log n) string compares at INFO time; if that copy
-   cannot be allocated the count falls back to the pairwise
-   walk rather than reporting a wrong number. */
+/* INFO stats' tracking_total_keys / tracking_total_items /
+   tracking_total_prefixes, as in Redis: the size of the
+   client-tracking table, counted live off the connection
+   table with the same exclusions info_clients_counts applies
+   (dead, replica, and primary-link connections do not
+   count). Cinder keeps the table per connection -- each
+   default-mode tracking connection's tracked_keys list,
+   deduplicated within the connection when a read records a
+   key, and each BCAST connection's tracking_prefixes list,
+   deduplicated within the connection when TRACKING ON
+   parses it (a BCAST connection with no PREFIX holds the
+   empty prefix, which matches everything) -- where Redis
+   keeps one table keyed by key and one keyed by prefix,
+   with the tracking clients under each, so the totals are
+   read off those lists: tracking_total_items is the sum of
+   the tracked_keys sizes (the key/client entries, a key two
+   connections track counting twice), tracking_total_keys
+   is the number of distinct keys across those lists (that
+   same key counting once), and tracking_total_prefixes is
+   the number of distinct prefixes across the BCAST lists
+   (a prefix two connections broadcast on counting once,
+   the shared empty prefix included). BCAST connections
+   keep no read table, so they contribute to neither of the
+   first two, and default-mode connections -- OPTIN /
+   OPTOUT included, contributing the reads they actually
+   recorded -- contribute no prefixes. A key leaves the
+   first two totals when its invalidation is flushed, but a
+   prefix survives invalidations and a flush alike; a
+   connection's entries of either kind go with TRACKING
+   OFF, a re-issued TRACKING ON, RESET, or disconnect,
+   exactly as the table itself moves. State, not
+   statistics: CONFIG RESETSTAT leaves all three alone, as
+   it leaves tracking_clients. A distinct count sorts a
+   borrowed-pointer copy of the entries rather than
+   comparing every pair, so a large table costs O(n log n)
+   string compares at INFO time; if that copy cannot be
+   allocated the count falls back to the pairwise walk
+   rather than reporting a wrong number. */
 static int tracking_key_cmp(const void *a, const void *b) {
     const char *ka = *(char *const *)a;
     const char *kb = *(char *const *)b;
     return strcmp(ka, kb);
 }
 
-static void info_tracking_counts(size_t *total_keys,
-                                 size_t *total_items) {
-    size_t items = 0;
+/* The list one connection contributes to a distinct count:
+   its BCAST prefixes when prefixes is set, its tracked keys
+   otherwise. NULL when the connection contributes nothing
+   (not tracking, or tracking in the other mode). */
+static char **tracking_list(Client *cl, int prefixes,
+                            size_t *len) {
+    if (!cl->tracking) return NULL;
+    if (prefixes) {
+        if (!cl->tracking_bcast) return NULL;
+        *len = cl->tracking_prefix_len;
+        return cl->tracking_prefixes;
+    }
+    if (cl->tracking_bcast) return NULL;
+    *len = cl->tracked_len;
+    return cl->tracked_keys;
+}
+
+static int tracking_counted(Client *cl) {
+    return !cl->dead && !cl->is_replica && !cl->is_repl_link;
+}
+
+/* Distinct strings across every counted connection's list
+   of the chosen kind. */
+static size_t tracking_distinct_count(int prefixes) {
+    size_t entries = 0;
     for (size_t i = 0; i < g_nclients; i++) {
         Client *cl = &g_clients[i];
-        if (cl->dead || cl->is_replica || cl->is_repl_link)
-            continue;
-        if (cl->tracking && !cl->tracking_bcast)
-            items += cl->tracked_len;
+        size_t len = 0;
+        if (tracking_counted(cl) &&
+            tracking_list(cl, prefixes, &len))
+            entries += len;
     }
-    *total_items = items;
-    *total_keys = 0;
-    if (items == 0) return;
-    char **keys = malloc(items * sizeof(char *));
-    if (keys) {
+    if (entries == 0) return 0;
+    char **items = malloc(entries * sizeof(char *));
+    if (items) {
         size_t n = 0;
         for (size_t i = 0; i < g_nclients; i++) {
             Client *cl = &g_clients[i];
-            if (cl->dead || cl->is_replica || cl->is_repl_link)
-                continue;
-            if (!cl->tracking || cl->tracking_bcast) continue;
-            for (size_t k = 0; k < cl->tracked_len; k++)
-                keys[n++] = cl->tracked_keys[k];
+            size_t len = 0;
+            char **list = tracking_counted(cl)
+                              ? tracking_list(cl, prefixes, &len)
+                              : NULL;
+            for (size_t k = 0; k < len; k++)
+                items[n++] = list[k];
         }
-        qsort(keys, n, sizeof(char *), tracking_key_cmp);
+        qsort(items, n, sizeof(char *), tracking_key_cmp);
         size_t distinct = 0;
         for (size_t i = 0; i < n; i++)
-            if (i == 0 || strcmp(keys[i], keys[i - 1]) != 0)
+            if (i == 0 || strcmp(items[i], items[i - 1]) != 0)
                 distinct++;
-        free(keys);
-        *total_keys = distinct;
-        return;
+        free(items);
+        return distinct;
     }
-    /* Allocation failed: count distinct keys by checking each
-       entry against the entries before it. */
+    /* Allocation failed: count distinct entries by checking
+       each against the entries before it. */
     size_t distinct = 0;
     for (size_t i = 0; i < g_nclients; i++) {
         Client *cl = &g_clients[i];
-        if (cl->dead || cl->is_replica || cl->is_repl_link)
-            continue;
-        if (!cl->tracking || cl->tracking_bcast) continue;
-        for (size_t k = 0; k < cl->tracked_len; k++) {
+        size_t len = 0;
+        char **list = tracking_counted(cl)
+                          ? tracking_list(cl, prefixes, &len)
+                          : NULL;
+        for (size_t k = 0; k < len; k++) {
             int seen = 0;
             for (size_t j = 0; j <= i && !seen; j++) {
                 Client *prev = &g_clients[j];
-                if (prev->dead || prev->is_replica ||
-                    prev->is_repl_link)
-                    continue;
-                if (!prev->tracking || prev->tracking_bcast)
-                    continue;
-                size_t upto = j == i ? k : prev->tracked_len;
-                if (str_list_contains(prev->tracked_keys, upto,
-                                      cl->tracked_keys[k]))
+                size_t prev_len = 0;
+                char **prev_list =
+                    tracking_counted(prev)
+                        ? tracking_list(prev, prefixes, &prev_len)
+                        : NULL;
+                if (!prev_list) continue;
+                size_t upto = j == i ? k : prev_len;
+                if (str_list_contains(prev_list, upto, list[k]))
                     seen = 1;
             }
             if (!seen) distinct++;
         }
     }
-    *total_keys = distinct;
+    return distinct;
+}
+
+static void info_tracking_counts(size_t *total_keys,
+                                 size_t *total_items,
+                                 size_t *total_prefixes) {
+    size_t items = 0;
+    for (size_t i = 0; i < g_nclients; i++) {
+        Client *cl = &g_clients[i];
+        if (tracking_counted(cl) && cl->tracking &&
+            !cl->tracking_bcast)
+            items += cl->tracked_len;
+    }
+    *total_items = items;
+    *total_keys = tracking_distinct_count(0);
+    *total_prefixes = tracking_distinct_count(1);
 }
 
 /* Mark the outbound replication link dead; the sweep at the end of
