@@ -1244,13 +1244,17 @@ def main():
             # eventloop_cycles turns on the 100 ms epoll
             # timeout too, so its exact value depends on
             # timing even right after a RESETSTAT (the asking
-            # INFO's own cycle, plus any idle turns since);
-            # pin it as an integer of at least 1 and compare
+            # INFO's own cycle, plus any idle turns since),
+            # and eventloop_duration_sum is measured time;
+            # pin cycles as an integer of at least 1 and the
+            # duration as a non-negative integer, and compare
             # every other field exactly.
             fields = stats_fields(raw)
             cycles = fields.pop("eventloop_cycles", "")
+            duration = fields.pop("eventloop_duration_sum", "")
             return fields, (cycles.isdigit()
-                            and int(cycles) >= 1)
+                            and int(cycles) >= 1
+                            and duration.isdigit())
 
         def stats_without_ops(raw):
             # The instantaneous rates are sampled, so away from
@@ -1457,7 +1461,8 @@ def main():
                "instantaneous_output_kbps", "sync_full",
                "sync_partial_ok", "sync_partial_err",
                "total_error_replies", "total_reads_processed",
-               "total_writes_processed", "eventloop_cycles"])
+               "total_writes_processed", "eventloop_cycles",
+               "eventloop_duration_sum"])
         check("INFO stats total_error_replies zeroed",
               stats_without_cycles(ter_raw),
               ({"instantaneous_ops_per_sec": "0",
@@ -1615,8 +1620,8 @@ def main():
         check("INFO stats eventloop_cycles field order",
               [line.split(":")[0]
                for line in cycles_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-1],
-              "eventloop_cycles")
+               if ":" in line and not line.startswith("#")][-2:],
+              ["eventloop_cycles", "eventloop_duration_sum"])
         cycles_first = int(
             stats_fields(cycles_raw)["eventloop_cycles"])
         check("INFO stats eventloop_cycles after RESETSTAT",
@@ -1650,6 +1655,75 @@ def main():
         cycles_after_reset = eventloop_cycles()
         check("INFO stats eventloop_cycles zeroed by RESETSTAT",
               1 <= cycles_after_reset < 100, True)
+        # INFO stats eventloop_duration_sum: processing time
+        # of completed loop cycles in microseconds, in
+        # Redis's place after eventloop_cycles. The time
+        # blocked in epoll_wait is not processing, so an
+        # idle stretch advances cycles while adding far
+        # less than the stretch to the sum; a burst of
+        # commands adds real processing time; the asking
+        # INFO's own cycle is not in the sum yet (it lands
+        # when the cycle closes, before the next wait), so
+        # sequential INFOs never see it fall. CONFIG
+        # RESETSTAT zeroes it, restarting the in-progress
+        # cycle's clock, so the INFO right after reads only
+        # the post-reset remainder plus any idle turns since.
+        def eventloop_stats():
+            f = stats_fields(c.cmd("INFO", "stats"))
+            return (int(f["eventloop_cycles"]),
+                    int(f["eventloop_duration_sum"]))
+
+        check("CONFIG RESETSTAT for eventloop_duration_sum",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        dur_raw = c.cmd("INFO", "stats")
+        check("INFO stats eventloop_duration_sum field order",
+              [line.split(":")[0]
+               for line in dur_raw.split("\r\n")
+               if ":" in line and not line.startswith("#")][-1],
+              "eventloop_duration_sum")
+        dur_first = int(stats_fields(dur_raw)
+                        ["eventloop_duration_sum"])
+        check("INFO stats eventloop_duration_sum after RESETSTAT",
+              dur_first >= 0, True)
+        dur_seq = [eventloop_stats()[1] for _ in range(5)]
+        check("INFO stats eventloop_duration_sum never falls",
+              all(b >= a for a, b in zip(
+                  [dur_first] + dur_seq, dur_seq)), True)
+        # Idle: cycles advance on timeout turns but the sum
+        # grows by far less than the slept time, since the
+        # blocked wait is excluded. Retry a few sleeps so a
+        # starved server under parallel load does not flake.
+        idle_cycles, idle_dur = eventloop_stats()
+        idle_ok = False
+        for _ in range(5):
+            time.sleep(0.35)
+            now_cycles, now_dur = eventloop_stats()
+            if (now_cycles >= idle_cycles + 2
+                    and now_dur - idle_dur < 175000):
+                idle_ok = True
+                break
+            idle_cycles, idle_dur = now_cycles, now_dur
+        check("INFO stats eventloop_duration_sum excludes idle wait",
+              idle_ok, True)
+        # A command burst is processing time: build the sum
+        # up well past any post-reset remainder.
+        dur_before_burst = eventloop_stats()[1]
+        check("PING burst for eventloop_duration_sum",
+              ping_burst(200), ["PONG"] * 200)
+        dur_after_burst = eventloop_stats()[1]
+        check("INFO stats eventloop_duration_sum rises under burst",
+              dur_after_burst > dur_before_burst, True)
+        dur_built = dur_after_burst
+        for _ in range(20):
+            if dur_built >= 50000:
+                break
+            ping_burst(200)
+            dur_built = eventloop_stats()[1]
+        check("CONFIG RESETSTAT zeroes eventloop_duration_sum",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        dur_after_reset = eventloop_stats()[1]
+        check("INFO stats eventloop_duration_sum zeroed by RESETSTAT",
+              0 <= dur_after_reset < dur_built, True)
         # INFO clients: connected_clients /
         # client_recent_max_input_buffer /
         # client_recent_max_output_buffer / blocked_clients /
@@ -10881,7 +10955,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.167.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.168.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

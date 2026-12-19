@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.167.0"
+#define CINDER_VERSION "0.168.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -101,6 +101,32 @@ static long long g_writes_processed;
    rest, so an INFO right after reads at least 1 -- its own
    cycle -- plus any idle timeout turns since the reset. */
 static long long g_eventloop_cycles;
+/* INFO stats' eventloop_duration_sum, as in Redis: the
+   processing time of the loop's turns, in microseconds,
+   summed over completed cycles. A cycle starts where
+   eventloop_cycles counts it (epoll_wait returning) and
+   closes just before the next epoll_wait, so the sum
+   covers handling the events a wait returned, the sweep
+   and periodic work at the end of the turn, and the
+   housekeeping at the top of the next -- everything the
+   loop does except block in epoll_wait, whose idle time
+   is not processing and counts nothing. A cycle still in
+   progress is not in the sum yet, so the asking INFO sees
+   completed cycles only (its own cycle is counted in
+   eventloop_cycles but its duration lands when it
+   closes). g_eventloop_cycle_start_us is the monotonic
+   start of the cycle in progress, 0 between cycles.
+   Cumulative statistic: CONFIG RESETSTAT zeroes the sum
+   and restarts the in-progress cycle's clock at the
+   reset, so only the post-reset remainder of that cycle
+   is added when it closes. */
+static long long g_eventloop_duration_sum;
+static long long g_eventloop_cycle_start_us;
+static long long monotonic_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
 /* INFO stats' replication-sync counters, as in Redis:
    sync_full counts full syncs served to a replica connection
    (SYNC, PSYNC ? -1 asking for one outright, and a PSYNC whose
@@ -4025,6 +4051,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             g_reads_processed = 0;
             g_writes_processed = 0;
             g_eventloop_cycles = 0;
+            g_eventloop_duration_sum = 0;
+            if (g_eventloop_cycle_start_us)
+                g_eventloop_cycle_start_us = monotonic_us();
             g_sync_full = 0;
             g_sync_partial_ok = 0;
             g_sync_partial_err = 0;
@@ -10029,8 +10058,12 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            the epoll loop, one per epoll_wait that returns,
            timeout turns included, so it advances on an idle
            server too and this INFO's own cycle is already in
-           it (same counter comment). CONFIG RESETSTAT zeroes
-           all seven counters and clears the
+           it (same counter comment), then
+           `eventloop_duration_sum`, the processing time of
+           completed cycles in microseconds, the time blocked
+           in epoll_wait excluded and this INFO's own cycle
+           not yet in it (same counter comment). CONFIG
+           RESETSTAT zeroes all eight counters and clears the
            instantaneous-rate sample window.
            Commandstats is one
            `cmdstat_<command>` line per command with recorded
@@ -10175,6 +10208,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                           g_writes_processed);
             dbuf_putf(&info, "eventloop_cycles:%lld\r\n",
                           g_eventloop_cycles);
+            dbuf_putf(&info, "eventloop_duration_sum:%lld\r\n",
+                          g_eventloop_duration_sum);
         }
         if (want_keyspace) {
             dbuf_putf(&info, "# Keyspace\r\n");
@@ -13949,6 +13984,17 @@ int main(int argc, char **argv) {
             long long left = g_pause_until_ms - now_ms();
             if (left < wait_ms) wait_ms = left > 0 ? (int)left : 0;
         }
+        /* Close the previous cycle for INFO stats'
+           eventloop_duration_sum: everything since its wait
+           returned -- event handling, the sweep, and this
+           iteration's housekeeping above -- is processing;
+           the wait about to block is not. */
+        if (g_eventloop_cycle_start_us) {
+            long long dur = monotonic_us() -
+                g_eventloop_cycle_start_us;
+            if (dur > 0) g_eventloop_duration_sum += dur;
+            g_eventloop_cycle_start_us = 0;
+        }
         struct epoll_event events[128];
         int nev = epoll_wait(g_epollfd, events, 128, wait_ms);
         if (nev < 0) {
@@ -13958,8 +14004,11 @@ int main(int argc, char **argv) {
         }
         /* One turn of the loop, counted for INFO stats'
            eventloop_cycles: the wait returned, with events or
-           on its timeout; an EINTR above turned nothing. */
+           on its timeout; an EINTR above turned nothing. Its
+           processing clock for eventloop_duration_sum starts
+           here and closes just before the next wait. */
         g_eventloop_cycles++;
+        g_eventloop_cycle_start_us = monotonic_us();
         if (g_pause_resume_pending && !client_pause_active()) {
             /* Held commands already sit in their clients' input
                buffers, so no socket readiness will ever fire for
