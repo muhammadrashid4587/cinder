@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.168.0"
+#define CINDER_VERSION "0.169.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -122,6 +122,24 @@ static long long g_eventloop_cycles;
    is added when it closes. */
 static long long g_eventloop_duration_sum;
 static long long g_eventloop_cycle_start_us;
+/* INFO stats' eventloop_duration_cmd_sum, as in Redis: the
+   command-execution share of the loop's processing time, in
+   microseconds. dispatch() adds each dispatched command's
+   execution time -- the same timing point commandstats uses,
+   so a queued command lands at EXEC, a replicated command
+   counts on the replica, and AOF replay counts nothing.
+   Commands handled outside dispatch (the per-client family,
+   transaction control, a blocking command's wait) are not
+   dispatched execution and add nothing, the boundary
+   commandstats draws; an unknown name does run through
+   dispatch and adds its (tiny) time, though it gets no
+   commandstats line. The recorder runs after dispatch, so
+   the asking INFO is not in its own reply; it lands from
+   the next INFO on, as with commandstats. Cumulative
+   statistic: CONFIG RESETSTAT zeroes it, and the reset
+   call's own execution then restarts it, as CONFIG's
+   commandstats line restarts at the reset call. */
+static long long g_eventloop_duration_cmd_sum;
 static long long monotonic_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -4052,6 +4070,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             g_writes_processed = 0;
             g_eventloop_cycles = 0;
             g_eventloop_duration_sum = 0;
+            g_eventloop_duration_cmd_sum = 0;
             if (g_eventloop_cycle_start_us)
                 g_eventloop_cycle_start_us = monotonic_us();
             g_sync_full = 0;
@@ -10062,9 +10081,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            `eventloop_duration_sum`, the processing time of
            completed cycles in microseconds, the time blocked
            in epoll_wait excluded and this INFO's own cycle
-           not yet in it (same counter comment). CONFIG
-           RESETSTAT zeroes all eight counters and clears the
-           instantaneous-rate sample window.
+           not yet in it (same counter comment), then
+           `eventloop_duration_cmd_sum`, the command-execution
+           share of that processing time, summed where
+           dispatch times each command, so this INFO lands
+           from the next one on (same counter comment).
+           CONFIG RESETSTAT zeroes all nine counters and
+           clears the instantaneous-rate sample window.
            Commandstats is one
            `cmdstat_<command>` line per command with recorded
            calls, in COMMAND-table order,
@@ -10210,6 +10233,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                           g_eventloop_cycles);
             dbuf_putf(&info, "eventloop_duration_sum:%lld\r\n",
                           g_eventloop_duration_sum);
+            dbuf_putf(&info,
+                          "eventloop_duration_cmd_sum:%lld\r\n",
+                          g_eventloop_duration_cmd_sum);
         }
         if (want_keyspace) {
             dbuf_putf(&info, "# Keyspace\r\n");
@@ -10429,8 +10455,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
    histogram, whichever are on, always in its commandstats
    line (as a failed call when the reply is a top-level error),
    and -- when the reply is an error -- in INFO
-   errorstats under the reply's wire code and in INFO stats'
-   total_error_replies (see the SLOWLOG and
+   errorstats under the reply's wire code, in INFO stats'
+   total_error_replies, and in INFO stats'
+   eventloop_duration_cmd_sum (see the SLOWLOG and
    LATENCY sections above
    dispatch_inner). SLOWLOG itself is never slow-logged and
    LATENCY itself is never sampled, but both are histogrammed
@@ -10454,6 +10481,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
     if (want_latency) latency_record_command(us);
     int failed = errorstats_record(reply);
     if (failed) g_error_replies++;
+    if (us > 0) g_eventloop_duration_cmd_sum += us;
     latency_histogram_record(argv[0], us, failed);
     return rc;
 }

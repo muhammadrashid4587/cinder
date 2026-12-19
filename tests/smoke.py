@@ -1245,16 +1245,20 @@ def main():
             # timeout too, so its exact value depends on
             # timing even right after a RESETSTAT (the asking
             # INFO's own cycle, plus any idle turns since),
-            # and eventloop_duration_sum is measured time;
+            # and eventloop_duration_sum /
+            # eventloop_duration_cmd_sum are measured time;
             # pin cycles as an integer of at least 1 and the
-            # duration as a non-negative integer, and compare
+            # durations as non-negative integers, and compare
             # every other field exactly.
             fields = stats_fields(raw)
             cycles = fields.pop("eventloop_cycles", "")
             duration = fields.pop("eventloop_duration_sum", "")
+            cmd_duration = fields.pop(
+                "eventloop_duration_cmd_sum", "")
             return fields, (cycles.isdigit()
                             and int(cycles) >= 1
-                            and duration.isdigit())
+                            and duration.isdigit()
+                            and cmd_duration.isdigit())
 
         def stats_without_ops(raw):
             # The instantaneous rates are sampled, so away from
@@ -1462,7 +1466,8 @@ def main():
                "sync_partial_ok", "sync_partial_err",
                "total_error_replies", "total_reads_processed",
                "total_writes_processed", "eventloop_cycles",
-               "eventloop_duration_sum"])
+               "eventloop_duration_sum",
+               "eventloop_duration_cmd_sum"])
         check("INFO stats total_error_replies zeroed",
               stats_without_cycles(ter_raw),
               ({"instantaneous_ops_per_sec": "0",
@@ -1620,8 +1625,9 @@ def main():
         check("INFO stats eventloop_cycles field order",
               [line.split(":")[0]
                for line in cycles_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-2:],
-              ["eventloop_cycles", "eventloop_duration_sum"])
+               if ":" in line and not line.startswith("#")][-3:],
+              ["eventloop_cycles", "eventloop_duration_sum",
+               "eventloop_duration_cmd_sum"])
         cycles_first = int(
             stats_fields(cycles_raw)["eventloop_cycles"])
         check("INFO stats eventloop_cycles after RESETSTAT",
@@ -1679,8 +1685,9 @@ def main():
         check("INFO stats eventloop_duration_sum field order",
               [line.split(":")[0]
                for line in dur_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-1],
-              "eventloop_duration_sum")
+               if ":" in line and not line.startswith("#")][-2:],
+              ["eventloop_duration_sum",
+               "eventloop_duration_cmd_sum"])
         dur_first = int(stats_fields(dur_raw)
                         ["eventloop_duration_sum"])
         check("INFO stats eventloop_duration_sum after RESETSTAT",
@@ -1724,6 +1731,76 @@ def main():
         dur_after_reset = eventloop_stats()[1]
         check("INFO stats eventloop_duration_sum zeroed by RESETSTAT",
               0 <= dur_after_reset < dur_built, True)
+        # INFO stats eventloop_duration_cmd_sum: the
+        # command-execution share of the loop's processing
+        # time, in Redis's place after
+        # eventloop_duration_sum, summed where dispatch
+        # times each command. The asking INFO is not in its
+        # own reply (the recorder runs after dispatch), so
+        # sequential INFOs never see it fall; idle time adds
+        # no command execution beyond the asking INFOs
+        # themselves, so it grows by far less than an idle
+        # stretch while cycles advance; a burst of commands
+        # adds real execution time. CONFIG RESETSTAT zeroes
+        # it, the reset call's own execution restarting it,
+        # so the INFO right after reads only that remainder.
+        def eventloop_cmd_stats():
+            f = stats_fields(c.cmd("INFO", "stats"))
+            return (int(f["eventloop_cycles"]),
+                    int(f["eventloop_duration_cmd_sum"]))
+
+        check("CONFIG RESETSTAT for eventloop_duration_cmd_sum",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        cmd_raw = c.cmd("INFO", "stats")
+        check("INFO stats eventloop_duration_cmd_sum field order",
+              [line.split(":")[0]
+               for line in cmd_raw.split("\r\n")
+               if ":" in line and not line.startswith("#")][-1],
+              "eventloop_duration_cmd_sum")
+        cmd_first = int(stats_fields(cmd_raw)
+                        ["eventloop_duration_cmd_sum"])
+        check("INFO stats eventloop_duration_cmd_sum after RESETSTAT",
+              cmd_first >= 0, True)
+        cmd_seq = [eventloop_cmd_stats()[1] for _ in range(5)]
+        check("INFO stats eventloop_duration_cmd_sum never falls",
+              all(b >= a for a, b in zip(
+                  [cmd_first] + cmd_seq, cmd_seq)), True)
+        # Idle: cycles advance on timeout turns but no
+        # commands execute beyond the asking INFOs, so the
+        # sum grows by far less than the slept time. Retry
+        # a few sleeps so a starved server under parallel
+        # load does not flake.
+        idle_cycles, idle_cmd = eventloop_cmd_stats()
+        idle_cmd_ok = False
+        for _ in range(5):
+            time.sleep(0.35)
+            now_cycles, now_cmd = eventloop_cmd_stats()
+            if (now_cycles >= idle_cycles + 2
+                    and now_cmd - idle_cmd < 175000):
+                idle_cmd_ok = True
+                break
+            idle_cycles, idle_cmd = now_cycles, now_cmd
+        check("INFO stats eventloop_duration_cmd_sum excludes idle",
+              idle_cmd_ok, True)
+        # A command burst is execution time: build the sum
+        # up well past any post-reset remainder.
+        cmd_before_burst = eventloop_cmd_stats()[1]
+        check("PING burst for eventloop_duration_cmd_sum",
+              ping_burst(200), ["PONG"] * 200)
+        cmd_after_burst = eventloop_cmd_stats()[1]
+        check("INFO stats eventloop_duration_cmd_sum rises under burst",
+              cmd_after_burst > cmd_before_burst, True)
+        cmd_built = cmd_after_burst
+        for _ in range(20):
+            if cmd_built >= 5000:
+                break
+            ping_burst(200)
+            cmd_built = eventloop_cmd_stats()[1]
+        check("CONFIG RESETSTAT zeroes eventloop_duration_cmd_sum",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        cmd_after_reset = eventloop_cmd_stats()[1]
+        check("INFO stats eventloop_duration_cmd_sum zeroed by RESETSTAT",
+              0 <= cmd_after_reset < cmd_built, True)
         # INFO clients: connected_clients /
         # client_recent_max_input_buffer /
         # client_recent_max_output_buffer / blocked_clients /
@@ -10955,7 +11032,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.168.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.169.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
