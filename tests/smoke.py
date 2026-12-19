@@ -1240,13 +1240,25 @@ def main():
                     fields[k] = v
             return fields
 
+        def stats_without_cycles(raw):
+            # eventloop_cycles turns on the 100 ms epoll
+            # timeout too, so its exact value depends on
+            # timing even right after a RESETSTAT (the asking
+            # INFO's own cycle, plus any idle turns since);
+            # pin it as an integer of at least 1 and compare
+            # every other field exactly.
+            fields = stats_fields(raw)
+            cycles = fields.pop("eventloop_cycles", "")
+            return fields, (cycles.isdigit()
+                            and int(cycles) >= 1)
+
         def stats_without_ops(raw):
             # The instantaneous rates are sampled, so away from
             # a RESETSTAT their exact values depend on timing;
             # pin their shapes (ops a non-negative integer, the
             # kbps pair Redis's two-decimal form) and compare
             # every other field exactly.
-            fields = stats_fields(raw)
+            fields, cycles_ok = stats_without_cycles(raw)
             ops = fields.pop("instantaneous_ops_per_sec", "")
             ikbps = fields.pop("instantaneous_input_kbps", "")
             okbps = fields.pop("instantaneous_output_kbps", "")
@@ -1257,7 +1269,7 @@ def main():
                         and len(frac) == 2 and frac.isdigit())
 
             return fields, (ops.isdigit() and kbps_shape(ikbps)
-                            and kbps_shape(okbps))
+                            and kbps_shape(okbps) and cycles_ok)
 
         check("INFO stats canonical order",
               info_sections(c.cmd("INFO", "stats", "server")),
@@ -1268,8 +1280,8 @@ def main():
         check("INFO stats section only",
               info_sections(stats_raw), ["Stats"])
         check("INFO stats after RESETSTAT",
-              stats_fields(stats_raw),
-              {"instantaneous_ops_per_sec": "0",
+              stats_without_cycles(stats_raw),
+              ({"instantaneous_ops_per_sec": "0",
                "instantaneous_input_kbps": "0.00",
                "instantaneous_output_kbps": "0.00",
                "sync_full": "0",
@@ -1277,7 +1289,7 @@ def main():
                "sync_partial_err": "0",
                "total_error_replies": "0",
                "total_reads_processed": "1",
-               "total_writes_processed": "1"})
+               "total_writes_processed": "1"}, True))
         check("SET for INFO stats", c.cmd("SET", "stats:k", "v"),
               "OK")
         check("GET for INFO stats", c.cmd("GET", "stats:k"), "v")
@@ -1333,8 +1345,8 @@ def main():
         check("CONFIG RESETSTAT zeroes INFO stats",
               c.cmd("CONFIG", "RESETSTAT"), "OK")
         check("INFO stats zeroed by RESETSTAT",
-              stats_fields(c.cmd("INFO", "stats")),
-              {"instantaneous_ops_per_sec": "0",
+              stats_without_cycles(c.cmd("INFO", "stats")),
+              ({"instantaneous_ops_per_sec": "0",
                "instantaneous_input_kbps": "0.00",
                "instantaneous_output_kbps": "0.00",
                "sync_full": "0",
@@ -1342,7 +1354,7 @@ def main():
                "sync_partial_err": "0",
                "total_error_replies": "0",
                "total_reads_processed": "1",
-               "total_writes_processed": "1"})
+               "total_writes_processed": "1"}, True))
         check("DEL INFO stats key cleanup",
               c.cmd("DEL", "stats:k"), 1)
         # INFO stats sync counters: sync_full /
@@ -1417,8 +1429,8 @@ def main():
         check("CONFIG RESETSTAT zeroes sync counters",
               c.cmd("CONFIG", "RESETSTAT"), "OK")
         check("INFO stats sync counters zeroed by RESETSTAT",
-              stats_fields(c.cmd("INFO", "stats")),
-              {"instantaneous_ops_per_sec": "0",
+              stats_without_cycles(c.cmd("INFO", "stats")),
+              ({"instantaneous_ops_per_sec": "0",
                "instantaneous_input_kbps": "0.00",
                "instantaneous_output_kbps": "0.00",
                "sync_full": "0",
@@ -1426,7 +1438,7 @@ def main():
                "sync_partial_err": "0",
                "total_error_replies": "0",
                "total_reads_processed": "1",
-               "total_writes_processed": "1"})
+               "total_writes_processed": "1"}, True))
         # INFO stats total_error_replies: dispatched commands
         # whose reply was a top-level error, counted where
         # errorstats sees it -- a queued error at EXEC, an
@@ -1445,10 +1457,10 @@ def main():
                "instantaneous_output_kbps", "sync_full",
                "sync_partial_ok", "sync_partial_err",
                "total_error_replies", "total_reads_processed",
-               "total_writes_processed"])
+               "total_writes_processed", "eventloop_cycles"])
         check("INFO stats total_error_replies zeroed",
-              stats_fields(ter_raw),
-              {"instantaneous_ops_per_sec": "0",
+              stats_without_cycles(ter_raw),
+              ({"instantaneous_ops_per_sec": "0",
                "instantaneous_input_kbps": "0.00",
                "instantaneous_output_kbps": "0.00",
                "sync_full": "0",
@@ -1456,7 +1468,7 @@ def main():
                "sync_partial_err": "0",
                "total_error_replies": "0",
                "total_reads_processed": "1",
-               "total_writes_processed": "1"})
+               "total_writes_processed": "1"}, True))
         check("SET for total_error_replies",
               c.cmd("SET", "ter:k", "v"), "OK")
         check("INCR error for total_error_replies",
@@ -1484,8 +1496,8 @@ def main():
         check("CONFIG RESETSTAT zeroes total_error_replies",
               c.cmd("CONFIG", "RESETSTAT"), "OK")
         check("INFO stats total_error_replies zeroed again",
-              stats_fields(c.cmd("INFO", "stats")),
-              {"instantaneous_ops_per_sec": "0",
+              stats_without_cycles(c.cmd("INFO", "stats")),
+              ({"instantaneous_ops_per_sec": "0",
                "instantaneous_input_kbps": "0.00",
                "instantaneous_output_kbps": "0.00",
                "sync_full": "0",
@@ -1493,7 +1505,7 @@ def main():
                "sync_partial_err": "0",
                "total_error_replies": "0",
                "total_reads_processed": "1",
-               "total_writes_processed": "1"})
+               "total_writes_processed": "1"}, True))
         # INFO stats instantaneous_ops_per_sec: a rate sampled
         # from total_commands_processed, in Redis's place ahead
         # of sync_full. It reads 0 right after RESETSTAT (the
@@ -1583,6 +1595,61 @@ def main():
               kbps_pair(), (0.0, 0.0))
         check("CONFIG RESETSTAT after instantaneous kbps",
               c.cmd("CONFIG", "RESETSTAT"), "OK")
+        # INFO stats eventloop_cycles: turns of the epoll
+        # loop, one per epoll_wait that returns, in Redis's
+        # place after total_writes_processed. Timeout turns
+        # count, so it advances on an idle server (the wait
+        # times out every 100 ms), and each sequential INFO
+        # is delivered by its own turn, so it strictly rises
+        # from one to the next. CONFIG RESETSTAT zeroes it,
+        # its own cycle counted away, so the INFO right after
+        # reads at least 1 (its own cycle) and well under the
+        # count built up before the reset.
+        def eventloop_cycles():
+            return int(stats_fields(
+                c.cmd("INFO", "stats"))["eventloop_cycles"])
+
+        check("CONFIG RESETSTAT for eventloop_cycles",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        cycles_raw = c.cmd("INFO", "stats")
+        check("INFO stats eventloop_cycles field order",
+              [line.split(":")[0]
+               for line in cycles_raw.split("\r\n")
+               if ":" in line and not line.startswith("#")][-1],
+              "eventloop_cycles")
+        cycles_first = int(
+            stats_fields(cycles_raw)["eventloop_cycles"])
+        check("INFO stats eventloop_cycles after RESETSTAT",
+              cycles_first >= 1, True)
+        cycles_seq = [eventloop_cycles() for _ in range(5)]
+        check("INFO stats eventloop_cycles rises per INFO",
+              all(b > a for a, b in zip(
+                  [cycles_first] + cycles_seq, cycles_seq)),
+              True)
+        # Idle: sleep, then one INFO. Its own turn accounts
+        # for +1, so +2 or more means a timeout turn counted
+        # while nothing was sent. Retry a few sleeps so a
+        # starved server (parallel load) that got no turn in
+        # during one sleep does not flake the check.
+        cycles_before_idle = cycles_seq[-1]
+        cycles_idle_ok = False
+        for _ in range(5):
+            time.sleep(0.35)
+            cycles_now = eventloop_cycles()
+            if cycles_now >= cycles_before_idle + 2:
+                cycles_idle_ok = True
+                break
+            cycles_before_idle = cycles_now
+        check("INFO stats eventloop_cycles advances idle",
+              cycles_idle_ok, True)
+        cycles_before_reset = cycles_before_idle
+        while cycles_before_reset < 100:
+            cycles_before_reset = eventloop_cycles()
+        check("CONFIG RESETSTAT zeroes eventloop_cycles",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        cycles_after_reset = eventloop_cycles()
+        check("INFO stats eventloop_cycles zeroed by RESETSTAT",
+              1 <= cycles_after_reset < 100, True)
         # INFO clients: connected_clients /
         # client_recent_max_input_buffer /
         # client_recent_max_output_buffer / blocked_clients /
@@ -10814,7 +10881,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.166.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.167.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

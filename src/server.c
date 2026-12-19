@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.166.0"
+#define CINDER_VERSION "0.167.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -86,6 +86,21 @@ static long long g_net_output_bytes;
    1/1 -- its own request, and that +OK. */
 static long long g_reads_processed;
 static long long g_writes_processed;
+/* INFO stats' eventloop_cycles, as in Redis: turns of the
+   event loop, counted in main() where the epoll loop turns --
+   one per epoll_wait that returns, timeout turns included, so
+   an idle server still advances it (the wait times out every
+   100 ms for the periodic checks, about ten cycles a second
+   with no traffic at all) and a busy one counts a cycle per
+   batch of ready sockets, however many commands the batch
+   carries. A wait interrupted by a signal (EINTR) turns
+   nothing and counts nothing. The asking INFO's own cycle is
+   already counted, since the wait that delivered its request
+   returned before it ran. Cumulative statistic: CONFIG
+   RESETSTAT zeroes it, its own cycle counted away with the
+   rest, so an INFO right after reads at least 1 -- its own
+   cycle -- plus any idle timeout turns since the reset. */
+static long long g_eventloop_cycles;
 /* INFO stats' replication-sync counters, as in Redis:
    sync_full counts full syncs served to a replica connection
    (SYNC, PSYNC ? -1 asking for one outright, and a PSYNC whose
@@ -4009,6 +4024,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             g_net_output_bytes = 0;
             g_reads_processed = 0;
             g_writes_processed = 0;
+            g_eventloop_cycles = 0;
             g_sync_full = 0;
             g_sync_partial_ok = 0;
             g_sync_partial_err = 0;
@@ -10009,9 +10025,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            (see the counters at the top of the file) -- one per
            read()/write() that transferred bytes, so this INFO's
            own request read is already counted and its reply
-           write is not, and CONFIG RESETSTAT zeroes all six
-           counters and clears the instantaneous-rate sample
-           window.
+           write is not -- then `eventloop_cycles`, turns of
+           the epoll loop, one per epoll_wait that returns,
+           timeout turns included, so it advances on an idle
+           server too and this INFO's own cycle is already in
+           it (same counter comment). CONFIG RESETSTAT zeroes
+           all seven counters and clears the
+           instantaneous-rate sample window.
            Commandstats is one
            `cmdstat_<command>` line per command with recorded
            calls, in COMMAND-table order,
@@ -10153,6 +10173,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                           g_reads_processed);
             dbuf_putf(&info, "total_writes_processed:%lld\r\n",
                           g_writes_processed);
+            dbuf_putf(&info, "eventloop_cycles:%lld\r\n",
+                          g_eventloop_cycles);
         }
         if (want_keyspace) {
             dbuf_putf(&info, "# Keyspace\r\n");
@@ -13934,6 +13956,10 @@ int main(int argc, char **argv) {
             perror("epoll_wait");
             break;
         }
+        /* One turn of the loop, counted for INFO stats'
+           eventloop_cycles: the wait returned, with events or
+           on its timeout; an EINTR above turned nothing. */
+        g_eventloop_cycles++;
         if (g_pause_resume_pending && !client_pause_active()) {
             /* Held commands already sit in their clients' input
                buffers, so no socket readiness will ever fire for
