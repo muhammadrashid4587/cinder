@@ -502,7 +502,9 @@ static int parse_stream_id(const char *s, uint64_t *ms_out,
     return 1;
 }
 
-long long rdb_load(Store *s, const char *path) {
+long long rdb_load(Store *s, const char *path,
+                   long long *keys_expired) {
+    if (keys_expired) *keys_expired = 0;
     FILE *f = fopen(path, "rb");
     if (!f) return -1; /* errno ENOENT when there is no snapshot yet */
     fseek(f, 0, SEEK_END);
@@ -528,6 +530,8 @@ long long rdb_load(Store *s, const char *path) {
 
     Reader r = {.data = data, .len = (size_t)size, .off = 0};
     long long loaded = 0;
+    long long expired_keys = 0; /* dropped as already expired:
+        INFO stats' rdb_last_load_keys_expired */
     if (r.len < RDB_MAGIC_LEN ||
         memcmp(r.data, RDB_MAGIC, RDB_MAGIC_LEN) != 0) {
         free(data);
@@ -882,12 +886,15 @@ long long rdb_load(Store *s, const char *path) {
                        store_type(s, key) == 0;
         free(key);
         if (!expired && !key_gone) loaded++;
+        else expired_keys++;
     }
     if (r.off != r.len) goto malformed;
     free(data);
+    if (keys_expired) *keys_expired = expired_keys;
     return loaded;
 
 malformed:
+    if (keys_expired) *keys_expired = expired_keys;
     free(data);
     errno = EINVAL;
     return -1;

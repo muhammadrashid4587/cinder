@@ -68,8 +68,15 @@ int rdb_write_snapshot(const char *path, const char *tmp_suffix,
    before a malformed record stay loaded; the AOF replay that follows
    corrects any gap. A version 7 snapshot whose checksum does not
    match is rejected before any record is parsed, so it loads
-   nothing at all. */
-long long rdb_load(Store *s, const char *path);
+   nothing at all. When keys_expired is non-NULL it receives how
+   many keys the load dropped as already expired -- a record whose
+   TTL had passed, or a hash left with no field once its fields'
+   expiries had all passed -- INFO stats' rdb_last_load_keys_expired.
+   It is 0 when no snapshot was there to load, and on a malformed
+   snapshot it counts the expired keys parsed before the bad
+   record, the same partial load the return value describes. */
+long long rdb_load(Store *s, const char *path,
+                   long long *keys_expired);
 
 /* DUMP / RESTORE payloads (format version 1). The payload is the
  * value encoding of one snapshot record — the type byte and the
