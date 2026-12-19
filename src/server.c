@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.176.0"
+#define CINDER_VERSION "0.177.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -254,14 +254,21 @@ static long long g_unexpected_error_replies;
 static long long g_dump_payload_sanitizations;
 /* INFO stats' instantaneous rates, as in Redis:
    instantaneous_ops_per_sec sampled from
-   total_commands_processed, and instantaneous_input_kbps /
+   total_commands_processed, instantaneous_input_kbps /
    instantaneous_output_kbps sampled the same way from
-   total_net_input_bytes / total_net_output_bytes (reported in
-   kilobytes per second, bytes / 1024, with Redis's two
-   decimals) -- rates over a short window, not cumulative
-   counters. One sample (time, command count, input bytes,
-   output bytes) is recorded where commands are counted, at
-   most once every 100 ms, into a 16-entry ring -- Redis's own
+   total_net_input_bytes / total_net_output_bytes, and
+   instantaneous_input_repl_kbps /
+   instantaneous_output_repl_kbps sampled the same way from
+   total_net_repl_input_bytes / total_net_repl_output_bytes,
+   the replication share of those totals, so each repl rate
+   is the sampled counterpart of a counter that is itself a
+   subset of its total (all reported in kilobytes per
+   second, bytes / 1024, with Redis's two decimals) -- rates
+   over a short window, not cumulative counters. One sample
+   (time, command count, input bytes, output bytes, repl
+   input bytes, repl output bytes) is recorded where
+   commands are counted, at most once every 100 ms, into a
+   16-entry ring -- Redis's own
    sampling shape (its cron samples the counters into 16-entry
    rings). A reported rate is the counter's growth since the
    oldest sample still inside the last 1.6 s, divided by that
@@ -270,7 +277,12 @@ static long long g_dump_payload_sanitizations;
    sample: for input that endpoint includes the asking INFO's
    own request bytes, for output it does not include its reply
    (counted when written, not when composed), the same
-   boundary the cumulative counters draw. The rates read 0
+   boundary the cumulative counters draw; the asking INFO is
+   a normal client, so its own bytes move neither repl rate's
+   endpoint. Normal client traffic alone therefore leaves
+   both repl rates at 0 while the total rates rise, a
+   primary's streamed writes are its output repl rate, and a
+   replica's are its input repl rate. The rates read 0
    until the window spans 100 ms (a rate over a shorter span
    would be noise, as at startup or right after a reset) and
    decay back to 0 once every sample has aged out of the
@@ -288,6 +300,8 @@ static struct {
     long long commands;
     long long input_bytes;
     long long output_bytes;
+    long long repl_input_bytes;
+    long long repl_output_bytes;
 } g_ops_samples[OPS_SAMPLE_COUNT];
 static int g_ops_sample_next; /* ring write position */
 static int g_ops_sample_len;  /* entries in use, <= OPS_SAMPLE_COUNT */
@@ -304,6 +318,10 @@ static void ops_sample(long long now)
     g_ops_samples[g_ops_sample_next].commands = g_commands_processed;
     g_ops_samples[g_ops_sample_next].input_bytes = g_net_input_bytes;
     g_ops_samples[g_ops_sample_next].output_bytes = g_net_output_bytes;
+    g_ops_samples[g_ops_sample_next].repl_input_bytes =
+        g_net_repl_input_bytes;
+    g_ops_samples[g_ops_sample_next].repl_output_bytes =
+        g_net_repl_output_bytes;
     g_ops_sample_next =
         (g_ops_sample_next + 1) % OPS_SAMPLE_COUNT;
     if (g_ops_sample_len < OPS_SAMPLE_COUNT) g_ops_sample_len++;
@@ -325,7 +343,11 @@ static double instantaneous_rate(long long now, long long current,
         long long then = which == 0 ? g_ops_samples[idx].commands
                          : which == 1
                              ? g_ops_samples[idx].input_bytes
-                             : g_ops_samples[idx].output_bytes;
+                         : which == 2
+                             ? g_ops_samples[idx].output_bytes
+                         : which == 3
+                             ? g_ops_samples[idx].repl_input_bytes
+                             : g_ops_samples[idx].repl_output_bytes;
         long long delta = current - then;
         if (delta <= 0) return 0;
         return (double)delta * 1000.0 / (double)age;
@@ -347,6 +369,18 @@ static double instantaneous_input_kbps(long long now)
 static double instantaneous_output_kbps(long long now)
 {
     return instantaneous_rate(now, g_net_output_bytes, 2) / 1024.0;
+}
+
+static double instantaneous_input_repl_kbps(long long now)
+{
+    return instantaneous_rate(now, g_net_repl_input_bytes, 3) /
+           1024.0;
+}
+
+static double instantaneous_output_repl_kbps(long long now)
+{
+    return instantaneous_rate(now, g_net_repl_output_bytes, 4) /
+           1024.0;
 }
 
 static void ops_samples_reset(void)
@@ -10318,7 +10352,15 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            that, then `total_net_repl_input_bytes` /
            `total_net_repl_output_bytes`, the replication
            share of the Server section's net byte counters
-           (same counter comment).
+           (same counter comment), then
+           `instantaneous_input_repl_kbps` /
+           `instantaneous_output_repl_kbps`, that pair's
+           rates sampled from those counters on the same
+           ring as the net kbps pair at the top of the
+           section (same sampler comment), so normal client
+           traffic moves the total rates and not these, a
+           primary's streamed writes are its output rate,
+           and a replica's are its input rate.
            CONFIG RESETSTAT zeroes all thirteen counters and
            clears the instantaneous-rate sample windows,
            and leaves the tracking table alone.
@@ -10506,6 +10548,19 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             dbuf_putf(&info,
                       "total_net_repl_output_bytes:%lld\r\n",
                       g_net_repl_output_bytes);
+            {
+                long long repl_now = now_ms();
+                dbuf_putf(&info,
+                          "instantaneous_input_repl_kbps"
+                          ":%.2f\r\n",
+                          instantaneous_input_repl_kbps(
+                              repl_now));
+                dbuf_putf(&info,
+                          "instantaneous_output_repl_kbps"
+                          ":%.2f\r\n",
+                          instantaneous_output_repl_kbps(
+                              repl_now));
+            }
         }
         if (want_keyspace) {
             dbuf_putf(&info, "# Keyspace\r\n");

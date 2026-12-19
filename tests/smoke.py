@@ -1274,12 +1274,16 @@ def main():
             # The instantaneous rates are sampled, so away from
             # a RESETSTAT their exact values depend on timing;
             # pin their shapes (ops a non-negative integer, the
-            # kbps pair Redis's two-decimal form) and compare
+            # kbps pairs Redis's two-decimal form) and compare
             # every other field exactly.
             fields, cycles_ok = stats_without_cycles(raw)
             ops = fields.pop("instantaneous_ops_per_sec", "")
             ikbps = fields.pop("instantaneous_input_kbps", "")
             okbps = fields.pop("instantaneous_output_kbps", "")
+            irkbps = fields.pop(
+                "instantaneous_input_repl_kbps", "")
+            orkbps = fields.pop(
+                "instantaneous_output_repl_kbps", "")
 
             def kbps_shape(v):
                 whole, dot, frac = v.partition(".")
@@ -1287,7 +1291,9 @@ def main():
                         and len(frac) == 2 and frac.isdigit())
 
             return fields, (ops.isdigit() and kbps_shape(ikbps)
-                            and kbps_shape(okbps) and cycles_ok)
+                            and kbps_shape(okbps)
+                            and kbps_shape(irkbps)
+                            and kbps_shape(orkbps) and cycles_ok)
 
         check("INFO stats canonical order",
               info_sections(c.cmd("INFO", "stats", "server")),
@@ -1314,7 +1320,9 @@ def main():
                "unexpected_error_replies": "0",
                "dump_payload_sanitizations": "0",
                "total_net_repl_input_bytes": "0",
-               "total_net_repl_output_bytes": "0"}, True))
+               "total_net_repl_output_bytes": "0",
+               "instantaneous_input_repl_kbps": "0.00",
+               "instantaneous_output_repl_kbps": "0.00"}, True))
         check("SET for INFO stats", c.cmd("SET", "stats:k", "v"),
               "OK")
         check("GET for INFO stats", c.cmd("GET", "stats:k"), "v")
@@ -1407,7 +1415,9 @@ def main():
                "unexpected_error_replies": "0",
                "dump_payload_sanitizations": "0",
                "total_net_repl_input_bytes": "0",
-               "total_net_repl_output_bytes": "0"}, True))
+               "total_net_repl_output_bytes": "0",
+               "instantaneous_input_repl_kbps": "0.00",
+               "instantaneous_output_repl_kbps": "0.00"}, True))
         check("DEL INFO stats key cleanup",
               c.cmd("DEL", "stats:k"), 1)
         # INFO stats sync counters: sync_full /
@@ -1498,7 +1508,9 @@ def main():
                "unexpected_error_replies": "0",
                "dump_payload_sanitizations": "0",
                "total_net_repl_input_bytes": "0",
-               "total_net_repl_output_bytes": "0"}, True))
+               "total_net_repl_output_bytes": "0",
+               "instantaneous_input_repl_kbps": "0.00",
+               "instantaneous_output_repl_kbps": "0.00"}, True))
         # INFO stats total_error_replies: dispatched commands
         # whose reply was a top-level error, counted where
         # errorstats sees it -- a queued error at EXEC, an
@@ -1527,7 +1539,9 @@ def main():
                "unexpected_error_replies",
                "dump_payload_sanitizations",
                "total_net_repl_input_bytes",
-               "total_net_repl_output_bytes"])
+               "total_net_repl_output_bytes",
+               "instantaneous_input_repl_kbps",
+               "instantaneous_output_repl_kbps"])
         check("INFO stats total_error_replies zeroed",
               stats_without_cycles(ter_raw),
               ({"instantaneous_ops_per_sec": "0",
@@ -1545,7 +1559,9 @@ def main():
                "unexpected_error_replies": "0",
                "dump_payload_sanitizations": "0",
                "total_net_repl_input_bytes": "0",
-               "total_net_repl_output_bytes": "0"}, True))
+               "total_net_repl_output_bytes": "0",
+               "instantaneous_input_repl_kbps": "0.00",
+               "instantaneous_output_repl_kbps": "0.00"}, True))
         check("SET for total_error_replies",
               c.cmd("SET", "ter:k", "v"), "OK")
         check("INCR error for total_error_replies",
@@ -1595,7 +1611,9 @@ def main():
                "unexpected_error_replies": "0",
                "dump_payload_sanitizations": "0",
                "total_net_repl_input_bytes": "0",
-               "total_net_repl_output_bytes": "0"}, True))
+               "total_net_repl_output_bytes": "0",
+               "instantaneous_input_repl_kbps": "0.00",
+               "instantaneous_output_repl_kbps": "0.00"}, True))
         # INFO stats instantaneous_ops_per_sec: a rate sampled
         # from total_commands_processed, in Redis's place ahead
         # of sync_full. It reads 0 right after RESETSTAT (the
@@ -1704,7 +1722,7 @@ def main():
         cycles_raw = c.cmd("INFO", "stats")
         check("INFO stats eventloop_cycles field order",
               [line.split(":")[0] for line in cycles_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-12:],
+               if ":" in line and not line.startswith("#")][-14:],
               ["eventloop_cycles", "eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
@@ -1714,7 +1732,9 @@ def main():
                "unexpected_error_replies",
                "dump_payload_sanitizations",
                "total_net_repl_input_bytes",
-               "total_net_repl_output_bytes"])
+               "total_net_repl_output_bytes",
+               "instantaneous_input_repl_kbps",
+               "instantaneous_output_repl_kbps"])
         cycles_first = int(
             stats_fields(cycles_raw)["eventloop_cycles"])
         check("INFO stats eventloop_cycles after RESETSTAT",
@@ -1772,7 +1792,7 @@ def main():
         check("INFO stats eventloop_duration_sum field order",
               [line.split(":")[0]
                for line in dur_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-11:],
+               if ":" in line and not line.startswith("#")][-13:],
               ["eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
@@ -1782,7 +1802,9 @@ def main():
                "unexpected_error_replies",
                "dump_payload_sanitizations",
                "total_net_repl_input_bytes",
-               "total_net_repl_output_bytes"])
+               "total_net_repl_output_bytes",
+               "instantaneous_input_repl_kbps",
+               "instantaneous_output_repl_kbps"])
         dur_first = int(stats_fields(dur_raw)
                         ["eventloop_duration_sum"])
         check("INFO stats eventloop_duration_sum after RESETSTAT",
@@ -1850,7 +1872,7 @@ def main():
         check("INFO stats eventloop_duration_cmd_sum field order",
               [line.split(":")[0]
                for line in cmd_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-10:],
+               if ":" in line and not line.startswith("#")][-12:],
               ["eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
@@ -1859,7 +1881,9 @@ def main():
                "unexpected_error_replies",
                "dump_payload_sanitizations",
                "total_net_repl_input_bytes",
-               "total_net_repl_output_bytes"])
+               "total_net_repl_output_bytes",
+               "instantaneous_input_repl_kbps",
+               "instantaneous_output_repl_kbps"])
         cmd_first = int(stats_fields(cmd_raw)
                         ["eventloop_duration_cmd_sum"])
         check("INFO stats eventloop_duration_cmd_sum after RESETSTAT",
@@ -1927,7 +1951,7 @@ def main():
         check("INFO stats cycles_per_sec field order",
               [line.split(":")[0]
                for line in rate_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-9:],
+               if ":" in line and not line.startswith("#")][-11:],
               ["instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
@@ -1935,7 +1959,9 @@ def main():
                "unexpected_error_replies",
                "dump_payload_sanitizations",
                "total_net_repl_input_bytes",
-               "total_net_repl_output_bytes"])
+               "total_net_repl_output_bytes",
+               "instantaneous_input_repl_kbps",
+               "instantaneous_output_repl_kbps"])
         rate_first = int(stats_fields(rate_raw)[
             "instantaneous_eventloop_cycles_per_sec"])
         check("INFO stats cycles_per_sec after RESETSTAT",
@@ -2005,14 +2031,16 @@ def main():
         check("INFO stats duration_usec field order",
               [line.split(":")[0]
                for line in avg_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-8:],
+               if ":" in line and not line.startswith("#")][-10:],
               ["instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
                "tracking_total_prefixes",
                "unexpected_error_replies",
                "dump_payload_sanitizations",
                "total_net_repl_input_bytes",
-               "total_net_repl_output_bytes"])
+               "total_net_repl_output_bytes",
+               "instantaneous_input_repl_kbps",
+               "instantaneous_output_repl_kbps"])
         check("INFO stats duration_usec after RESETSTAT",
               avg_first, 0)
         # Idle: timeout turns feed the sampler, so after a
@@ -2066,13 +2094,15 @@ def main():
         check("INFO stats tracking totals field order",
               [line.split(":")[0]
                for line in trstats_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-7:],
+               if ":" in line and not line.startswith("#")][-9:],
               ["tracking_total_keys", "tracking_total_items",
                "tracking_total_prefixes",
                "unexpected_error_replies",
                "dump_payload_sanitizations",
                "total_net_repl_input_bytes",
-               "total_net_repl_output_bytes"])
+               "total_net_repl_output_bytes",
+               "instantaneous_input_repl_kbps",
+               "instantaneous_output_repl_kbps"])
         check("INFO stats tracking totals start at zero",
               tracking_counts(), ("0", "0"))
         check("SET trstats keys",
@@ -2269,11 +2299,13 @@ def main():
         check("INFO stats dump sanitizations field order",
               [line.split(":")[0]
                for line in dps_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-4:],
+               if ":" in line and not line.startswith("#")][-6:],
               ["unexpected_error_replies",
                "dump_payload_sanitizations",
                "total_net_repl_input_bytes",
-               "total_net_repl_output_bytes"])
+               "total_net_repl_output_bytes",
+               "instantaneous_input_repl_kbps",
+               "instantaneous_output_repl_kbps"])
         check("INFO stats dump sanitizations start at zero",
               sanitizations(), "0")
         check("SET dps source", c.cmd("SET", "dps:src", "hello"),
@@ -11581,7 +11613,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.176.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.177.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -11857,6 +11889,113 @@ def main():
               r.cmd("CONFIG", "RESETSTAT"), "OK")
         check("repl net replica re-zeroed",
               repl_net_counts(r), ("0", "0"))
+        # instantaneous_input_repl_kbps /
+        # instantaneous_output_repl_kbps: the repl byte
+        # counters' rates, sampled on the same ring as the
+        # total kbps pair and reported in the same
+        # two-decimal kbps form, last in the field order.
+        # They read 0.00 right after RESETSTAT (the window
+        # is cleared with the counters), normal client
+        # traffic alone leaves both at 0.00 while it moves
+        # the totals, a burst of streamed writes is the
+        # primary's output rate and the replica's input
+        # rate (nothing comes back, so the other side of
+        # each pair stays 0.00), RESETSTAT clears them, and
+        # they decay to 0.00 once the samples age out of
+        # the 1.6 s window on an idle pair.
+        def repl_kbps(client):
+            f = stats_fields(client.cmd("INFO", "stats"))
+            return (float(f["instantaneous_input_repl_kbps"]),
+                    float(f["instantaneous_output_repl_kbps"]))
+
+        check("CONFIG RESETSTAT repl kbps primary",
+              p.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("CONFIG RESETSTAT repl kbps replica",
+              r.cmd("CONFIG", "RESETSTAT"), "OK")
+        repl_kbps_raw = p.cmd("INFO", "stats")
+        check("INFO stats repl kbps field order",
+              [line.split(":")[0]
+               for line in repl_kbps_raw.split("\r\n")
+               if ":" in line and not line.startswith("#")][-2:],
+              ["instantaneous_input_repl_kbps",
+               "instantaneous_output_repl_kbps"])
+        check("repl kbps zeroed primary",
+              repl_kbps(p), (0.0, 0.0))
+        check("repl kbps zeroed replica",
+              repl_kbps(r), (0.0, 0.0))
+        time.sleep(0.2)
+        p.s.sendall(b"*1\r\n$4\r\nPING\r\n" * 100)
+        check("repl kbps normal PING burst primary",
+              [p._read_reply() for _ in range(100)],
+              ["PONG"] * 100)
+        r.s.sendall(b"*1\r\n$4\r\nPING\r\n" * 100)
+        check("repl kbps normal PING burst replica",
+              [r._read_reply() for _ in range(100)],
+              ["PONG"] * 100)
+        check("repl kbps normal traffic primary",
+              repl_kbps(p), (0.0, 0.0))
+        check("repl kbps normal traffic replica",
+              repl_kbps(r), (0.0, 0.0))
+        repl_kbps_value = "x" * 4096
+        repl_kbps_streamed = (
+            b"*3\r\n$3\r\nSET\r\n$10\r\nreplkbps:k\r\n"
+            b"$4096\r\n" + repl_kbps_value.encode() + b"\r\n")
+        for _ in range(20):
+            p.cmd("SET", "replkbps:k", repl_kbps_value)
+        repl_kbps_arrived = None
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            repl_kbps_arrived = repl_net_counts(r)[0]
+            if repl_kbps_arrived == str(
+                    20 * len(repl_kbps_streamed)):
+                break
+            time.sleep(0.05)
+        check("repl kbps streamed burst arrived",
+              repl_kbps_arrived,
+              str(20 * len(repl_kbps_streamed)))
+        repl_kbps_p = repl_kbps(p)
+        check("repl kbps primary under streamed burst",
+              (repl_kbps_p[0], repl_kbps_p[1] > 10.0),
+              (0.0, True))
+        repl_kbps_r = repl_kbps(r)
+        check("repl kbps replica under streamed burst",
+              (repl_kbps_r[0] > 10.0, repl_kbps_r[1]),
+              (True, 0.0))
+        check("CONFIG RESETSTAT clears repl kbps primary",
+              p.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("CONFIG RESETSTAT clears repl kbps replica",
+              r.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("repl kbps cleared primary",
+              repl_kbps(p), (0.0, 0.0))
+        check("repl kbps cleared replica",
+              repl_kbps(r), (0.0, 0.0))
+        time.sleep(0.2)
+        for _ in range(10):
+            p.cmd("SET", "replkbps:k", repl_kbps_value)
+        repl_kbps_arrived = None
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            repl_kbps_arrived = repl_net_counts(r)[0]
+            if repl_kbps_arrived == str(
+                    10 * len(repl_kbps_streamed)):
+                break
+            time.sleep(0.05)
+        check("repl kbps second burst arrived",
+              repl_kbps_arrived,
+              str(10 * len(repl_kbps_streamed)))
+        check("repl kbps rises again primary",
+              repl_kbps(p)[1] > 10.0, True)
+        check("repl kbps rises again replica",
+              repl_kbps(r)[0] > 10.0, True)
+        time.sleep(1.75)
+        check("repl kbps decays idle primary",
+              repl_kbps(p), (0.0, 0.0))
+        check("repl kbps decays idle replica",
+              repl_kbps(r), (0.0, 0.0))
+        check("CONFIG RESETSTAT after repl kbps primary",
+              p.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("CONFIG RESETSTAT after repl kbps replica",
+              r.cmd("CONFIG", "RESETSTAT"), "OK")
         # Replication offsets: the primary counts forwarded stream bytes,
         # the replica tracks the same position, and PSYNC answers
         # FULLRESYNC (no backlog yet) then a full sync.
