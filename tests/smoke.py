@@ -1245,20 +1245,25 @@ def main():
             # timeout too, so its exact value depends on
             # timing even right after a RESETSTAT (the asking
             # INFO's own cycle, plus any idle turns since),
-            # and eventloop_duration_sum /
-            # eventloop_duration_cmd_sum are measured time;
-            # pin cycles as an integer of at least 1 and the
-            # durations as non-negative integers, and compare
-            # every other field exactly.
+            # eventloop_duration_sum /
+            # eventloop_duration_cmd_sum are measured time,
+            # and instantaneous_eventloop_cycles_per_sec is
+            # a sampled rate; pin cycles as an integer of at
+            # least 1 and the durations and the rate as
+            # non-negative integers, and compare every other
+            # field exactly.
             fields = stats_fields(raw)
             cycles = fields.pop("eventloop_cycles", "")
             duration = fields.pop("eventloop_duration_sum", "")
             cmd_duration = fields.pop(
                 "eventloop_duration_cmd_sum", "")
+            cycles_rate = fields.pop(
+                "instantaneous_eventloop_cycles_per_sec", "")
             return fields, (cycles.isdigit()
                             and int(cycles) >= 1
                             and duration.isdigit()
-                            and cmd_duration.isdigit())
+                            and cmd_duration.isdigit()
+                            and cycles_rate.isdigit())
 
         def stats_without_ops(raw):
             # The instantaneous rates are sampled, so away from
@@ -1467,7 +1472,8 @@ def main():
                "total_error_replies", "total_reads_processed",
                "total_writes_processed", "eventloop_cycles",
                "eventloop_duration_sum",
-               "eventloop_duration_cmd_sum"])
+               "eventloop_duration_cmd_sum",
+               "instantaneous_eventloop_cycles_per_sec"])
         check("INFO stats total_error_replies zeroed",
               stats_without_cycles(ter_raw),
               ({"instantaneous_ops_per_sec": "0",
@@ -1623,11 +1629,11 @@ def main():
               c.cmd("CONFIG", "RESETSTAT"), "OK")
         cycles_raw = c.cmd("INFO", "stats")
         check("INFO stats eventloop_cycles field order",
-              [line.split(":")[0]
-               for line in cycles_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-3:],
+              [line.split(":")[0] for line in cycles_raw.split("\r\n")
+               if ":" in line and not line.startswith("#")][-4:],
               ["eventloop_cycles", "eventloop_duration_sum",
-               "eventloop_duration_cmd_sum"])
+               "eventloop_duration_cmd_sum",
+               "instantaneous_eventloop_cycles_per_sec"])
         cycles_first = int(
             stats_fields(cycles_raw)["eventloop_cycles"])
         check("INFO stats eventloop_cycles after RESETSTAT",
@@ -1685,9 +1691,10 @@ def main():
         check("INFO stats eventloop_duration_sum field order",
               [line.split(":")[0]
                for line in dur_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-2:],
+               if ":" in line and not line.startswith("#")][-3:],
               ["eventloop_duration_sum",
-               "eventloop_duration_cmd_sum"])
+               "eventloop_duration_cmd_sum",
+               "instantaneous_eventloop_cycles_per_sec"])
         dur_first = int(stats_fields(dur_raw)
                         ["eventloop_duration_sum"])
         check("INFO stats eventloop_duration_sum after RESETSTAT",
@@ -1755,8 +1762,9 @@ def main():
         check("INFO stats eventloop_duration_cmd_sum field order",
               [line.split(":")[0]
                for line in cmd_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-1],
-              "eventloop_duration_cmd_sum")
+               if ":" in line and not line.startswith("#")][-2:],
+              ["eventloop_duration_cmd_sum",
+               "instantaneous_eventloop_cycles_per_sec"])
         cmd_first = int(stats_fields(cmd_raw)
                         ["eventloop_duration_cmd_sum"])
         check("INFO stats eventloop_duration_cmd_sum after RESETSTAT",
@@ -1801,6 +1809,63 @@ def main():
         cmd_after_reset = eventloop_cmd_stats()[1]
         check("INFO stats eventloop_duration_cmd_sum zeroed by RESETSTAT",
               0 <= cmd_after_reset < cmd_built, True)
+        # INFO stats instantaneous_eventloop_cycles_per_sec:
+        # the recent cycle rate, in Redis's place after
+        # eventloop_duration_cmd_sum, sampled from
+        # eventloop_cycles into its own ring fed on loop
+        # turns (idle timeout turns included), so unlike
+        # the command-sampled rates an idle server reads
+        # its timeout cadence (about ten a second), not 0,
+        # and a burst of sequential commands -- a cycle
+        # each -- drives it well above that. CONFIG
+        # RESETSTAT clears the ring with the counter, so
+        # the rate drops back under the burst rate (to 0
+        # unless idle turns since the reset already span
+        # the 100 ms minimum window).
+        def cycles_per_sec():
+            return int(stats_fields(c.cmd("INFO", "stats"))[
+                "instantaneous_eventloop_cycles_per_sec"])
+
+        check("CONFIG RESETSTAT for cycles_per_sec",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        rate_raw = c.cmd("INFO", "stats")
+        check("INFO stats cycles_per_sec field order",
+              [line.split(":")[0]
+               for line in rate_raw.split("\r\n")
+               if ":" in line and not line.startswith("#")][-1],
+              "instantaneous_eventloop_cycles_per_sec")
+        rate_first = int(stats_fields(rate_raw)[
+            "instantaneous_eventloop_cycles_per_sec"])
+        check("INFO stats cycles_per_sec after RESETSTAT",
+              0 <= rate_first < 100, True)
+        # Idle: timeout turns feed the sampler, so after a
+        # sleep the rate is the timeout cadence, not 0.
+        # Retry a few sleeps so a starved server under
+        # parallel load does not flake the check.
+        idle_rate = 0
+        idle_rate_ok = False
+        for _ in range(5):
+            time.sleep(0.35)
+            idle_rate = cycles_per_sec()
+            if 1 <= idle_rate < 100:
+                idle_rate_ok = True
+                break
+        check("INFO stats cycles_per_sec idle cadence",
+              idle_rate_ok, True)
+        # Sequential PINGs are a cycle each, far faster
+        # than the timeout cadence.
+        check("sequential PINGs for cycles_per_sec",
+              [c.cmd("PING") for _ in range(100)],
+              ["PONG"] * 100)
+        burst_rate = cycles_per_sec()
+        check("INFO stats cycles_per_sec rises under burst",
+              burst_rate > idle_rate and burst_rate > 25,
+              True)
+        check("CONFIG RESETSTAT clears cycles_per_sec",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        rate_after_reset = cycles_per_sec()
+        check("INFO stats cycles_per_sec cleared by RESETSTAT",
+              rate_after_reset < burst_rate, True)
         # INFO clients: connected_clients /
         # client_recent_max_input_buffer /
         # client_recent_max_output_buffer / blocked_clients /
@@ -11032,7 +11097,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.169.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.170.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)

@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.169.0"
+#define CINDER_VERSION "0.170.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -281,6 +281,71 @@ static void ops_samples_reset(void)
 {
     g_ops_sample_next = 0;
     g_ops_sample_len = 0;
+}
+/* INFO stats' instantaneous_eventloop_cycles_per_sec, as in
+   Redis: the recent turn rate of the epoll loop, sampled from
+   eventloop_cycles the same way the rates above are sampled
+   from their counters -- a 16-entry ring, at most one sample
+   every 100 ms, the rate the counter's growth since the
+   oldest sample still inside the last 1.6 s divided by that
+   sample's age, with the current counter as the endpoint, so
+   the asking INFO's own cycle is in it. Its ring is its own
+   and it is fed where the loop turns, not where commands are
+   counted: cycles advance on idle timeout turns with no
+   command to sample at, and an idle server's rate is the
+   timeout cadence (about ten a second), not 0 -- Redis
+   samples this counter from its cron for the same reason.
+   The rate reads 0 until the window spans 100 ms (at
+   startup, or right after a reset); CONFIG RESETSTAT clears
+   the ring with the counter it samples, as in Redis, so the
+   next INFO reads 0 unless idle turns since the reset have
+   already spanned the minimum window. */
+static struct {
+    long long ms;
+    long long cycles;
+} g_cycles_samples[OPS_SAMPLE_COUNT];
+static int g_cycles_sample_next; /* ring write position */
+static int g_cycles_sample_len;  /* entries in use */
+
+static void cycles_sample(long long now)
+{
+    if (g_cycles_sample_len > 0) {
+        int last = (g_cycles_sample_next + OPS_SAMPLE_COUNT - 1) %
+                   OPS_SAMPLE_COUNT;
+        if (now - g_cycles_samples[last].ms <
+            OPS_SAMPLE_INTERVAL_MS)
+            return;
+    }
+    g_cycles_samples[g_cycles_sample_next].ms = now;
+    g_cycles_samples[g_cycles_sample_next].cycles =
+        g_eventloop_cycles;
+    g_cycles_sample_next =
+        (g_cycles_sample_next + 1) % OPS_SAMPLE_COUNT;
+    if (g_cycles_sample_len < OPS_SAMPLE_COUNT)
+        g_cycles_sample_len++;
+}
+
+static long long instantaneous_eventloop_cycles_per_sec(
+    long long now)
+{
+    for (int i = 0; i < g_cycles_sample_len; i++) {
+        int idx = (g_cycles_sample_next - g_cycles_sample_len +
+                   i + OPS_SAMPLE_COUNT) % OPS_SAMPLE_COUNT;
+        long long age = now - g_cycles_samples[idx].ms;
+        if (age > OPS_SAMPLE_WINDOW_MS) continue;
+        if (age < OPS_SAMPLE_INTERVAL_MS) return 0;
+        long long delta =
+            g_eventloop_cycles - g_cycles_samples[idx].cycles;
+        if (delta <= 0) return 0;
+        return delta * 1000 / age;
+    }
+    return 0;
+}
+
+static void cycles_samples_reset(void)
+{
+    g_cycles_sample_next = 0;
+    g_cycles_sample_len = 0;
 }
 static size_t g_max_entries; /* 0 = unlimited */
 static int g_replaying;
@@ -4078,6 +4143,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             g_sync_partial_err = 0;
             g_error_replies = 0;
             ops_samples_reset();
+            cycles_samples_reset();
             memset(g_latency_histograms, 0,
                    sizeof(g_latency_histograms));
             errorstats_reset();
@@ -10085,9 +10151,13 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            `eventloop_duration_cmd_sum`, the command-execution
            share of that processing time, summed where
            dispatch times each command, so this INFO lands
-           from the next one on (same counter comment).
+           from the next one on (same counter comment), then
+           `instantaneous_eventloop_cycles_per_sec`, the
+           recent cycle rate sampled from eventloop_cycles
+           on loop turns, so an idle server reads its timeout
+           cadence rather than 0 (same sampler comment).
            CONFIG RESETSTAT zeroes all nine counters and
-           clears the instantaneous-rate sample window.
+           clears the instantaneous-rate sample windows.
            Commandstats is one
            `cmdstat_<command>` line per command with recorded
            calls, in COMMAND-table order,
@@ -10236,6 +10306,11 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             dbuf_putf(&info,
                           "eventloop_duration_cmd_sum:%lld\r\n",
                           g_eventloop_duration_cmd_sum);
+            dbuf_putf(&info,
+                          "instantaneous_eventloop_cycles_per_sec"
+                          ":%lld\r\n",
+                          instantaneous_eventloop_cycles_per_sec(
+                              now_ms()));
         }
         if (want_keyspace) {
             dbuf_putf(&info, "# Keyspace\r\n");
@@ -14037,6 +14112,12 @@ int main(int argc, char **argv) {
            here and closes just before the next wait. */
         g_eventloop_cycles++;
         g_eventloop_cycle_start_us = monotonic_us();
+        /* Feed instantaneous_eventloop_cycles_per_sec's ring
+           where the loop turns, idle timeout turns included
+           (see the sampler at the top of the file); the
+           sampler throttles itself to one sample per
+           100 ms, so a busy loop pays a comparison a turn. */
+        cycles_sample(now_ms());
         if (g_pause_resume_pending && !client_pause_active()) {
             /* Held commands already sit in their clients' input
                buffers, so no socket readiness will ever fire for
