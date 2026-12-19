@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.163.0"
+#define CINDER_VERSION "0.164.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -105,6 +105,22 @@ static long long g_writes_processed;
 static long long g_sync_full;
 static long long g_sync_partial_ok;
 static long long g_sync_partial_err;
+/* INFO stats' total_error_replies, as in Redis: dispatched
+   commands whose reply was a top-level error, counted in
+   dispatch() at the same point errorstats records the reply's
+   wire code (see the LATENCY section above dispatch_inner), so
+   the two agree -- a queued command counts at EXEC, a
+   replicated command counts on the replica, an unknown name
+   counts under its ERR, and AOF replay never counts. Errors
+   answered outside dispatch (the NOAUTH gate, AUTH's
+   WRONGPASS, HELLO's NOPROTO, a blocking client's UNBLOCKED)
+   count nothing, the same boundary errorstats and
+   commandstats draw; successes and array replies holding
+   error elements a handler built itself count nothing either.
+   It is a plain counter, not a sum over the errorstats table,
+   so an error whose code found that table full still counts
+   here. Cumulative statistic: CONFIG RESETSTAT zeroes it. */
+static long long g_error_replies;
 static size_t g_max_entries; /* 0 = unlimited */
 static int g_replaying;
 static int g_applying_replication; /* dispatching a streamed command */
@@ -2024,7 +2040,11 @@ static const char *const g_command_names[] = {"PING", "ECHO", "QUIT", "SHUTDOWN"
  * commandstats draws. Lines answer in code order (alphabetical),
  * so the section is deterministic whatever order errors arrived
  * in; a code with no errors since the last CONFIG RESETSTAT
- * (which zeroes the section, as in Redis) has no line.
+ * (which zeroes the section, as in Redis) has no line. The
+ * same dispatch point bumps INFO stats' total_error_replies
+ * (see the counter at the top of the file), so the total is
+ * the sum of this section's counts, save an error whose code
+ * found the table below full.
  *
  * INFO latencystats is the third companion, as in Redis: one
  * latency_percentiles_usec_<command>:p50=<usec>,p99=<usec>,
@@ -3783,7 +3803,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            thread-pool jobs, completed AOF syncs, INFO's
            keyspace hits/misses and expired/evicted keys, and
            the connection/network and read/write-event counters,
-           and the replication-sync counters
+           the replication-sync counters, and
+           total_error_replies
            -- and nothing
            else: the slow log and the latency monitor have their
            own RESETs, and uptime, key count, replication offsets
@@ -3816,7 +3837,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    INFO's keyspace hits/misses and",
                 "    expired/evicted keys, and the",
                 "    connection/network and read/write-event",
-                "    counters, and the replication-sync counters.",
+                "    counters, the replication-sync counters, and",
+                "    total_error_replies.",
                 "    The slow log and latency monitor keep their",
                 "    own RESETs and are not cleared.",
                 "REWRITE",
@@ -3886,6 +3908,7 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
             g_sync_full = 0;
             g_sync_partial_ok = 0;
             g_sync_partial_err = 0;
+            g_error_replies = 0;
             memset(g_latency_histograms, 0,
                    sizeof(g_latency_histograms));
             errorstats_reset();
@@ -9859,15 +9882,18 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            `sync_partial_err` (full syncs served, partial
            resyncs answered +CONTINUE, and partial resyncs
            refused and fallen back to a full sync -- see the
-           counters at the top of the file) ahead of
-           `total_reads_processed` /
+           counters at the top of the file), then
+           `total_error_replies` (dispatched commands whose
+           reply was a top-level error, counted where
+           errorstats sees it -- same counter comment), ahead
+           of `total_reads_processed` /
            `total_writes_processed`, Redis's relative order:
            read and write events on
            client sockets, as in Redis, not read/write commands
            (see the counters at the top of the file) -- one per
            read()/write() that transferred bytes, so this INFO's
            own request read is already counted and its reply
-           write is not, and CONFIG RESETSTAT zeroes all five.
+           write is not, and CONFIG RESETSTAT zeroes all six.
            Commandstats is one
            `cmdstat_<command>` line per command with recorded
            calls, in COMMAND-table order,
@@ -9991,6 +10017,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                           g_sync_partial_ok);
             dbuf_putf(&info, "sync_partial_err:%lld\r\n",
                           g_sync_partial_err);
+            dbuf_putf(&info, "total_error_replies:%lld\r\n",
+                          g_error_replies);
             dbuf_putf(&info, "total_reads_processed:%lld\r\n",
                           g_reads_processed);
             dbuf_putf(&info, "total_writes_processed:%lld\r\n",
@@ -10214,7 +10242,8 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
    histogram, whichever are on, always in its commandstats
    line (as a failed call when the reply is a top-level error),
    and -- when the reply is an error -- in INFO
-   errorstats under the reply's wire code (see the SLOWLOG and
+   errorstats under the reply's wire code and in INFO stats'
+   total_error_replies (see the SLOWLOG and
    LATENCY sections above
    dispatch_inner). SLOWLOG itself is never slow-logged and
    LATENCY itself is never sampled, but both are histogrammed
@@ -10237,6 +10266,7 @@ static int dispatch(char **argv, int argc, Dbuf *reply) {
     if (want_slowlog) slowlog_record(argv, argc, us);
     if (want_latency) latency_record_command(us);
     int failed = errorstats_record(reply);
+    if (failed) g_error_replies++;
     latency_histogram_record(argv[0], us, failed);
     return rc;
 }

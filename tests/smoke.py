@@ -1253,6 +1253,7 @@ def main():
               {"sync_full": "0",
                "sync_partial_ok": "0",
                "sync_partial_err": "0",
+               "total_error_replies": "0",
                "total_reads_processed": "1",
                "total_writes_processed": "1"})
         check("SET for INFO stats", c.cmd("SET", "stats:k", "v"),
@@ -1263,6 +1264,7 @@ def main():
               {"sync_full": "0",
                "sync_partial_ok": "0",
                "sync_partial_err": "0",
+               "total_error_replies": "0",
                "total_reads_processed": "4",
                "total_writes_processed": "4"})
         c.s.sendall(b"*1\r\n$4\r\nPING\r\n" * 2)
@@ -1274,6 +1276,7 @@ def main():
               {"sync_full": "0",
                "sync_partial_ok": "0",
                "sync_partial_err": "0",
+               "total_error_replies": "0",
                "total_reads_processed": "6",
                "total_writes_processed": "6"})
         # A partial command is a read event of its own: poll INFO
@@ -1301,6 +1304,7 @@ def main():
               {"sync_full": "0",
                "sync_partial_ok": "0",
                "sync_partial_err": "0",
+               "total_error_replies": "0",
                "total_reads_processed": str(9 + polls),
                "total_writes_processed": str(8 + polls)})
         partial_stats.close()
@@ -1311,6 +1315,7 @@ def main():
               {"sync_full": "0",
                "sync_partial_ok": "0",
                "sync_partial_err": "0",
+               "total_error_replies": "0",
                "total_reads_processed": "1",
                "total_writes_processed": "1"})
         check("DEL INFO stats key cleanup",
@@ -1391,6 +1396,65 @@ def main():
               {"sync_full": "0",
                "sync_partial_ok": "0",
                "sync_partial_err": "0",
+               "total_error_replies": "0",
+               "total_reads_processed": "1",
+               "total_writes_processed": "1"})
+        # INFO stats total_error_replies: dispatched commands
+        # whose reply was a top-level error, counted where
+        # errorstats sees it -- a queued error at EXEC, an
+        # unknown command under its ERR, successes never -- in
+        # Redis's place after sync_partial_err, zeroed by
+        # CONFIG RESETSTAT. (Errors answered outside dispatch
+        # are pinned at 0 on the protected server below.)
+        check("CONFIG RESETSTAT for total_error_replies",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        ter_raw = c.cmd("INFO", "stats")
+        check("INFO stats total_error_replies field order",
+              [line.split(":")[0] for line in ter_raw.split("\r\n")
+               if ":" in line and not line.startswith("#")],
+              ["sync_full", "sync_partial_ok", "sync_partial_err",
+               "total_error_replies", "total_reads_processed",
+               "total_writes_processed"])
+        check("INFO stats total_error_replies zeroed",
+              stats_fields(ter_raw),
+              {"sync_full": "0",
+               "sync_partial_ok": "0",
+               "sync_partial_err": "0",
+               "total_error_replies": "0",
+               "total_reads_processed": "1",
+               "total_writes_processed": "1"})
+        check("SET for total_error_replies",
+              c.cmd("SET", "ter:k", "v"), "OK")
+        check("INCR error for total_error_replies",
+              c.cmd("INCR", "ter:k"),
+              ("error", "ERR value is not an integer or out of range"))
+        check("unknown command for total_error_replies",
+              c.cmd("NOSUCHCMD"), ("error", "ERR unknown command"))
+        check("MULTI for total_error_replies", c.cmd("MULTI"), "OK")
+        check("queue INCR for total_error_replies",
+              c.cmd("INCR", "ter:k"), "QUEUED")
+        check("EXEC error element for total_error_replies",
+              c.cmd("EXEC"),
+              [("error",
+                "ERR value is not an integer or out of range")])
+        check("PING success for total_error_replies",
+              c.cmd("PING"), "PONG")
+        check("INFO stats total_error_replies counts dispatched",
+              stats_fields(c.cmd("INFO", "stats")).get(
+                  "total_error_replies"), "3")
+        check("INFO errorstats ERR matches total_error_replies",
+              "errorstat_ERR:count=3" in c.cmd("INFO", "errorstats"),
+              True)
+        check("DEL total_error_replies key cleanup",
+              c.cmd("DEL", "ter:k"), 1)
+        check("CONFIG RESETSTAT zeroes total_error_replies",
+              c.cmd("CONFIG", "RESETSTAT"), "OK")
+        check("INFO stats total_error_replies zeroed again",
+              stats_fields(c.cmd("INFO", "stats")),
+              {"sync_full": "0",
+               "sync_partial_ok": "0",
+               "sync_partial_err": "0",
+               "total_error_replies": "0",
                "total_reads_processed": "1",
                "total_writes_processed": "1"})
         # INFO clients: connected_clients /
@@ -10624,7 +10688,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.163.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.164.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -11241,6 +11305,13 @@ def main():
                "command": ("0", "1", "0"), "info": ("0", "1", "0"),
                "client": ("0", "4", "0"), "psync": ("0", "1", "0"),
                "hello": ("0", "1", "0")})
+        # total_error_replies keeps the dispatch boundary: the
+        # NOAUTH / WRONGPASS / NOPROTO answers above are all
+        # outside dispatch, and no dispatched command has
+        # errored yet, so the total still reads 0.
+        check("INFO stats total_error_replies outside dispatch",
+              stats_fields(a.cmd("INFO", "stats")).get(
+                  "total_error_replies"), "0")
         check("INFO commandstats rejected-only usec_per_call",
               rc["multi"]["usec_per_call"], "0.00")
         # RESETSTAT zeroes rejected_calls with the rest; a fresh
