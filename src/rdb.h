@@ -74,9 +74,18 @@ int rdb_write_snapshot(const char *path, const char *tmp_suffix,
    expiries had all passed -- INFO stats' rdb_last_load_keys_expired.
    It is 0 when no snapshot was there to load, and on a malformed
    snapshot it counts the expired keys parsed before the bad
-   record, the same partial load the return value describes. */
+   record, the same partial load the return value describes. When
+   keys_loaded is non-NULL it receives how many keys the load
+   actually restored -- the same count the return value carries on
+   success -- INFO stats' rdb_last_load_keys_loaded. It is 0 when
+   no snapshot was there to load (or a version 7 checksum refused
+   it before any record was parsed), and on a malformed snapshot
+   it counts the keys restored before the bad record, the same
+   partial load keys_expired describes. A key dropped as already
+   expired counts in keys_expired, never in keys_loaded. */
 long long rdb_load(Store *s, const char *path,
-                   long long *keys_expired);
+                   long long *keys_expired,
+                   long long *keys_loaded);
 
 /* DUMP / RESTORE payloads (format version 1). The payload is the
  * value encoding of one snapshot record — the type byte and the

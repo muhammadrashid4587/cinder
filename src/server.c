@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.184.0"
+#define CINDER_VERSION "0.185.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -645,6 +645,21 @@ static long long g_rdb_last_load_keys_expired; /* INFO stats'
     state, not a statistic: CONFIG RESETSTAT leaves it
     standing. Written before the loop starts and only read
     after, so it needs no mutex. */
+static long long g_rdb_last_load_keys_loaded; /* INFO stats'
+    rdb_last_load_keys_loaded, as in Redis: how many keys the
+    snapshot load at startup actually restored (the loader's
+    loaded count; a key dropped as already expired counts in
+    rdb_last_load_keys_expired, never here, and on a malformed
+    snapshot it is the keys restored before the bad record).
+    Set once, by that load, before the event loop starts, and
+    never moved again in this process: a SAVE or BGSAVE is not
+    a load, the AOF replay that follows the load is not one
+    either -- keys it restores or overwrites do not move this
+    -- and neither is the command stream a replica receives
+    over the replication link. 0 when there was no snapshot to
+    load. Persistence state, not a statistic: CONFIG RESETSTAT
+    leaves it standing. Written before the loop starts and
+    only read after, so it needs no mutex. */
 static long long g_rdb_dirty_at_last_save; /* g_rdb_dirty as of
     the last snapshot that actually landed: a SAVE captures the
     current value (it serializes on the loop, so the snapshot
@@ -4339,8 +4354,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            last-save state, rdb_changes_since_last_save,
            rdb_last_bgsave_time_sec,
            rdb_current_bgsave_time_sec,
-           rdb_last_cow_size and
-           rdb_last_load_keys_expired are state, not
+           rdb_last_cow_size,
+           rdb_last_load_keys_expired and
+           rdb_last_load_keys_loaded are state, not
            statistics. REWRITE
            stays an honest error: there is no config file to
            rewrite (settings come from the command line and do not
@@ -4385,8 +4401,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    rdb_changes_since_last_save,",
                 "    rdb_last_bgsave_time_sec,",
                 "    rdb_current_bgsave_time_sec,",
-                "    rdb_last_cow_size and",
-                "    rdb_last_load_keys_expired stand: they are",
+                "    rdb_last_cow_size,",
+                "    rdb_last_load_keys_expired and",
+                "    rdb_last_load_keys_loaded stand: they are",
                 "    persistence state, not statistics.",
                 "REWRITE",
                 "    Not supported: cinder has no config file to rewrite.",
@@ -10557,7 +10574,11 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            the snapshot load at startup dropped as
            already expired, 0 when there was no snapshot
            to load, a SAVE or BGSAVE not moving it (same
-           block).
+           block), then
+           `rdb_last_load_keys_loaded`, how many keys
+           that same load actually restored, 0 when
+           there was no snapshot to load, a SAVE or
+           BGSAVE not moving it (same block).
            CONFIG RESETSTAT zeroes all fourteen counters,
            clears the instantaneous-rate sample windows,
            resets the peak to the current connected-client
@@ -10565,9 +10586,10 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            rdb_changes_since_last_save,
            rdb_last_bgsave_time_sec,
            rdb_current_bgsave_time_sec,
-           rdb_last_cow_size and
-           rdb_last_load_keys_expired alone -- the latter
-           five are persistence state, not statistics, as
+           rdb_last_cow_size,
+           rdb_last_load_keys_expired and
+           rdb_last_load_keys_loaded alone -- the latter
+           six are persistence state, not statistics, as
            in Redis.
            Commandstats is one
            `cmdstat_<command>` line per command with recorded
@@ -10806,6 +10828,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 dbuf_putf(&info,
                           "rdb_last_load_keys_expired:%lld\r\n",
                           g_rdb_last_load_keys_expired);
+                dbuf_putf(&info,
+                          "rdb_last_load_keys_loaded:%lld\r\n",
+                          g_rdb_last_load_keys_loaded);
             }
         }
         if (want_keyspace) {
@@ -14669,7 +14694,8 @@ int main(int argc, char **argv) {
        (nothing saved yet), a corrupt one is only a warning. */
     errno = 0;
     long long rdb_keys = rdb_load(g_store, g_rdb_path,
-                                  &g_rdb_last_load_keys_expired);
+                                  &g_rdb_last_load_keys_expired,
+                                  &g_rdb_last_load_keys_loaded);
     if (rdb_keys >= 0)
         printf("cinder: loaded %lld keys from snapshot %s\n", rdb_keys, g_rdb_path);
     else if (errno != ENOENT)
