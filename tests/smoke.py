@@ -1271,9 +1271,11 @@ def main():
             # expired and rdb_last_load_keys_loaded the
             # keys it actually restored (both 0 when there
             # was no snapshot; RESETSTAT zeroes none of
-            # them: persistence state, not statistics), so
-            # on this
-            # long-lived server their exact values are
+            # them: persistence state, not statistics),
+            # while aof_enabled, always 1 (the AOF is
+            # always on in cinder), stays in the exact
+            # dicts below; on this long-lived server
+            # their exact values are
             # history, not the window; pin cycles and the
             # peak as integers of at least 1 (the asking
             # client itself), the durations, the rate, the
@@ -1378,7 +1380,8 @@ def main():
                "total_net_repl_output_bytes": "0",
                "instantaneous_input_repl_kbps": "0.00",
                "instantaneous_output_repl_kbps": "0.00",
-               "rdb_saves": "0"}, True))
+               "rdb_saves": "0",
+               "aof_enabled": "1"}, True))
         check("SET for INFO stats", c.cmd("SET", "stats:k", "v"),
               "OK")
         check("GET for INFO stats", c.cmd("GET", "stats:k"), "v")
@@ -1397,7 +1400,8 @@ def main():
                "dump_payload_sanitizations": "0",
                "total_net_repl_input_bytes": "0",
                "total_net_repl_output_bytes": "0",
-               "rdb_saves": "0"}, True))
+               "rdb_saves": "0",
+               "aof_enabled": "1"}, True))
         c.s.sendall(b"*1\r\n$4\r\nPING\r\n" * 2)
         check("pipelined PINGs for INFO stats",
               [c._read_reply(), c._read_reply()],
@@ -1417,7 +1421,8 @@ def main():
                "dump_payload_sanitizations": "0",
                "total_net_repl_input_bytes": "0",
                "total_net_repl_output_bytes": "0",
-               "rdb_saves": "0"}, True))
+               "rdb_saves": "0",
+               "aof_enabled": "1"}, True))
         # A partial command is a read event of its own: poll INFO
         # clients until the partial sits in the input buffer (each
         # poll is itself one read and one write, counted here),
@@ -1453,7 +1458,8 @@ def main():
                "dump_payload_sanitizations": "0",
                "total_net_repl_input_bytes": "0",
                "total_net_repl_output_bytes": "0",
-               "rdb_saves": "0"}, True))
+               "rdb_saves": "0",
+               "aof_enabled": "1"}, True))
         partial_stats.close()
         check("CONFIG RESETSTAT zeroes INFO stats",
               c.cmd("CONFIG", "RESETSTAT"), "OK")
@@ -1477,7 +1483,8 @@ def main():
                "total_net_repl_output_bytes": "0",
                "instantaneous_input_repl_kbps": "0.00",
                "instantaneous_output_repl_kbps": "0.00",
-               "rdb_saves": "0"}, True))
+               "rdb_saves": "0",
+               "aof_enabled": "1"}, True))
         check("DEL INFO stats key cleanup",
               c.cmd("DEL", "stats:k"), 1)
         # INFO stats concurrent_connections_peak: the
@@ -1635,7 +1642,8 @@ def main():
                "total_net_repl_output_bytes": "0",
                "instantaneous_input_repl_kbps": "0.00",
                "instantaneous_output_repl_kbps": "0.00",
-               "rdb_saves": "0"}, True))
+               "rdb_saves": "0",
+               "aof_enabled": "1"}, True))
         # INFO stats total_error_replies: dispatched commands
         # whose reply was a top-level error, counted where
         # errorstats sees it -- a queued error at EXEC, an
@@ -1674,7 +1682,8 @@ def main():
                "rdb_current_bgsave_time_sec",
                "rdb_last_cow_size",
                "rdb_last_load_keys_expired",
-               "rdb_last_load_keys_loaded"])
+               "rdb_last_load_keys_loaded",
+               "aof_enabled"])
         check("INFO stats total_error_replies zeroed",
               stats_without_cycles(ter_raw),
               ({"instantaneous_ops_per_sec": "0",
@@ -1695,7 +1704,8 @@ def main():
                "total_net_repl_output_bytes": "0",
                "instantaneous_input_repl_kbps": "0.00",
                "instantaneous_output_repl_kbps": "0.00",
-               "rdb_saves": "0"}, True))
+               "rdb_saves": "0",
+               "aof_enabled": "1"}, True))
         check("SET for total_error_replies",
               c.cmd("SET", "ter:k", "v"), "OK")
         check("INCR error for total_error_replies",
@@ -1748,7 +1758,8 @@ def main():
                "total_net_repl_output_bytes": "0",
                "instantaneous_input_repl_kbps": "0.00",
                "instantaneous_output_repl_kbps": "0.00",
-               "rdb_saves": "0"}, True))
+               "rdb_saves": "0",
+               "aof_enabled": "1"}, True))
         # INFO stats instantaneous_ops_per_sec: a rate sampled
         # from total_commands_processed, in Redis's place ahead
         # of sync_full. It reads 0 right after RESETSTAT (the
@@ -1857,7 +1868,7 @@ def main():
         cycles_raw = c.cmd("INFO", "stats")
         check("INFO stats eventloop_cycles field order",
               [line.split(":")[0] for line in cycles_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-22:],
+               if ":" in line and not line.startswith("#")][-23:],
               ["eventloop_cycles", "eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
@@ -1877,7 +1888,8 @@ def main():
                "rdb_current_bgsave_time_sec",
                "rdb_last_cow_size",
                "rdb_last_load_keys_expired",
-               "rdb_last_load_keys_loaded"])
+               "rdb_last_load_keys_loaded",
+               "aof_enabled"])
         cycles_first = int(
             stats_fields(cycles_raw)["eventloop_cycles"])
         check("INFO stats eventloop_cycles after RESETSTAT",
@@ -1935,7 +1947,7 @@ def main():
         check("INFO stats eventloop_duration_sum field order",
               [line.split(":")[0]
                for line in dur_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-21:],
+               if ":" in line and not line.startswith("#")][-22:],
               ["eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
@@ -1955,7 +1967,8 @@ def main():
                "rdb_current_bgsave_time_sec",
                "rdb_last_cow_size",
                "rdb_last_load_keys_expired",
-               "rdb_last_load_keys_loaded"])
+               "rdb_last_load_keys_loaded",
+               "aof_enabled"])
         dur_first = int(stats_fields(dur_raw)
                         ["eventloop_duration_sum"])
         check("INFO stats eventloop_duration_sum after RESETSTAT",
@@ -2023,7 +2036,7 @@ def main():
         check("INFO stats eventloop_duration_cmd_sum field order",
               [line.split(":")[0]
                for line in cmd_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-20:],
+               if ":" in line and not line.startswith("#")][-21:],
               ["eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
@@ -2042,7 +2055,8 @@ def main():
                "rdb_current_bgsave_time_sec",
                "rdb_last_cow_size",
                "rdb_last_load_keys_expired",
-               "rdb_last_load_keys_loaded"])
+               "rdb_last_load_keys_loaded",
+               "aof_enabled"])
         cmd_first = int(stats_fields(cmd_raw)
                         ["eventloop_duration_cmd_sum"])
         check("INFO stats eventloop_duration_cmd_sum after RESETSTAT",
@@ -2110,7 +2124,7 @@ def main():
         check("INFO stats cycles_per_sec field order",
               [line.split(":")[0]
                for line in rate_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-19:],
+               if ":" in line and not line.startswith("#")][-20:],
               ["instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
@@ -2128,7 +2142,8 @@ def main():
                "rdb_current_bgsave_time_sec",
                "rdb_last_cow_size",
                "rdb_last_load_keys_expired",
-               "rdb_last_load_keys_loaded"])
+               "rdb_last_load_keys_loaded",
+               "aof_enabled"])
         rate_first = int(stats_fields(rate_raw)[
             "instantaneous_eventloop_cycles_per_sec"])
         check("INFO stats cycles_per_sec after RESETSTAT",
@@ -2198,7 +2213,7 @@ def main():
         check("INFO stats duration_usec field order",
               [line.split(":")[0]
                for line in avg_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-18:],
+               if ":" in line and not line.startswith("#")][-19:],
               ["instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
                "tracking_total_prefixes",
@@ -2215,7 +2230,8 @@ def main():
                "rdb_current_bgsave_time_sec",
                "rdb_last_cow_size",
                "rdb_last_load_keys_expired",
-               "rdb_last_load_keys_loaded"])
+               "rdb_last_load_keys_loaded",
+               "aof_enabled"])
         check("INFO stats duration_usec after RESETSTAT",
               avg_first, 0)
         # Idle: timeout turns feed the sampler, so after a
@@ -2269,7 +2285,7 @@ def main():
         check("INFO stats tracking totals field order",
               [line.split(":")[0]
                for line in trstats_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-17:],
+               if ":" in line and not line.startswith("#")][-18:],
               ["tracking_total_keys", "tracking_total_items",
                "tracking_total_prefixes",
                "unexpected_error_replies",
@@ -2285,7 +2301,8 @@ def main():
                "rdb_current_bgsave_time_sec",
                "rdb_last_cow_size",
                "rdb_last_load_keys_expired",
-               "rdb_last_load_keys_loaded"])
+               "rdb_last_load_keys_loaded",
+               "aof_enabled"])
         check("INFO stats tracking totals start at zero",
               tracking_counts(), ("0", "0"))
         check("SET trstats keys",
@@ -2482,7 +2499,7 @@ def main():
         check("INFO stats dump sanitizations field order",
               [line.split(":")[0]
                for line in dps_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-14:],
+               if ":" in line and not line.startswith("#")][-15:],
               ["unexpected_error_replies",
                "dump_payload_sanitizations",
                "total_net_repl_input_bytes",
@@ -2496,7 +2513,8 @@ def main():
                "rdb_current_bgsave_time_sec",
                "rdb_last_cow_size",
                "rdb_last_load_keys_expired",
-               "rdb_last_load_keys_loaded"])
+               "rdb_last_load_keys_loaded",
+               "aof_enabled"])
         check("INFO stats dump sanitizations start at zero",
               sanitizations(), "0")
         check("SET dps source", c.cmd("SET", "dps:src", "hello"),
@@ -11725,6 +11743,12 @@ def main():
                     return int(line.split(":", 1)[1])
             return -1
 
+        def aof_enabled():
+            for line in c.cmd("INFO", "stats").split("\r\n"):
+                if line.startswith("aof_enabled:"):
+                    return int(line.split(":", 1)[1])
+            return -1
+
         def rdb_current_bgsave_sec(info=None):
             if info is None:
                 info = c.cmd("INFO", "stats")
@@ -11771,6 +11795,13 @@ def main():
         # moves it.
         check("bgsave rdb_last_load_keys_loaded 0 fresh",
               rdb_last_load_loaded(), 0)
+        # aof_enabled is whether the append-only file is
+        # on, as in Redis: always 1 in cinder, whose AOF
+        # is opened at startup and cannot be turned off
+        # (CONFIG GET appendonly answers yes, CONFIG SET
+        # appendonly is refused, both pinned above).
+        check("bgsave aof_enabled 1 fresh",
+              aof_enabled(), 1)
         check("bgsave LASTSAVE arity",
               c.cmd("LASTSAVE", "x"),
               ("error", "ERR wrong number of arguments for 'lastsave' command"))
@@ -11879,6 +11910,8 @@ def main():
               rdb_last_load_expired(), 0)
         check("bgsave rdb_last_load_keys_loaded unmoved",
               rdb_last_load_loaded(), 0)
+        check("bgsave aof_enabled unmoved by SAVE",
+              aof_enabled(), 1)
         check("bgsave INFO jobs completed",
               "threadpool_jobs_completed:1" in c.cmd("INFO"), True)
         with open(os.path.join(bg_dir, "dump.rdb"), "rb") as f:
@@ -11939,6 +11972,8 @@ def main():
               rdb_last_load_expired(), 0)
         check("bgsave load loaded survives RESETSTAT",
               rdb_last_load_loaded(), 0)
+        check("bgsave aof_enabled survives RESETSTAT",
+              aof_enabled(), 1)
         check("bgsave LASTSAVE survives RESETSTAT",
               c.cmd("LASTSAVE") > 0, True)
         check("bgsave SAVE after RESETSTAT", c.cmd("SAVE"), "OK")
@@ -11982,6 +12017,8 @@ def main():
         # replay added none of them).
         check("bgsave reload load loaded 5",
               rdb_last_load_loaded(), 5)
+        check("bgsave reload aof_enabled 1",
+              aof_enabled(), 1)
         # Seed two keys that are alive at SAVE time and dead
         # by the next restart, plus one keeper: the load
         # must drop exactly the two and say so.
@@ -12034,12 +12071,16 @@ def main():
               rdb_last_load_expired(), 2)
         check("bgsave load loaded survives RESETSTAT",
               rdb_last_load_loaded(), 6)
+        check("bgsave aof_enabled survives RESETSTAT 2",
+              aof_enabled(), 1)
         check("bgsave SAVE after load expired",
               c.cmd("SAVE"), "OK")
         check("bgsave load expired stands post-SAVE",
               rdb_last_load_expired(), 2)
         check("bgsave load loaded stands post-SAVE",
               rdb_last_load_loaded(), 6)
+        check("bgsave aof_enabled stands post-SAVE",
+              aof_enabled(), 1)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -12067,7 +12108,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.185.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.186.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -12402,7 +12443,7 @@ def main():
         check("INFO stats repl kbps field order",
               [line.split(":")[0]
                for line in repl_kbps_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-10:],
+               if ":" in line and not line.startswith("#")][-11:],
               ["instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
                "concurrent_connections_peak",
@@ -12412,7 +12453,8 @@ def main():
                "rdb_current_bgsave_time_sec",
                "rdb_last_cow_size",
                "rdb_last_load_keys_expired",
-               "rdb_last_load_keys_loaded"])
+               "rdb_last_load_keys_loaded",
+               "aof_enabled"])
         check("repl kbps zeroed primary",
               repl_kbps(p), (0.0, 0.0))
         check("repl kbps zeroed replica",

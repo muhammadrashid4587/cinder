@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.185.0"
+#define CINDER_VERSION "0.186.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -4355,9 +4355,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            rdb_last_bgsave_time_sec,
            rdb_current_bgsave_time_sec,
            rdb_last_cow_size,
-           rdb_last_load_keys_expired and
-           rdb_last_load_keys_loaded are state, not
-           statistics. REWRITE
+           rdb_last_load_keys_expired,
+           rdb_last_load_keys_loaded and aof_enabled
+           are state, not statistics. REWRITE
            stays an honest error: there is no config file to
            rewrite (settings come from the command line and do not
            persist across a restart). */
@@ -4402,8 +4402,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    rdb_last_bgsave_time_sec,",
                 "    rdb_current_bgsave_time_sec,",
                 "    rdb_last_cow_size,",
-                "    rdb_last_load_keys_expired and",
-                "    rdb_last_load_keys_loaded stand: they are",
+                "    rdb_last_load_keys_expired,",
+                "    rdb_last_load_keys_loaded and",
+                "    aof_enabled stand: they are",
                 "    persistence state, not statistics.",
                 "REWRITE",
                 "    Not supported: cinder has no config file to rewrite.",
@@ -10578,7 +10579,15 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            `rdb_last_load_keys_loaded`, how many keys
            that same load actually restored, 0 when
            there was no snapshot to load, a SAVE or
-           BGSAVE not moving it (same block).
+           BGSAVE not moving it (same block), then
+           `aof_enabled`, whether the append-only file
+           is on, as in Redis: always 1 in cinder --
+           the AOF is opened at startup (a server that
+           cannot open it does not start), CONFIG GET
+           appendonly answers yes and CONFIG SET
+           appendonly is refused, so no setting turns
+           it off; appendfsync chooses how it syncs,
+           not whether it exists.
            CONFIG RESETSTAT zeroes all fourteen counters,
            clears the instantaneous-rate sample windows,
            resets the peak to the current connected-client
@@ -10587,10 +10596,10 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            rdb_last_bgsave_time_sec,
            rdb_current_bgsave_time_sec,
            rdb_last_cow_size,
-           rdb_last_load_keys_expired and
-           rdb_last_load_keys_loaded alone -- the latter
-           six are persistence state, not statistics, as
-           in Redis.
+           rdb_last_load_keys_expired,
+           rdb_last_load_keys_loaded and aof_enabled
+           alone -- the latter seven are persistence
+           state, not statistics, as in Redis.
            Commandstats is one
            `cmdstat_<command>` line per command with recorded
            calls, in COMMAND-table order,
@@ -10831,6 +10840,15 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 dbuf_putf(&info,
                           "rdb_last_load_keys_loaded:%lld\r\n",
                           g_rdb_last_load_keys_loaded);
+                /* aof_enabled, as in Redis: always 1 --
+                   the AOF is opened at startup and a
+                   server that cannot open it does not
+                   start, CONFIG GET appendonly answers
+                   yes, and CONFIG SET appendonly is
+                   refused, so nothing turns it off.
+                   Persistence state, not a statistic:
+                   CONFIG RESETSTAT leaves it standing. */
+                dbuf_putf(&info, "aof_enabled:1\r\n");
             }
         }
         if (want_keyspace) {
