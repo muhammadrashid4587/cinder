@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.186.0"
+#define CINDER_VERSION "0.187.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -4356,8 +4356,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            rdb_current_bgsave_time_sec,
            rdb_last_cow_size,
            rdb_last_load_keys_expired,
-           rdb_last_load_keys_loaded and aof_enabled
-           are state, not statistics. REWRITE
+           rdb_last_load_keys_loaded, aof_enabled and
+           aof_rewrite_in_progress are state, not
+           statistics. REWRITE
            stays an honest error: there is no config file to
            rewrite (settings come from the command line and do not
            persist across a restart). */
@@ -4403,8 +4404,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    rdb_current_bgsave_time_sec,",
                 "    rdb_last_cow_size,",
                 "    rdb_last_load_keys_expired,",
-                "    rdb_last_load_keys_loaded and",
-                "    aof_enabled stand: they are",
+                "    rdb_last_load_keys_loaded,",
+                "    aof_enabled and",
+                "    aof_rewrite_in_progress stand: they are",
                 "    persistence state, not statistics.",
                 "REWRITE",
                 "    Not supported: cinder has no config file to rewrite.",
@@ -10587,7 +10589,14 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            appendonly answers yes and CONFIG SET
            appendonly is refused, so no setting turns
            it off; appendfsync chooses how it syncs,
-           not whether it exists.
+           not whether it exists, then
+           `aof_rewrite_in_progress`, whether an AOF
+           rewrite is running, as in Redis: always 0
+           in cinder -- it has no AOF rewrite (no
+           BGREWRITEAOF; the AOF is only appended to
+           and replayed, and compaction is the
+           snapshot's job), so no rewrite is ever in
+           flight, during a SAVE or BGSAVE included.
            CONFIG RESETSTAT zeroes all fourteen counters,
            clears the instantaneous-rate sample windows,
            resets the peak to the current connected-client
@@ -10597,8 +10606,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            rdb_current_bgsave_time_sec,
            rdb_last_cow_size,
            rdb_last_load_keys_expired,
-           rdb_last_load_keys_loaded and aof_enabled
-           alone -- the latter seven are persistence
+           rdb_last_load_keys_loaded, aof_enabled and
+           aof_rewrite_in_progress alone -- the latter
+           eight are persistence
            state, not statistics, as in Redis.
            Commandstats is one
            `cmdstat_<command>` line per command with recorded
@@ -10849,6 +10859,15 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                    Persistence state, not a statistic:
                    CONFIG RESETSTAT leaves it standing. */
                 dbuf_putf(&info, "aof_enabled:1\r\n");
+                /* aof_rewrite_in_progress, as in Redis:
+                   always 0 -- cinder has no AOF rewrite
+                   (no BGREWRITEAOF; the AOF is only
+                   appended to and replayed), so none is
+                   ever running, SAVE/BGSAVE included.
+                   Persistence state, not a statistic:
+                   CONFIG RESETSTAT leaves it standing. */
+                dbuf_putf(&info,
+                          "aof_rewrite_in_progress:0\r\n");
             }
         }
         if (want_keyspace) {
