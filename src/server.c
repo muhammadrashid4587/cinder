@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.190.0"
+#define CINDER_VERSION "0.191.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -4359,8 +4359,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            rdb_last_load_keys_loaded, aof_enabled,
            aof_rewrite_in_progress,
            aof_rewrite_scheduled,
-           aof_last_rewrite_time_sec and
-           aof_current_rewrite_time_sec are state, not
+           aof_last_rewrite_time_sec,
+           aof_current_rewrite_time_sec and
+           aof_last_bgrewrite_status are state, not
            statistics. REWRITE
            stays an honest error: there is no config file to
            rewrite (settings come from the command line and do not
@@ -4411,8 +4412,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    aof_enabled,",
                 "    aof_rewrite_in_progress,",
                 "    aof_rewrite_scheduled,",
-                "    aof_last_rewrite_time_sec and",
-                "    aof_current_rewrite_time_sec stand:",
+                "    aof_last_rewrite_time_sec,",
+                "    aof_current_rewrite_time_sec and",
+                "    aof_last_bgrewrite_status stand:",
                 "    they are persistence state, not",
                 "    statistics.",
                 "REWRITE",
@@ -10626,7 +10628,15 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            ever in flight (in Redis -1 stands when
            no rewrite is running; a SAVE or BGSAVE
            is a snapshot, not a rewrite, and does
-           not move it).
+           not move it), then
+           `aof_last_bgrewrite_status`, whether the
+           last AOF rewrite succeeded, as in Redis:
+           always ok in cinder -- with no AOF
+           rewrite none has ever run, let alone
+           failed (in Redis ok stands until a
+           rewrite fails, when it reads err; a SAVE
+           or BGSAVE is a snapshot, not a rewrite,
+           and does not move it).
            CONFIG RESETSTAT zeroes all fourteen counters,
            clears the instantaneous-rate sample windows,
            resets the peak to the current connected-client
@@ -10639,9 +10649,10 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            rdb_last_load_keys_loaded, aof_enabled,
            aof_rewrite_in_progress,
            aof_rewrite_scheduled,
-           aof_last_rewrite_time_sec and
-           aof_current_rewrite_time_sec alone -- the
-           latter eleven are persistence
+           aof_last_rewrite_time_sec,
+           aof_current_rewrite_time_sec and
+           aof_last_bgrewrite_status alone -- the
+           latter twelve are persistence
            state, not statistics, as in Redis.
            Commandstats is one
            `cmdstat_<command>` line per command with recorded
@@ -10935,6 +10946,18 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                    standing. */
                 dbuf_putf(&info,
                           "aof_current_rewrite_time_sec:-1\r\n");
+                /* aof_last_bgrewrite_status, as in
+                   Redis: always ok -- cinder has no
+                   AOF rewrite, so none has ever run,
+                   let alone failed (Redis reports ok
+                   until a rewrite fails, when it
+                   reads err); SAVE/BGSAVE are
+                   snapshots, not rewrites, and do
+                   not move it. Persistence state,
+                   not a statistic: CONFIG RESETSTAT
+                   leaves it standing. */
+                dbuf_putf(&info,
+                          "aof_last_bgrewrite_status:ok\r\n");
             }
         }
         if (want_keyspace) {
