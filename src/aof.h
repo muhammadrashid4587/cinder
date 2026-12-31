@@ -73,7 +73,7 @@ typedef struct {
     int flush_in_progress;     /* thread is inside fdatasync right now */
     long long flushes_completed; /* syncs the thread has finished */
     int dirty;                 /* writes not yet covered by a completed sync */
-    int last_flush_error;      /* errno of the last failed sync, 0 = none */
+    int last_flush_error;      /* errno of the last failed AOF write or sync, 0 = none */
     long long seconds_since_fsync; /* -1 if no sync has completed yet */
     long long pending_appends; /* appends made but not yet covered by a sync */
 } AofFlushInfo;

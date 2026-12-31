@@ -58,7 +58,7 @@ static size_t aof_stage_cap;
 static long long aof_flush_count;             /* syncs completed by the thread */
 static int aof_flush_requested;               /* aof_fsync() wants a sync now */
 static int aof_flush_in_progress;             /* thread is inside fdatasync */
-static int aof_last_flush_error;              /* errno of the last failed sync, 0 = none */
+static int aof_last_flush_error;              /* errno of the last failed AOF write or sync, 0 = none */
 static int aof_stop;                          /* thread should exit after a final sync */
 
 static long long mono_ms(void) {
@@ -127,7 +127,13 @@ static void *aof_flush_thread(void *arg) {
             aof_synced_count = covered;
             if (aof_append_count == covered) aof_dirty = 0;
             aof_flush_count++;
-            aof_last_flush_error = 0;
+            /* Clear the write status only once every
+               append's bytes have reached the file: a
+               sync of the older prefix succeeding must
+               not mask a write that failed and whose
+               bytes are still staged. */
+            if (aof_written_count == aof_append_count)
+                aof_last_flush_error = 0;
         } else {
             /* Failed sync: record it, unblock any waiter (the disk is
                broken; hanging SAVE forever helps nobody), and keep the
@@ -219,10 +225,24 @@ unsigned long long aof_synced_through(void) {
 void aof_flush_staged(void) {
     if (aof_fd < 0 || aof_stage_len == 0) return;
     size_t off = 0;
+    int write_errno = 0;
     while (off < aof_stage_len) {
         ssize_t w = write(aof_fd, aof_stage + off, aof_stage_len - off);
-        if (w <= 0) break;
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) {
+            write_errno = w < 0 ? errno : EIO;
+            break;
+        }
         off += (size_t)w;
+    }
+    if (write_errno) {
+        /* The unwritten tail stays staged for the next
+           call; record the failure so INFO's
+           aof_last_write_status reads err until a sync
+           covering every append succeeds. */
+        pthread_mutex_lock(&aof_mu);
+        aof_last_flush_error = write_errno;
+        pthread_mutex_unlock(&aof_mu);
     }
     if (off > 0) {
         if (off < aof_stage_len)
@@ -305,11 +325,16 @@ unsigned long long aof_append(char **argv, int argc) {
             pthread_mutex_unlock(&aof_mu);
         } else {
             aof_flush_staged();
-            fdatasync(aof_fd);
+            int rc = fdatasync(aof_fd);
+            int saved_errno = errno;
             pthread_mutex_lock(&aof_mu);
             aof_last_fsync_ms = mono_ms();
             aof_synced_count = aof_append_count;
             aof_dirty = 0;
+            if (rc != 0)
+                aof_last_flush_error = saved_errno;
+            else if (aof_stage_len == 0)
+                aof_last_flush_error = 0;
             pthread_mutex_unlock(&aof_mu);
         }
     } else if (aof_thread_running) {
@@ -327,11 +352,16 @@ unsigned long long aof_append(char **argv, int argc) {
            the staged bytes first. */
         aof_flush_staged();
         if (due) {
-            fdatasync(aof_fd);
+            int rc = fdatasync(aof_fd);
+            int saved_errno = errno;
             pthread_mutex_lock(&aof_mu);
             aof_last_fsync_ms = mono_ms();
             aof_synced_count = aof_append_count;
             aof_dirty = 0;
+            if (rc != 0)
+                aof_last_flush_error = saved_errno;
+            else if (aof_stage_len == 0)
+                aof_last_flush_error = 0;
             pthread_mutex_unlock(&aof_mu);
         }
     }
@@ -345,13 +375,19 @@ void aof_wait_for(unsigned long long target) {
        the target append is still only in memory. */
     aof_flush_staged();
     if (!aof_thread_running) {
-        if (fdatasync(aof_fd) == 0) {
-            pthread_mutex_lock(&aof_mu);
+        int rc = fdatasync(aof_fd);
+        int saved_errno = errno;
+        pthread_mutex_lock(&aof_mu);
+        if (rc == 0) {
             aof_last_fsync_ms = mono_ms();
             aof_synced_count = aof_append_count;
             aof_dirty = 0;
-            pthread_mutex_unlock(&aof_mu);
+            if (aof_stage_len == 0)
+                aof_last_flush_error = 0;
+        } else {
+            aof_last_flush_error = saved_errno;
         }
+        pthread_mutex_unlock(&aof_mu);
         return;
     }
     /* Ask the flush thread for a sync and wait until a sync has
