@@ -1287,6 +1287,8 @@ def main():
             # aof_last_write_status, ok while AOF
             # writes land, and aof_last_cow_size,
             # always 0 (no AOF rewrite has ever run),
+            # and aof_current_cow_size, always 0 (no
+            # rewrite is ever in flight),
             # stay in the
             # exact
             # dicts below; on this long-lived server
@@ -1404,7 +1406,8 @@ def main():
 
                "aof_last_bgrewrite_status": "ok",
                "aof_last_write_status": "ok",
-               "aof_last_cow_size": "0"}, True))
+               "aof_last_cow_size": "0",
+               "aof_current_cow_size": "0"}, True))
         check("SET for INFO stats", c.cmd("SET", "stats:k", "v"),
               "OK")
         check("GET for INFO stats", c.cmd("GET", "stats:k"), "v")
@@ -1432,7 +1435,8 @@ def main():
 
                "aof_last_bgrewrite_status": "ok",
                "aof_last_write_status": "ok",
-               "aof_last_cow_size": "0"}, True))
+               "aof_last_cow_size": "0",
+               "aof_current_cow_size": "0"}, True))
         c.s.sendall(b"*1\r\n$4\r\nPING\r\n" * 2)
         check("pipelined PINGs for INFO stats",
               [c._read_reply(), c._read_reply()],
@@ -1461,7 +1465,8 @@ def main():
 
                "aof_last_bgrewrite_status": "ok",
                "aof_last_write_status": "ok",
-               "aof_last_cow_size": "0"}, True))
+               "aof_last_cow_size": "0",
+               "aof_current_cow_size": "0"}, True))
         # A partial command is a read event of its own: poll INFO
         # clients until the partial sits in the input buffer (each
         # poll is itself one read and one write, counted here),
@@ -1506,7 +1511,8 @@ def main():
 
                "aof_last_bgrewrite_status": "ok",
                "aof_last_write_status": "ok",
-               "aof_last_cow_size": "0"}, True))
+               "aof_last_cow_size": "0",
+               "aof_current_cow_size": "0"}, True))
         partial_stats.close()
         check("CONFIG RESETSTAT zeroes INFO stats",
               c.cmd("CONFIG", "RESETSTAT"), "OK")
@@ -1539,7 +1545,8 @@ def main():
 
                "aof_last_bgrewrite_status": "ok",
                "aof_last_write_status": "ok",
-               "aof_last_cow_size": "0"}, True))
+               "aof_last_cow_size": "0",
+               "aof_current_cow_size": "0"}, True))
         check("DEL INFO stats key cleanup",
               c.cmd("DEL", "stats:k"), 1)
         # INFO stats concurrent_connections_peak: the
@@ -1706,7 +1713,8 @@ def main():
 
                "aof_last_bgrewrite_status": "ok",
                "aof_last_write_status": "ok",
-               "aof_last_cow_size": "0"}, True))
+               "aof_last_cow_size": "0",
+               "aof_current_cow_size": "0"}, True))
         # INFO stats total_error_replies: dispatched commands
         # whose reply was a top-level error, counted where
         # errorstats sees it -- a queued error at EXEC, an
@@ -1754,7 +1762,8 @@ def main():
 
                "aof_last_bgrewrite_status",
                "aof_last_write_status",
-               "aof_last_cow_size"])
+               "aof_last_cow_size",
+               "aof_current_cow_size"])
         check("INFO stats total_error_replies zeroed",
               stats_without_cycles(ter_raw),
               ({"instantaneous_ops_per_sec": "0",
@@ -1784,7 +1793,8 @@ def main():
 
                "aof_last_bgrewrite_status": "ok",
                "aof_last_write_status": "ok",
-               "aof_last_cow_size": "0"}, True))
+               "aof_last_cow_size": "0",
+               "aof_current_cow_size": "0"}, True))
         check("SET for total_error_replies",
               c.cmd("SET", "ter:k", "v"), "OK")
         check("INCR error for total_error_replies",
@@ -1846,7 +1856,8 @@ def main():
 
                "aof_last_bgrewrite_status": "ok",
                "aof_last_write_status": "ok",
-               "aof_last_cow_size": "0"}, True))
+               "aof_last_cow_size": "0",
+               "aof_current_cow_size": "0"}, True))
         # INFO stats instantaneous_ops_per_sec: a rate sampled
         # from total_commands_processed, in Redis's place ahead
         # of sync_full. It reads 0 right after RESETSTAT (the
@@ -1955,7 +1966,7 @@ def main():
         cycles_raw = c.cmd("INFO", "stats")
         check("INFO stats eventloop_cycles field order",
               [line.split(":")[0] for line in cycles_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-30:],
+               if ":" in line and not line.startswith("#")][-31:],
               ["eventloop_cycles", "eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
@@ -1984,7 +1995,8 @@ def main():
 
                "aof_last_bgrewrite_status",
                "aof_last_write_status",
-               "aof_last_cow_size"])
+               "aof_last_cow_size",
+               "aof_current_cow_size"])
         cycles_first = int(
             stats_fields(cycles_raw)["eventloop_cycles"])
         check("INFO stats eventloop_cycles after RESETSTAT",
@@ -2042,7 +2054,7 @@ def main():
         check("INFO stats eventloop_duration_sum field order",
               [line.split(":")[0]
                for line in dur_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-29:],
+               if ":" in line and not line.startswith("#")][-30:],
               ["eventloop_duration_sum",
                "eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
@@ -2071,7 +2083,8 @@ def main():
 
                "aof_last_bgrewrite_status",
                "aof_last_write_status",
-               "aof_last_cow_size"])
+               "aof_last_cow_size",
+               "aof_current_cow_size"])
         dur_first = int(stats_fields(dur_raw)
                         ["eventloop_duration_sum"])
         check("INFO stats eventloop_duration_sum after RESETSTAT",
@@ -2139,7 +2152,7 @@ def main():
         check("INFO stats eventloop_duration_cmd_sum field order",
               [line.split(":")[0]
                for line in cmd_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-28:],
+               if ":" in line and not line.startswith("#")][-29:],
               ["eventloop_duration_cmd_sum",
                "instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
@@ -2167,7 +2180,8 @@ def main():
 
                "aof_last_bgrewrite_status",
                "aof_last_write_status",
-               "aof_last_cow_size"])
+               "aof_last_cow_size",
+               "aof_current_cow_size"])
         cmd_first = int(stats_fields(cmd_raw)
                         ["eventloop_duration_cmd_sum"])
         check("INFO stats eventloop_duration_cmd_sum after RESETSTAT",
@@ -2235,7 +2249,7 @@ def main():
         check("INFO stats cycles_per_sec field order",
               [line.split(":")[0]
                for line in rate_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-27:],
+               if ":" in line and not line.startswith("#")][-28:],
               ["instantaneous_eventloop_cycles_per_sec",
                "instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
@@ -2262,7 +2276,8 @@ def main():
 
                "aof_last_bgrewrite_status",
                "aof_last_write_status",
-               "aof_last_cow_size"])
+               "aof_last_cow_size",
+               "aof_current_cow_size"])
         rate_first = int(stats_fields(rate_raw)[
             "instantaneous_eventloop_cycles_per_sec"])
         check("INFO stats cycles_per_sec after RESETSTAT",
@@ -2332,7 +2347,7 @@ def main():
         check("INFO stats duration_usec field order",
               [line.split(":")[0]
                for line in avg_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-26:],
+               if ":" in line and not line.startswith("#")][-27:],
               ["instantaneous_eventloop_duration_usec",
                "tracking_total_keys", "tracking_total_items",
                "tracking_total_prefixes",
@@ -2358,7 +2373,8 @@ def main():
 
                "aof_last_bgrewrite_status",
                "aof_last_write_status",
-               "aof_last_cow_size"])
+               "aof_last_cow_size",
+               "aof_current_cow_size"])
         check("INFO stats duration_usec after RESETSTAT",
               avg_first, 0)
         # Idle: timeout turns feed the sampler, so after a
@@ -2412,7 +2428,7 @@ def main():
         check("INFO stats tracking totals field order",
               [line.split(":")[0]
                for line in trstats_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-25:],
+               if ":" in line and not line.startswith("#")][-26:],
               ["tracking_total_keys", "tracking_total_items",
                "tracking_total_prefixes",
                "unexpected_error_replies",
@@ -2437,7 +2453,8 @@ def main():
 
                "aof_last_bgrewrite_status",
                "aof_last_write_status",
-               "aof_last_cow_size"])
+               "aof_last_cow_size",
+               "aof_current_cow_size"])
         check("INFO stats tracking totals start at zero",
               tracking_counts(), ("0", "0"))
         check("SET trstats keys",
@@ -2634,7 +2651,7 @@ def main():
         check("INFO stats dump sanitizations field order",
               [line.split(":")[0]
                for line in dps_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-22:],
+               if ":" in line and not line.startswith("#")][-23:],
               ["unexpected_error_replies",
                "dump_payload_sanitizations",
                "total_net_repl_input_bytes",
@@ -2657,7 +2674,8 @@ def main():
 
                "aof_last_bgrewrite_status",
                "aof_last_write_status",
-               "aof_last_cow_size"])
+               "aof_last_cow_size",
+               "aof_current_cow_size"])
         check("INFO stats dump sanitizations start at zero",
               sanitizations(), "0")
         check("SET dps source", c.cmd("SET", "dps:src", "hello"),
@@ -11941,6 +11959,13 @@ def main():
                     return int(line.split(":", 1)[1])
             return -1
 
+        def aof_current_cow_size():
+            for line in c.cmd("INFO", "stats").split("\r\n"):
+                if line.startswith(
+                        "aof_current_cow_size:"):
+                    return int(line.split(":", 1)[1])
+            return -1
+
         def rdb_current_bgsave_sec(info=None):
             if info is None:
                 info = c.cmd("INFO", "stats")
@@ -12040,6 +12065,13 @@ def main():
         # ever run to copy pages.
         check("bgsave aof_last_cow_size 0 fresh",
               aof_last_cow_size(), 0)
+        # aof_current_cow_size is the copy-on-write
+        # memory the in-flight AOF rewrite is
+        # using, in bytes, as in Redis: always 0
+        # in cinder, which has no AOF rewrite, so
+        # none is ever in flight to copy pages.
+        check("bgsave aof_current_cow_size 0 fresh",
+              aof_current_cow_size(), 0)
         check("bgsave LASTSAVE arity",
               c.cmd("LASTSAVE", "x"),
               ("error", "ERR wrong number of arguments for 'lastsave' command"))
@@ -12178,6 +12210,10 @@ def main():
         # stays 0: a SAVE/BGSAVE is not a rewrite.
         check("bgsave aof_last_cow_size unmoved",
               aof_last_cow_size(), 0)
+        # Likewise the in-flight rewrite's COW
+        # size stays 0: no rewrite is running.
+        check("bgsave aof_current_cow_size unmoved",
+              aof_current_cow_size(), 0)
         check("bgsave INFO jobs completed",
               "threadpool_jobs_completed:1" in c.cmd("INFO"), True)
         with open(os.path.join(bg_dir, "dump.rdb"), "rb") as f:
@@ -12254,6 +12290,8 @@ def main():
               aof_last_write_status(), "ok")
         check("bgsave aof_last_cow survives RESETSTAT",
               aof_last_cow_size(), 0)
+        check("bgsave aof_current_cow survives RESETSTAT",
+              aof_current_cow_size(), 0)
         check("bgsave LASTSAVE survives RESETSTAT",
               c.cmd("LASTSAVE") > 0, True)
         check("bgsave SAVE after RESETSTAT", c.cmd("SAVE"), "OK")
@@ -12313,6 +12351,8 @@ def main():
               aof_last_write_status(), "ok")
         check("bgsave reload aof_last_cow_size 0",
               aof_last_cow_size(), 0)
+        check("bgsave reload aof_current_cow_size 0",
+              aof_current_cow_size(), 0)
         # Seed two keys that are alive at SAVE time and dead
         # by the next restart, plus one keeper: the load
         # must drop exactly the two and say so.
@@ -12381,6 +12421,8 @@ def main():
               aof_last_write_status(), "ok")
         check("bgsave aof_last_cow survives RESETSTAT 2",
               aof_last_cow_size(), 0)
+        check("bgsave aof_current_cow survives RESETSTAT 2",
+              aof_current_cow_size(), 0)
         check("bgsave SAVE after load expired",
               c.cmd("SAVE"), "OK")
         check("bgsave load expired stands post-SAVE",
@@ -12403,6 +12445,8 @@ def main():
               aof_last_write_status(), "ok")
         check("bgsave aof_last_cow stands post-SAVE",
               aof_last_cow_size(), 0)
+        check("bgsave aof_current_cow stands post-SAVE",
+              aof_current_cow_size(), 0)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -12430,7 +12474,7 @@ def main():
         check("bench reports GET", "| `GET` |" in bench.stdout, True)
         check("bench reports pipelined", "| `SET-pipelined` |" in bench.stdout, True)
         c = Client(PORT)
-        check("bench INFO version", "0.193.0" in c.cmd("INFO"), True)
+        check("bench INFO version", "0.194.0" in c.cmd("INFO"), True)
         c.cmd("SHUTDOWN")
         c.close()
         proc.wait(timeout=5)
@@ -12765,7 +12809,7 @@ def main():
         check("INFO stats repl kbps field order",
               [line.split(":")[0]
                for line in repl_kbps_raw.split("\r\n")
-               if ":" in line and not line.startswith("#")][-18:],
+               if ":" in line and not line.startswith("#")][-19:],
               ["instantaneous_input_repl_kbps",
                "instantaneous_output_repl_kbps",
                "concurrent_connections_peak",
@@ -12784,7 +12828,8 @@ def main():
 
                "aof_last_bgrewrite_status",
                "aof_last_write_status",
-               "aof_last_cow_size"])
+               "aof_last_cow_size",
+               "aof_current_cow_size"])
         check("repl kbps zeroed primary",
               repl_kbps(p), (0.0, 0.0))
         check("repl kbps zeroed replica",

@@ -43,7 +43,7 @@
 #include "store.h"
 #include "threadpool.h"
 
-#define CINDER_VERSION "0.193.0"
+#define CINDER_VERSION "0.194.0"
 #define INBUF_CAP 65536
 
 static Store *g_store;
@@ -4362,8 +4362,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            aof_last_rewrite_time_sec,
            aof_current_rewrite_time_sec,
            aof_last_bgrewrite_status,
-           aof_last_write_status and
-           aof_last_cow_size are state, not
+           aof_last_write_status,
+           aof_last_cow_size and
+           aof_current_cow_size are state, not
            statistics. REWRITE
            stays an honest error: there is no config file to
            rewrite (settings come from the command line and do not
@@ -4417,8 +4418,9 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                 "    aof_last_rewrite_time_sec,",
                 "    aof_current_rewrite_time_sec,",
                 "    aof_last_bgrewrite_status,",
-                "    aof_last_write_status and",
-                "    aof_last_cow_size stand:",
+                "    aof_last_write_status,",
+                "    aof_last_cow_size and",
+                "    aof_current_cow_size stand:",
                 "    they are persistence state, not",
                 "    statistics.",
                 "REWRITE",
@@ -10656,6 +10658,15 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            copy pages (in Redis 0 stands until the
            first rewrite; a SAVE or BGSAVE is a
            snapshot, not a rewrite, and does not
+           move it), then
+           `aof_current_cow_size`, the copy-on-write
+           memory the in-flight AOF rewrite is
+           using, in bytes, as in Redis: always 0
+           in cinder -- with no AOF rewrite none
+           is ever in flight to copy pages (in
+           Redis 0 stands when no rewrite is
+           running; a SAVE or BGSAVE is a
+           snapshot, not a rewrite, and does not
            move it).
            CONFIG RESETSTAT zeroes all fourteen counters,
            clears the instantaneous-rate sample windows,
@@ -10672,9 +10683,10 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
            aof_last_rewrite_time_sec,
            aof_current_rewrite_time_sec,
            aof_last_bgrewrite_status,
-           aof_last_write_status and
-           aof_last_cow_size alone -- the
-           latter fourteen are persistence
+           aof_last_write_status,
+           aof_last_cow_size and
+           aof_current_cow_size alone -- the
+           latter fifteen are persistence
            state, not statistics, as in Redis.
            Commandstats is one
            `cmdstat_<command>` line per command with recorded
@@ -11012,6 +11024,18 @@ static int dispatch_inner(char **argv, int argc, Dbuf *reply) {
                    leaves it standing. */
                 dbuf_putf(&info,
                           "aof_last_cow_size:0\r\n");
+                /* aof_current_cow_size, as in Redis:
+                   always 0 -- cinder has no AOF
+                   rewrite, so none is ever in
+                   flight to copy pages (Redis
+                   reports 0 when no rewrite is
+                   running); SAVE/BGSAVE are
+                   snapshots, not rewrites, and do
+                   not move it. Persistence state,
+                   not a statistic: CONFIG
+                   RESETSTAT leaves it standing. */
+                dbuf_putf(&info,
+                          "aof_current_cow_size:0\r\n");
             }
         }
         if (want_keyspace) {
